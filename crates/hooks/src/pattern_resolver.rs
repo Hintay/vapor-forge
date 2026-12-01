@@ -230,8 +230,8 @@ fn resolve_pattern_variant(
     entry: PatternVariantLookup<'_>,
 ) -> Option<usize> {
     let addr = match entry.follow() {
-        FollowMode::None => resolve_callee(code, name, entry.pattern(), false)?,
-        FollowMode::Relative => resolve_callee(code, name, entry.pattern(), true)?,
+        FollowMode::None => resolve_entry_match(code, name, entry.module(), entry.pattern())?,
+        FollowMode::Relative => resolve_callee(code, name, entry.pattern())?,
         FollowMode::Upward => {
             let prologue = entry.prologue_bytes().or_else(|| {
                 error!(
@@ -288,8 +288,76 @@ fn resolve_entry_pushes(code: &CodeRegion, name: &str, pattern_str: &str) -> Opt
     }
 }
 
+/// Resolve a pattern that matches the function entry. Several matches are
+/// settled by the entry's registered body validator, the rule the offline
+/// scan and the arm64 resolver apply: GCC can emit equal copies of one
+/// function, of which only one is called.
 #[cfg(not(target_arch = "aarch64"))]
-fn resolve_callee(code: &CodeRegion, name: &str, pattern_str: &str, follow: bool) -> Option<usize> {
+fn resolve_entry_match(
+    code: &CodeRegion,
+    name: &str,
+    module: &str,
+    pattern_str: &str,
+) -> Option<usize> {
+    let pattern = match Pattern::parse(pattern_str) {
+        Ok(pattern) => pattern,
+        Err(error) => {
+            error!(hook = name, %error, "pattern parse failed");
+            return None;
+        }
+    };
+    let matches = match pattern.find_all_bounded(code.bytes, MAX_ENTRY_MATCHES) {
+        Ok(matches) => matches,
+        Err(error) => {
+            warn!(hook = name, %error, "pattern match failed");
+            return None;
+        }
+    };
+    let accepted = match matches.as_slice() {
+        [] => {
+            warn!(hook = name, "pattern match failed: pattern has no match");
+            return None;
+        }
+        [offset] => vec![*offset],
+        _ => {
+            let validate = vapor_forge_patterns::validators::validator(
+                module,
+                vapor_forge_patterns::scan::CodeArch::CURRENT,
+                name,
+            )?;
+            matches
+                .iter()
+                .copied()
+                .filter(|&offset| validate(code.bytes, offset).is_some())
+                .collect()
+        }
+    };
+    let [offset] = accepted[..] else {
+        warn!(
+            hook = name,
+            matches = matches.len(),
+            accepted = accepted.len(),
+            "pattern is not unique after validation"
+        );
+        return None;
+    };
+    let addr = code.base + offset;
+    debug!(
+        hook = name,
+        addr = format_args!("0x{addr:x}"),
+        matches = matches.len(),
+        "pattern matched"
+    );
+    Some(addr)
+}
+
+/// Entry matches checked against the validator before giving up.
+#[cfg(not(target_arch = "aarch64"))]
+const MAX_ENTRY_MATCHES: usize = 8;
+
+#[cfg(not(target_arch = "aarch64"))]
+/// Resolve a pattern that matches a call site, and follow the call.
+fn resolve_callee(code: &CodeRegion, name: &str, pattern_str: &str) -> Option<usize> {
     let pattern = match Pattern::parse(pattern_str) {
         Ok(pattern) => pattern,
         Err(error) => {
@@ -304,16 +372,6 @@ fn resolve_callee(code: &CodeRegion, name: &str, pattern_str: &str, follow: bool
             return None;
         }
     };
-
-    if !follow {
-        let addr = code.base + offset;
-        debug!(
-            hook = name,
-            addr = format_args!("0x{addr:x}"),
-            "pattern matched"
-        );
-        return Some(addr);
-    }
 
     match follow_relative_call(code.bytes, offset) {
         Ok(target) if target >= 0 && (target as usize) < code.bytes.len() => {

@@ -165,10 +165,10 @@ pattern = "41 57 49 89 FF 41 56 41 55 41 54 41 89 CC 55 48 89 D5 53 48 89 F3 48 
 follow = "none"
 pattern = "41 57 41 56 41 55 41 54 55 53 48 83 EC ? 64 48 8B 1C 25 28 00 00 00 48 89 5C 24 ? 48 89 FB E8 ? ? ? ? 66 0F EF C9 66 0F EF D2 F2 0F 5A C0 F3 0F 5A D0 F3 0F 5A 8B ? ? 00 00 F2 0F 58 0D ? ? ? ? 66 0F 2F D1 0F 83 ? ? ? ? 48 63 83 ? ? 00 00 85 C0 7E ? 66 0F EF C9 F3 0F 5A 8B ? ? 00 00"
 
+# GCC emits two equal copies; the validator keeps the one Steam calls.
 [steamui."CSteamUIAppController::FillInAppOverview"]
-follow = "upward"
-prologue = "53 55 54 41 55 41 56 41 57 41"
-pattern = "48 8B 45 00 48 89 EF 48 8D 0D ? ? ? ? 48 8B 90 ? ? 00 00 48 39 CA 0F 85 ? ? ? ? FF 50 ? 83 E0 01 84 C0 74 ? 81 4B 10 00 00 10 00 C6 83 ? 00 00 00 01"
+follow = "none"
+pattern = "41 57 41 56 41 55 41 54 55 53 48 89 F3 48 81 EC A8 00 00 00 48 8B 05 ? ? ? ? 48 89 7C 24 08 64 48 8B 2C 25 28 00 00 00 48 89 AC 24 98 00 00 00 48 89 D5 8B 10 31 C0 85 D2 74 ? 48 8D 54 24 58 BE 05 00 00 00"
 
 [steamui."CSteamApp::IsVisibleInGamesList"]
 follow = "none"

@@ -206,9 +206,12 @@ pattern = "E8 ? ? ? ? 05 ? ? ? ? 55 89 E5 57 56 53 83 EC ? 8B 75 0C 8B 7D 08 89 
 follow = "none"
 pattern = "55 57 56 53 E8 ? ? ? ? 81 C3 ? ? ? ? 83 EC 7C E8 ? ? ? ? 8B 84 24 90 00 00 00 D9 5C 24 0C D9 44 24 0C D9 83 ? ? ? ? D8 80 ? ? 00 00 D9 C9 DB F1 DD D9 0F 83 ? ? ? ? 8B 84 24 90 00 00 00 8B 80 ? ? 00 00 85 C0 7E 21"
 
+# The copy Steam calls takes regparm(3) arguments, spilled first; GCC's
+# cdecl copy is never called.
 [steamui."CSteamUIAppController::FillInAppOverview"]
-follow = "none"
-pattern = "E8 ? ? ? ? 05 ? ? ? ? 55 89 E5 57 56 53 81 EC AC 00 00 00 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 8B 00 85 C0 0F 85 ? ? ? ? C7 45 B4 00 00 00 00"
+follow = "upward"
+prologue = "57 E5 89 55"
+pattern = "81 EC AC 00 00 00 89 45 90 89 55 9C 89 4D 98 89 ? 94 65 A1 14 00 00 00 89 45 E4 31 C0 8B ? ? ? 00 00 8B 00 85 C0 0F 85 ? ? ? ? C7 45 B4 00 00 00 00"
 
 [steamui."CSteamApp::IsVisibleInGamesList"]
 follow = "none"

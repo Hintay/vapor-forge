@@ -8,6 +8,9 @@
 use core::ffi::c_void;
 use std::sync::atomic::Ordering;
 
+#[cfg(target_arch = "x86")]
+mod regparm;
+
 use tracing::{error, info, warn};
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
@@ -68,15 +71,37 @@ unsafe extern "C" fn hk_fill_in_app_overview(
         "CSteamUIAppController::FillInAppOverview",
         FILL_IN_OVERVIEW_DETOUR
     );
-    if !crate::capability::is_ready(crate::capability::Capability::OverviewMetadata) {
-        // SAFETY: forwards Steam's untouched overview arguments.
-        unsafe { original(this, app_overview, app) };
-        return;
+    static FIRST_CALL: std::sync::Once = std::sync::Once::new();
+    FIRST_CALL.call_once(|| info!("steamui: FillInAppOverview hook is running"));
+    if crate::capability::is_ready(crate::capability::Capability::OverviewMetadata) {
+        // SAFETY: app is the direct CSteamApp pointer for this ABI.
+        unsafe { stamp_purchase_time(app) };
     }
-    // SAFETY: app is the direct CSteamApp pointer for this ABI.
-    unsafe { stamp_purchase_time(app) };
-    // SAFETY: forwards Steam's overview arguments after applying configured metadata.
-    unsafe { original(this, app_overview, app) };
+    // SAFETY: forwards Steam's overview arguments to the original.
+    unsafe { call_fill_in_app_overview(original, this, app_overview, app) };
+}
+
+/// The i686 copy Steam calls takes its arguments in registers.
+#[cfg(target_arch = "x86")]
+unsafe fn call_fill_in_app_overview(
+    original: FillInAppOverviewFn,
+    this: *mut c_void,
+    app_overview: *mut c_void,
+    app: *mut c_void,
+) {
+    // SAFETY: the resolved copy was validated as regparm(3).
+    unsafe { regparm::call3(original as usize, this, app_overview, app) }
+}
+
+#[cfg(not(target_arch = "x86"))]
+unsafe fn call_fill_in_app_overview(
+    original: FillInAppOverviewFn,
+    this: *mut c_void,
+    app_overview: *mut c_void,
+    app: *mut c_void,
+) {
+    // SAFETY: forwarded caller contract; the native ABI matches.
+    unsafe { original(this, app_overview, app) }
 }
 
 pub(super) unsafe fn stamp_purchase_time(app: *mut c_void) {
@@ -227,8 +252,8 @@ pub fn install(
                 continue;
             }
         };
-        let short = name.rsplit("::").next().unwrap_or(name);
-        match resolve_pattern_entry(steamui_code, short, &entry) {
+        // The full name selects the entry's validator when several matches remain.
+        match resolve_pattern_entry(steamui_code, name, &entry) {
             Some(a)
                 if crate::pattern_resolver::validate_resolved_pattern(
                     "steamui",
@@ -324,10 +349,16 @@ pub fn install(
         RunFrameFn,
         RUN_FRAME_DETOUR
     );
+    // The i686 target takes regparm(3) arguments; its entry shim forwards
+    // them to the cdecl hook.
+    #[cfg(target_arch = "x86")]
+    let fill_in_replacement = regparm::fill_in_app_overview_entry as *const ();
+    #[cfg(not(target_arch = "x86"))]
+    let fill_in_replacement = hk_fill_in_app_overview as *const ();
     hook_results[1].installed = try_detour!(
         "FillInAppOverview",
         addrs[1],
-        hk_fill_in_app_overview as FillInAppOverviewFn,
+        fill_in_replacement,
         FillInAppOverviewFn,
         FILL_IN_OVERVIEW_DETOUR
     );

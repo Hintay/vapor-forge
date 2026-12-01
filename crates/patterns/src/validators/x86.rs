@@ -3561,9 +3561,20 @@ fn validate_fill_in_app_overview32(code: &[u8], offset: usize) -> Option<&'stati
     )
 }
 
+/// `CSteamUIAppController::FillInAppOverview` on i686: GCC emits a cdecl
+/// copy nothing calls and a regparm(3) copy (controller in `eax`, overview in
+/// `edx`, app in `ecx`, all spilled to the frame first) that Steam calls.
 fn fill_in_app_overview32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let layout = discover_steam_app32_layout(code, offset);
+    let entry = bounded_tail(code, offset, 0x30)?;
     let mut evidence = Evidence::default();
+    evidence.require("direct caller", has_direct_caller(code, offset));
+    evidence.require(
+        "regparm arguments spilled",
+        [0x45u8, 0x55, 0x4D]
+            .iter()
+            .all(|&modrm| entry.windows(2).any(|window| window == [0x89, modrm])),
+    );
     evidence.require("CSteamApp layout discovered", layout.is_some());
     if let Some(layout) = layout {
         evidence.require("game_id offset 0x04", layout.game_id_off == 0x04);
@@ -3583,9 +3594,12 @@ fn validate_fill_in_app_overview64(code: &[u8], offset: usize) -> Option<&'stati
     )
 }
 
+/// `CSteamUIAppController::FillInAppOverview` on x86_64: GCC emits two equal
+/// copies; only the one Steam calls is the hook target.
 fn fill_in_app_overview64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let layout = discover_steam_app64_layout(code, offset);
     let mut evidence = Evidence::default();
+    evidence.require("direct caller", has_direct_caller(code, offset));
     evidence.require("CSteamApp layout discovered", layout.is_some());
     if let Some(layout) = layout {
         evidence.require("game_id offset 0x08", layout.game_id_off == 0x08);
@@ -3596,6 +3610,19 @@ fn fill_in_app_overview64_evidence(code: &[u8], offset: usize) -> Option<Evidenc
         );
     }
     Some(evidence)
+}
+
+/// Whether a `call rel32` in `code` targets `offset`.
+fn has_direct_caller(code: &[u8], offset: usize) -> bool {
+    code.windows(5).enumerate().any(|(at, window)| {
+        window[0] == 0xE8
+            && (at as i64
+                + 5
+                + i64::from(i32::from_le_bytes([
+                    window[1], window[2], window[3], window[4],
+                ])))
+                == offset as i64
+    })
 }
 
 fn validate_is_visible_in_games_list32(code: &[u8], offset: usize) -> Option<&'static str> {

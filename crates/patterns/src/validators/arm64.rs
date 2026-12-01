@@ -1878,7 +1878,21 @@ fn fill_in_app_overview_evidence(code: &[u8], offset: usize) -> Option<Evidence>
             "overview has-bits",
             body.any(|step| stores_to_argument(step, 1, 0x10, 4)),
         ),
+        // GCC emits an equal copy nothing calls; the hook needs the called one.
+        ("direct caller", has_direct_caller(code, offset)),
     ]))
+}
+
+/// Whether a `bl` or `b` in `code` targets `offset`.
+fn has_direct_caller(code: &[u8], offset: usize) -> bool {
+    code.chunks_exact(4).enumerate().any(|(index, word)| {
+        let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        if word & 0x7C00_0000 != 0x1400_0000 {
+            return false;
+        }
+        let delta = (((word & 0x03FF_FFFF) << 6) as i32 >> 6) as i64 * 4;
+        index as i64 * 4 + delta == offset as i64
+    })
 }
 
 /// `CSteamApp::IsVisibleInGamesList(app)`: filters on the app type (0x20 and
