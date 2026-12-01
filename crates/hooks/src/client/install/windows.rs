@@ -87,6 +87,16 @@ pub(super) fn do_install() {
         absolute(rva).map(|address| (name, address))
     };
 
+    match &targets.app_info {
+        Ok(lookup) => {
+            let mut lookup = *lookup;
+            lookup.rebuild += base;
+            lookup.get_app_info += base;
+            lookup.engine_slot = lookup.engine_slot.map(|slot| base + slot);
+            super::super::package::set_appinfo_lookup(lookup);
+        }
+        Err(error) => warn!(%error, "hook-install: app-info lookup not located"),
+    }
     if let Ok((init, fields)) = &targets.cnet_packet_init {
         super::super::network::set_packet_layout(*fields);
         match &targets.native_delivery {

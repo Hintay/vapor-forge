@@ -64,6 +64,12 @@ pub(crate) fn range_access(address: usize, len: usize) -> Option<RangeAccess> {
     imp::range_access(address, len)
 }
 
+/// End of the readable memory that starts at or contains `address`.
+#[cfg(windows)]
+pub(crate) fn readable_end(address: usize) -> Option<usize> {
+    imp::readable_end(address)
+}
+
 /// An identifier for the calling thread, stable for its lifetime.
 pub(crate) fn current_thread() -> usize {
     #[cfg(unix)]

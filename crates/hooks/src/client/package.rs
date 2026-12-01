@@ -417,9 +417,12 @@ impl AppInfoCache {
     /// it finds the Steam client app's record.
     fn current() -> Option<Self> {
         let lookup = APPINFO_LOOKUP.get()?;
-        let site = ENGINE_WORK_ITEM_SITE.get()?;
+        #[cfg(not(windows))]
+        let engine_slot = ENGINE_WORK_ITEM_SITE.get()?.engine_slot;
+        #[cfg(windows)]
+        let engine_slot = lookup.engine_slot?;
         // SAFETY: the slot is aligned, mapped steamclient data admitted at install.
-        let engine = unsafe { (site.engine_slot as *const *const u8).read_volatile() };
+        let engine = unsafe { (engine_slot as *const *const u8).read_volatile() };
         if engine.is_null() {
             return None;
         }
@@ -431,9 +434,12 @@ impl AppInfoCache {
         if nodes.is_null() || tree.stride == 0 {
             return None;
         }
+        #[cfg(not(windows))]
         let readable_end = vapor_forge_memory::current_process_readable_end(nodes as usize)
             .ok()
             .flatten()?;
+        #[cfg(windows)]
+        let readable_end = crate::platform::readable_end(nodes as usize)?;
         let cache = Self {
             base,
             tree,
@@ -564,6 +570,20 @@ unsafe extern "C" fn grow_memory_through_vector(memory: *mut c_void, count: i32)
         let size = memory.cast::<u8>().add(size).cast::<i32>();
         size.write(size.read() - count);
     }
+}
+
+/// Publish the app-info cache lookup located in steamclient64.dll; its engine
+/// slot is absolute.
+#[cfg(windows)]
+pub(crate) fn set_appinfo_lookup(lookup: AppInfoLookup) {
+    info!(
+        engine_slot = format_args!("0x{:x}", lookup.engine_slot.unwrap_or_default()),
+        cache_offset = format_args!("0x{:x}", lookup.cache_offset),
+        tree = ?lookup.tree,
+        unknown_flag = format_args!("0x{:x}", lookup.unknown_flag),
+        "package: app-info lookup located"
+    );
+    let _ = APPINFO_LOOKUP.set(lookup);
 }
 
 /// Addresses of the package callables located in steamclient64.dll.

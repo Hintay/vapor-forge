@@ -78,6 +78,34 @@ pub(super) fn range_access(address: usize, len: usize) -> Option<super::RangeAcc
     access
 }
 
+pub(super) fn readable_end(address: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    let mut end = address;
+    loop {
+        let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+        // SAFETY: VirtualQuery fills at most the given size; any address is
+        // a valid query.
+        let written = unsafe {
+            VirtualQuery(
+                end as *const c_void,
+                info.as_mut_ptr(),
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if written == 0 {
+            break;
+        }
+        // SAFETY: a non-zero return means the structure was filled in.
+        let info = unsafe { info.assume_init() };
+        let readable = range_access(end, 1).is_some_and(|access| access.read);
+        if !readable {
+            break;
+        }
+        end = (info.BaseAddress as usize).checked_add(info.RegionSize)?;
+    }
+    (end > address).then_some(end)
+}
+
 pub(super) fn wait_on(word: &'static AtomicU32, observed: u32) {
     // SAFETY: both pointers are valid for 4 bytes for the duration of the call.
     unsafe {
