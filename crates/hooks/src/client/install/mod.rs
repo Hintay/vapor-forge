@@ -20,6 +20,8 @@ mod package_info;
 mod runtime;
 mod steamclient;
 mod steamui;
+#[cfg(windows)]
+mod windows;
 
 pub use runtime::ensure_runtime_initialized;
 pub(crate) use runtime::{
@@ -147,7 +149,7 @@ fn mark_hook_batch_finished(batch: HookBatch) {
 
 fn steam_hook_batch_supported(batch: HookBatch) -> bool {
     match batch {
-        HookBatch::SteamClient => cfg!(any(target_os = "linux", target_os = "macos")),
+        HookBatch::SteamClient => cfg!(any(target_os = "linux", target_os = "macos", windows)),
         HookBatch::SteamUi => steamui_hooks_supported(),
     }
 }
@@ -797,6 +799,11 @@ fn validate_hook_eligibility(
 // ---------------------------------------------------------------------------
 
 fn do_install() {
+    if cfg!(windows) {
+        #[cfg(windows)]
+        windows::do_install();
+        return;
+    }
     let code = match get_steamclient_code() {
         Some(c) => c,
         None => {

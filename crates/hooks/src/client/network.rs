@@ -160,6 +160,20 @@ fn decode_packet_layout(code: &CodeRegion, init: usize) -> Option<cnet_packet::L
     layout
 }
 
+/// Record the packet field offsets decoded from this build's `CNetPacket::Init`.
+#[cfg(windows)]
+pub(crate) fn set_packet_layout(fields: vapor_forge_patterns::cnet_packet::PacketFields) {
+    match cnet_packet::Layout::new(fields.conn_id, fields.data, fields.size, fields.owned_data) {
+        Some(layout) => {
+            let _ = PACKET_LAYOUT.set(layout);
+        }
+        None => warn!(
+            ?fields,
+            "native-packet: CNetPacket layout is not addressable"
+        ),
+    }
+}
+
 /// The CNetPacket layout of this build, once `CNetPacket::Init` has decoded.
 pub(crate) fn packet_layout() -> Option<cnet_packet::Layout> {
     PACKET_LAYOUT.get().copied()

@@ -102,6 +102,12 @@ impl LoadedModule {
             imp::symbol(self.0, name)
         }
     }
+
+    /// Load address of the module image.
+    #[cfg(windows)]
+    pub(crate) fn base(&self) -> usize {
+        self.0 as usize
+    }
 }
 
 #[cfg(unix)]

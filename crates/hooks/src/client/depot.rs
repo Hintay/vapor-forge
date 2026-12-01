@@ -246,6 +246,19 @@ unsafe fn write_key(out: *mut c_void, calls: &KeyBufferCalls, key: &[u8; DEPOT_K
 
 /// Decode the loader's buffer calls; without them the key cannot be served,
 /// so the caller does not install the hook.
+/// Record the loader's buffer helpers, located by the Windows target resolver.
+#[cfg(windows)]
+pub(crate) fn set_key_buffer_calls(
+    calls: vapor_forge_patterns::depot_key_loader::KeyBufferCalls,
+) -> bool {
+    info!(
+        ensure_capacity = format_args!("0x{:x}", calls.ensure_capacity),
+        seek_put = format_args!("0x{:x}", calls.seek_put),
+        "depot: key loader buffer calls resolved"
+    );
+    KEY_BUFFER_CALLS.set(calls).is_ok()
+}
+
 pub(crate) fn resolve_key_buffer_calls(code: &CodeRegion, loader: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
     let decoded =
