@@ -22,6 +22,11 @@ const PORTED: &[Capability] = &[
     Capability::TicketOverrides,
     Capability::SteamIdOverride,
     Capability::CallbackEvents,
+    Capability::DlcOverrides,
+    Capability::CloudControl,
+    Capability::LegacyCdKeyControl,
+    Capability::ShaderCacheControl,
+    Capability::FamilyLockBypass,
 ];
 
 /// The whole mapped image of steamclient64.dll.
@@ -662,6 +667,8 @@ pub(super) fn do_install() {
         }
     }
 
+    results.extend(install_feature_hooks(&code, base, &targets, cm_ready));
+
     store_results(MODULE, &results);
     if super::config().runtime.diagnostics {
         log_hook_details(MODULE, &results);
@@ -763,4 +770,169 @@ fn report_targets(targets: &WindowsTargets) {
         ),
         Err(error) => warn!(%error, "hook-install: LoadDepotDecryptionKey not located"),
     }
+}
+
+/// DLC, cloud, legacy CD key, shader cache and family lock hooks, with their
+/// capabilities.
+fn install_feature_hooks(
+    code: &CodeRegion,
+    base: usize,
+    targets: &WindowsTargets,
+    cm_ready: bool,
+) -> Vec<HookResult> {
+    let address = |rva: &Result<u32, String>| rva.as_ref().ok().map(|rva| base + *rva as usize);
+    macro_rules! pending {
+        ($name:expr, $target:expr, $hook:expr, $ty:ty) => {
+            address($target)
+                .and_then(|address| super::resolve_from_address(code, $name, address, $hook as $ty))
+        };
+    }
+    use super::super::{cloud, dlc, family_lock, legacy_cdkey, shader};
+
+    let mut d_dlc_installed = pending!(
+        dlc::IS_APP_DLC_INSTALLED_NAME,
+        &targets.is_app_dlc_installed,
+        dlc::hk_is_app_dlc_installed,
+        dlc::IsAppDlcInstalledFn
+    );
+    let mut d_dlc_enabled = pending!(
+        dlc::B_IS_DLC_ENABLED_NAME,
+        &targets.b_is_dlc_enabled,
+        dlc::hk_b_is_dlc_enabled,
+        dlc::BIsDlcEnabledFn
+    );
+    if d_dlc_installed.is_none() || d_dlc_enabled.is_none() {
+        d_dlc_installed = None;
+        d_dlc_enabled = None;
+    }
+
+    if let Some(set_cloud) = address(&targets.set_cloud_enabled_for_app) {
+        cloud::set_set_cloud_function(set_cloud);
+    }
+    let mut d_cloud_enabled = pending!(
+        cloud::IS_CLOUD_ENABLED_NAME,
+        &targets.is_cloud_enabled_for_app,
+        cloud::hk_is_cloud_enabled_for_app,
+        cloud::IsCloudEnabledForAppFn
+    );
+    let d_cloud_account = pending!(
+        cloud::IS_CLOUD_ENABLED_FOR_ACCOUNT_NAME,
+        &targets.is_cloud_enabled_for_account,
+        cloud::hk_is_cloud_enabled_for_account,
+        cloud::IsCloudEnabledForAccountFn
+    );
+    let mut d_file_write = pending!(
+        "CConfigStore::WriteVdfFile",
+        &targets.remote_storage_file_write,
+        cloud::hk_write_vdf_file,
+        cloud::WriteVdfFileFn
+    );
+    if d_cloud_enabled.is_none() || d_file_write.is_none() || !cloud::set_cloud_function_ready() {
+        d_cloud_enabled = None;
+        d_file_write = None;
+    }
+
+    let d_legacy_cdkey = pending!(
+        legacy_cdkey::REQUIRES_LEGACY_CDKEY_NAME,
+        &targets.requires_legacy_cdkey,
+        legacy_cdkey::hk_requires_legacy_cdkey,
+        legacy_cdkey::RequiresLegacyCdKeyFn
+    );
+    let d_shader = pending!(
+        shader::GET_SHADER_CACHE_DEPOT_NAME,
+        &targets.get_shader_cache_depot,
+        shader::hk_get_shader_cache_depot,
+        shader::GetShaderCacheDepotFn
+    );
+    let d_family = pending!(
+        family_lock::GET_LOCKING_ACCOUNT_NAME,
+        &targets.get_locking_account,
+        family_lock::hk_get_locking_account,
+        family_lock::GetLockingAccountFn
+    );
+
+    let mut results = vec![
+        result(dlc::IS_APP_DLC_INSTALLED_NAME, &d_dlc_installed),
+        result(dlc::B_IS_DLC_ENABLED_NAME, &d_dlc_enabled),
+        result(cloud::IS_CLOUD_ENABLED_NAME, &d_cloud_enabled),
+        result(cloud::IS_CLOUD_ENABLED_FOR_ACCOUNT_NAME, &d_cloud_account),
+        result("CConfigStore::WriteVdfFile", &d_file_write),
+        result(legacy_cdkey::REQUIRES_LEGACY_CDKEY_NAME, &d_legacy_cdkey),
+        result(shader::GET_SHADER_CACHE_DEPOT_NAME, &d_shader),
+        result(family_lock::GET_LOCKING_ACCOUNT_NAME, &d_family),
+    ];
+    // SAFETY: each process-lifetime detour slot is written once here.
+    unsafe {
+        results[0].installed = detour::store_and_finalize(
+            results[0].name,
+            std::ptr::addr_of_mut!(dlc::IS_APP_DLC_INSTALLED_DETOUR),
+            d_dlc_installed,
+        );
+        results[1].installed = detour::store_and_finalize(
+            results[1].name,
+            std::ptr::addr_of_mut!(dlc::B_IS_DLC_ENABLED_DETOUR),
+            d_dlc_enabled,
+        );
+        results[2].installed = detour::store_and_finalize(
+            results[2].name,
+            std::ptr::addr_of_mut!(cloud::IS_CLOUD_ENABLED_DETOUR),
+            d_cloud_enabled,
+        );
+        results[3].installed = detour::store_and_finalize(
+            results[3].name,
+            std::ptr::addr_of_mut!(cloud::IS_CLOUD_ENABLED_FOR_ACCOUNT_DETOUR),
+            d_cloud_account,
+        );
+        results[4].installed = detour::store_and_finalize(
+            results[4].name,
+            std::ptr::addr_of_mut!(cloud::WRITE_VDF_DETOUR),
+            d_file_write,
+        );
+        results[5].installed = detour::store_and_finalize(
+            results[5].name,
+            std::ptr::addr_of_mut!(legacy_cdkey::REQUIRES_LEGACY_CDKEY_DETOUR),
+            d_legacy_cdkey,
+        );
+        results[6].installed = detour::store_and_finalize(
+            results[6].name,
+            std::ptr::addr_of_mut!(shader::GET_SHADER_CACHE_DEPOT_DETOUR),
+            d_shader,
+        );
+        results[7].installed = detour::store_and_finalize(
+            results[7].name,
+            std::ptr::addr_of_mut!(family_lock::GET_LOCKING_ACCOUNT_DETOUR),
+            d_family,
+        );
+    }
+
+    crate::capability::set_from_requirements(
+        Capability::DlcOverrides,
+        &[
+            ("cm-interception", cm_ready),
+            (results[0].name, results[0].installed),
+            (results[1].name, results[1].installed),
+        ],
+    );
+    crate::capability::set_from_requirements(
+        Capability::CloudControl,
+        &[
+            ("cm-interception", cm_ready),
+            (results[2].name, results[2].installed),
+            ("SetCloudEnabledForApp", cloud::set_cloud_function_ready()),
+            (results[4].name, results[4].installed),
+        ],
+    );
+    crate::capability::set_from_requirements(
+        Capability::LegacyCdKeyControl,
+        &[(results[5].name, results[5].installed)],
+    );
+    crate::capability::set_from_requirements(
+        Capability::ShaderCacheControl,
+        &[(results[6].name, results[6].installed)],
+    );
+    crate::capability::set_from_requirements(
+        Capability::FamilyLockBypass,
+        &[(results[7].name, results[7].installed)],
+    );
+    results
 }
