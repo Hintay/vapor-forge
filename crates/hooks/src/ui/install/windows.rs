@@ -30,7 +30,8 @@ pub(crate) fn install() -> Result<bool, &'static str> {
             .get(text.rva as usize..(text.rva + text.virtual_size) as usize)
             .ok_or("steamui.dll code section is outside the image")?,
     };
-    let targets = win_targets::resolve_steamui(&image, &Default::default()).map_err(|error| {
+    let overrides = crate::client::install::windows_hotfix::overrides("steamui", &image);
+    let targets = win_targets::resolve_steamui(&image, &overrides).map_err(|error| {
         error!(%error, "steamui: SteamUI.dll targets did not resolve");
         "steamui hook targets did not resolve"
     })?;

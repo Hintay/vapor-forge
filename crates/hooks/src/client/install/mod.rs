@@ -22,6 +22,8 @@ mod steamclient;
 mod steamui;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) mod windows_hotfix;
 
 pub use runtime::ensure_runtime_initialized;
 pub(crate) use runtime::{

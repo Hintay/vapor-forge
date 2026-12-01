@@ -70,7 +70,8 @@ pub(super) fn do_install() {
     };
     let _ = CODE_RANGE.set((code.base, code.base + code.bytes.len()));
 
-    let targets = match win_targets::resolve(&image, &Default::default()) {
+    let overrides = super::windows_hotfix::overrides("steamclient", &image);
+    let targets = match win_targets::resolve(&image, &overrides) {
         Ok(targets) => targets,
         Err(error) => {
             error!(%error, "hook-install: steamclient64.dll targets did not resolve");
@@ -691,6 +692,7 @@ pub(super) fn do_install() {
     if super::config().runtime.diagnostics {
         log_hook_details(MODULE, &results);
     }
+    super::windows_hotfix::spawn_fetch();
 }
 
 fn result<F: vapor_forge_hook_engine::detour::HookFn>(
