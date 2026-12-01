@@ -344,6 +344,18 @@ fn print_steamui(image: &vapor_forge_patterns::msvc_vtable::PeImage<'_>) -> Resu
             "RepeatedField<uint32>"
         ),
     }
+    match &targets.html_window {
+        Ok(window) => println!(
+            "  target {:40} execute_js=0x{:x} register_js_method=0x{:x} destructor=0x{:x} new=0x{:x} delete=0x{:x}",
+            "CHTMLWindow",
+            window.execute_javascript,
+            window.register_js_method,
+            window.destructor,
+            window.operator_new,
+            window.operator_delete
+        ),
+        Err(error) => println!("  target {:40} unresolved: {error}", "CHTMLWindow"),
+    }
     Ok(())
 }
 

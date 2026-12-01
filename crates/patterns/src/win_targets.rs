@@ -268,6 +268,16 @@ const STEAM_APP_PURCHASED_TIME: u64 = 0x2c;
 const CHANGE_HAS_BITS: u64 = 0x10;
 const CHANGE_OVERVIEW: u64 = 0x18;
 const CHANGE_FULL_UPDATE: u64 = 0x40;
+const HTML_WINDOW_TYPE: &str = ".?AVCHTMLWindow@@";
+const EXECUTE_JAVASCRIPT_MESSAGE_TYPE: &str = ".?AVCMsgExecuteJavaScript@@";
+/// A method SteamUI registers with one `const char *` argument (kind 1).
+const STRING_JS_METHOD: &str = "URL.ExecuteSteamURL";
+/// One-string JS method handlers: `CJSMethodCallHandler<T, const char *>`.
+const STRING_JS_HANDLER_PREFIX: &str = ".?AV?$CJSMethodCallHandler@";
+const STRING_JS_HANDLER_SUFFIX: &str = "@PEBD@@";
+/// `{vtable, context, member function}`: an MSVC pointer to a member of a
+/// single-inheritance class is the code address alone.
+const JS_METHOD_BINDING_SIZE: u64 = 0x18;
 /// `RepeatedField<uint32>::Add` fits in this many bytes.
 const REPEATED_FIELD_ADD_WINDOW: usize = 0x70;
 
@@ -283,6 +293,23 @@ pub struct SteamUiTargets {
     pub mark_app_change: Result<u32, String>,
     pub is_visible_in_games_list: Result<u32, String>,
     pub repeated_field: Result<RepeatedFieldU32, String>,
+    pub html_window: Result<HtmlWindow, String>,
+}
+
+/// `CHTMLWindow` methods and the allocator its JS method bindings come
+/// from, as RVAs.
+#[derive(Clone, Copy, Debug)]
+pub struct HtmlWindow {
+    /// `ExecuteJavaScript(this, const char *script)`.
+    pub execute_javascript: u32,
+    /// `RegisterJSMethod(this, const char *name, handler *binding, int kind)`.
+    pub register_js_method: u32,
+    /// The complete-object destructor the scalar deleting destructor calls.
+    pub destructor: u32,
+    /// The `operator new`/`operator delete` that create and free bindings;
+    /// the window deletes the bindings registered with it.
+    pub operator_new: u32,
+    pub operator_delete: u32,
 }
 
 /// `google::protobuf::RepeatedField<uint32>` members as RVAs.
@@ -324,6 +351,7 @@ pub fn resolve_steamui(image: &PeImage<'_>) -> Result<SteamUiTargets, String> {
         mark_app_change: context.mark_app_change(),
         is_visible_in_games_list,
         repeated_field: context.repeated_field_u32(),
+        html_window: context.html_window(),
     })
 }
 
@@ -1559,5 +1587,180 @@ impl Context<'_, '_> {
             add: function,
             reserve: reserve?,
         })
+    }
+}
+
+impl Context<'_, '_> {
+    fn primary_vtable(&self, type_name: &str) -> Result<&RttiVtable, String> {
+        self.vtables
+            .iter()
+            .find(|vtable| vtable.type_name == type_name && vtable.subobject_offset == 0)
+            .ok_or_else(|| format!("{type_name} vtable not found"))
+    }
+
+    fn loads_vtable_of(&self, function: u32, type_name: &str) -> bool {
+        self.body(function, BODY_WINDOW).iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Lea
+                && instruction.is_ip_rel_memory_operand()
+                && self.vtables.iter().any(|vtable| {
+                    vtable.type_name == type_name
+                        && u64::from(vtable.vtable_rva) == instruction.ip_rel_memory_address()
+                })
+        })
+    }
+
+    /// SteamUI registers `URL.ExecuteSteamURL` by allocating a 0x18-byte
+    /// one-string handler, then calling the window's `RegisterJSMethod`
+    /// slot with kind 1. The window's slots are named from there and from
+    /// the `CMsgExecuteJavaScript` that `ExecuteJavaScript` sends.
+    fn html_window(&self) -> Result<HtmlWindow, String> {
+        let window = self.primary_vtable(HTML_WINDOW_TYPE)?;
+        let reference = match self
+            .image
+            .lea_references(&self.image.string_rvas(STRING_JS_METHOD))[..]
+        {
+            [reference] => reference,
+            ref references => {
+                return Err(format!(
+                    "{} {STRING_JS_METHOD} registrations",
+                    references.len()
+                ))
+            }
+        };
+        let site = self
+            .functions
+            .function_containing(self.image, reference)
+            .ok_or("the registration is outside a function")?;
+        let body = self.body(site, 0x400);
+        let at = body
+            .iter()
+            .position(|instruction| instruction.ip() == u64::from(reference))
+            .ok_or("the registration is not decoded")?;
+
+        // Before the name: the allocation and the handler vtable store.
+        let mut operator_new = None;
+        let mut handler = None;
+        for (index, instruction) in body[..at].iter().enumerate() {
+            if instruction.flow_control() == FlowControl::Call
+                && instruction.op0_kind() == OpKind::NearBranch64
+            {
+                let sized = index.checked_sub(1).is_some_and(|previous| {
+                    let previous = &body[previous];
+                    previous.mnemonic() == Mnemonic::Mov
+                        && previous.op0_register() == Register::ECX
+                        && Self::has_immediate(previous, JS_METHOD_BINDING_SIZE)
+                });
+                operator_new = sized.then_some(instruction.near_branch_target() as u32);
+                handler = None;
+            } else if instruction.mnemonic() == Mnemonic::Lea
+                && instruction.is_ip_rel_memory_operand()
+            {
+                let target = instruction.ip_rel_memory_address();
+                if let Some(vtable) = self
+                    .vtables
+                    .iter()
+                    .find(|vtable| u64::from(vtable.vtable_rva) == target)
+                {
+                    handler = Some(vtable);
+                }
+            }
+        }
+        let operator_new = operator_new.ok_or("the handler is not allocated with its size")?;
+        let handler = handler.ok_or("the handler vtable is not stored")?;
+        if !(handler.type_name.starts_with(STRING_JS_HANDLER_PREFIX)
+            && handler.type_name.ends_with(STRING_JS_HANDLER_SUFFIX)
+            && handler.slots.len() == 2)
+        {
+            return Err(format!("{} is not a one-string handler", handler.type_name));
+        }
+        let operator_delete = self
+            .sized_delete(handler.slots[0], JS_METHOD_BINDING_SIZE)
+            .ok_or("the handler destructor does not free 0x18 bytes")?;
+
+        // After the name: kind 1 and the indirect call through the window.
+        let mut kind_one = false;
+        let mut slot = None;
+        for instruction in &body[at + 1..] {
+            if instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_register() == Register::R9D
+            {
+                kind_one = Self::has_immediate(instruction, 1);
+            } else if matches!(
+                instruction.flow_control(),
+                FlowControl::IndirectCall | FlowControl::IndirectBranch
+            ) && instruction.op0_kind() == OpKind::Memory
+            {
+                slot = Some(instruction.memory_displacement64() / 8);
+                break;
+            }
+        }
+        if !kind_one {
+            return Err("the registration does not pass kind 1".to_owned());
+        }
+        let slot = slot.ok_or("the registration makes no virtual call")? as usize;
+        let register_js_method = window
+            .slots
+            .get(slot)
+            .map(|&entry| self.text.through_thunk(entry))
+            .ok_or_else(|| format!("CHTMLWindow has no slot {slot}"))?;
+
+        let mut execute = window
+            .slots
+            .iter()
+            .map(|&entry| self.text.through_thunk(entry))
+            .filter(|&function| self.loads_vtable_of(function, EXECUTE_JAVASCRIPT_MESSAGE_TYPE));
+        let execute_javascript = match (execute.next(), execute.next()) {
+            (Some(function), None) => function,
+            _ => return Err("CHTMLWindow::ExecuteJavaScript is not unique".to_owned()),
+        };
+
+        let mut destructors = window
+            .slots
+            .iter()
+            .filter_map(|&entry| self.scalar_deleting_destructor(entry, operator_delete));
+        let destructor = match (destructors.next(), destructors.next()) {
+            (Some(function), None) => function,
+            _ => return Err("CHTMLWindow destructor is not unique".to_owned()),
+        };
+        Ok(HtmlWindow {
+            execute_javascript,
+            register_js_method,
+            destructor,
+            operator_new,
+            operator_delete,
+        })
+    }
+
+    /// The direct call `function` makes with `size` as its second argument.
+    fn sized_delete(&self, function: u32, size: u64) -> Option<u32> {
+        let body = self.body(function, 0x80);
+        body.windows(2).find_map(|pair| {
+            (pair[0].mnemonic() == Mnemonic::Mov
+                && pair[0].op0_register() == Register::EDX
+                && Self::has_immediate(&pair[0], size)
+                && pair[1].flow_control() == FlowControl::Call
+                && pair[1].op0_kind() == OpKind::NearBranch64)
+                .then(|| pair[1].near_branch_target() as u32)
+        })
+    }
+
+    /// `function` is `D(this, flags)`: it runs the complete-object destructor,
+    /// then frees `this` through `operator_delete` when bit 0 of the flags is
+    /// set. Returns the complete-object destructor.
+    fn scalar_deleting_destructor(&self, function: u32, operator_delete: u32) -> Option<u32> {
+        let body = self.body(function, 0x60);
+        let first_call = body.iter().position(|instruction| {
+            instruction.flow_control() == FlowControl::Call
+                && instruction.op0_kind() == OpKind::NearBranch64
+        })?;
+        let tests_flag = body[first_call + 1..]
+            .first()
+            .is_some_and(|test| test.mnemonic() == Mnemonic::Test && Self::has_immediate(test, 1));
+        let frees = body[first_call + 1..].iter().any(|instruction| {
+            instruction.flow_control() == FlowControl::Call
+                && instruction.op0_kind() == OpKind::NearBranch64
+                && instruction.near_branch_target() == u64::from(operator_delete)
+        });
+        (tests_flag && frees).then(|| body[first_call].near_branch_target() as u32)
     }
 }
