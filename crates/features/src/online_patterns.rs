@@ -341,8 +341,9 @@ pub fn validate_and_promote_candidate(
     validate: impl FnOnce(&[u8]) -> Result<(), String>,
 ) -> Result<PromotionResult, String> {
     let expanded_url = expand_source_url(url_template, target)?;
-    let candidate_path = pattern_candidate_path(target, &expanded_url)
-        .ok_or_else(|| "HOME is unavailable; candidate path cannot be resolved".to_owned())?;
+    let candidate_path = pattern_candidate_path(target, &expanded_url).ok_or_else(|| {
+        "the configuration directory is unavailable; candidate path cannot be resolved".to_owned()
+    })?;
     let active_path = pattern_cache_path(target, module)
         .ok_or_else(|| format!("unsupported pattern module {module:?}"))?;
     validate_and_promote_candidate_at(&candidate_path, &active_path, target, validate)
