@@ -9,3 +9,6 @@ rust-version.workspace = true
 object.workspace = true
 vapor-forge-core = { path = "../runtime-core" }
 thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true

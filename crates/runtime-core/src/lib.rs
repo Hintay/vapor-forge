@@ -162,9 +162,16 @@ pub enum SteamModuleKind {
 }
 
 impl SteamModuleKind {
+    /// Library file name on this platform.
     pub fn as_str(self) -> &'static str {
         match self {
+            #[cfg(target_os = "macos")]
+            Self::SteamClient => "steamclient.dylib",
+            #[cfg(target_os = "macos")]
+            Self::SteamUi => "steamui.dylib",
+            #[cfg(not(target_os = "macos"))]
             Self::SteamClient => "steamclient.so",
+            #[cfg(not(target_os = "macos"))]
             Self::SteamUi => "steamui.so",
         }
     }
@@ -172,8 +179,8 @@ impl SteamModuleKind {
     pub fn from_name_or_path(name_or_path: &str) -> Option<Self> {
         let name = name_or_path.rsplit('/').next().unwrap_or(name_or_path);
         match name {
-            "steamclient.so" => Some(Self::SteamClient),
-            "steamui.so" => Some(Self::SteamUi),
+            "steamclient.so" | "steamclient.dylib" => Some(Self::SteamClient),
+            "steamui.so" | "steamui.dylib" => Some(Self::SteamUi),
             _ => None,
         }
     }
@@ -271,6 +278,12 @@ mod tests {
             Some(SteamModuleKind::SteamUi)
         );
         assert!(state.any_seen());
+        assert_eq!(
+            SteamModuleKind::from_name_or_path(
+                "/Users/u/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/steamclient.dylib"
+            ),
+            Some(SteamModuleKind::SteamClient)
+        );
         assert_eq!(state.mark_seen_by_name("libc.so.6"), None);
     }
 }

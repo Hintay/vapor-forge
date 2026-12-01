@@ -1427,6 +1427,7 @@ dependencies = [
 name = "vapor-forge-memory"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "object",
  "thiserror",
  "vapor-forge-core",

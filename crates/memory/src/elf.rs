@@ -127,6 +127,22 @@ pub fn summarize_elf_file(path: &str, limits: ElfMetadataLimits) -> Result<ElfMe
     })
 }
 
+/// The GNU build ID of the ELF file at `path`. Only the headers and the note
+/// contents are read, not the whole file.
+pub fn elf_build_id(path: &str) -> Result<Option<String>> {
+    let file = std::fs::File::open(path).map_err(|source| MemoryError::ElfReadFailed {
+        path: path.to_owned(),
+        source,
+    })?;
+    let cache = object::ReadCache::new(file);
+    let parse_error = |error: object::Error| MemoryError::ElfParseFailed {
+        path: path.to_owned(),
+        message: error.to_string(),
+    };
+    let elf = object::File::parse(&cache).map_err(parse_error)?;
+    Ok(elf.build_id().map_err(parse_error)?.map(bytes_to_hex))
+}
+
 pub fn analyze_public_dynamic_symbol_questions(
     summary: &ElfMetadataSummary,
 ) -> Vec<DynamicSymbolQuestionResult> {

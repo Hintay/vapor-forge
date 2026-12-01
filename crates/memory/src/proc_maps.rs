@@ -64,7 +64,7 @@ pub fn current_process_context() -> ProcessContext {
     ProcessContext {
         pid: std::process::id(),
         ppid: read_parent_pid(),
-        exe: std::fs::read_link("/proc/self/exe")
+        exe: std::env::current_exe()
             .ok()
             .map(|path| path.display().to_string()),
         arch: std::env::consts::ARCH,
@@ -72,7 +72,7 @@ pub fn current_process_context() -> ProcessContext {
 }
 
 pub fn find_proc_self_maps_targets(max_entries: usize) -> Result<Vec<ProcMapsEntry>> {
-    let maps = std::fs::read_to_string("/proc/self/maps")?;
+    let maps = read_self_maps()?;
     Ok(find_proc_maps_targets_in_text(&maps, max_entries))
 }
 
@@ -85,7 +85,7 @@ pub fn current_process_range_has_permissions(
     write: bool,
     execute: bool,
 ) -> Result<bool> {
-    let maps = std::fs::read_to_string("/proc/self/maps")?;
+    let maps = read_self_maps()?;
     Ok(maps.lines().filter_map(parse_proc_maps_entry).any(|entry| {
         range_is_contained_in_entry(&entry, address, len)
             && (!read || entry.permissions.as_bytes().first() == Some(&b'r'))
@@ -97,7 +97,7 @@ pub fn current_process_range_has_permissions(
 /// End of the readable memory around `address`: the end of the readable
 /// mapping that contains it, extended over adjacent readable mappings.
 pub fn current_process_readable_end(address: usize) -> Result<Option<usize>> {
-    let maps = std::fs::read_to_string("/proc/self/maps")?;
+    let maps = read_self_maps()?;
     Ok(readable_end_in_text(&maps, address))
 }
 
@@ -122,7 +122,7 @@ pub(crate) fn readable_end_in_text(maps: &str, address: usize) -> Option<usize> 
 /// Whether one current-process range is file-backed, readable module data and
 /// cannot be modified or executed.
 pub fn current_process_range_is_readonly_data(address: usize, len: usize) -> Result<bool> {
-    let maps = std::fs::read_to_string("/proc/self/maps")?;
+    let maps = read_self_maps()?;
     Ok(maps.lines().filter_map(parse_proc_maps_entry).any(|entry| {
         range_is_contained_in_entry(&entry, address, len)
             && entry.permissions.as_bytes().first() == Some(&b'r')
@@ -134,7 +134,7 @@ pub fn current_process_range_is_readonly_data(address: usize, len: usize) -> Res
 
 /// Validate several mappings against one `/proc/self/maps` snapshot.
 pub fn current_process_ranges_match(queries: &[ProcessRangeQuery]) -> Result<bool> {
-    let maps = std::fs::read_to_string("/proc/self/maps")?;
+    let maps = read_self_maps()?;
     let entries = maps
         .lines()
         .filter_map(parse_proc_maps_entry)
@@ -159,7 +159,7 @@ pub fn current_process_ranges_match(queries: &[ProcessRangeQuery]) -> Result<boo
 pub fn summarize_proc_self_maps_targets(
     max_entries: usize,
 ) -> Result<Vec<ProcMapsModuleInventory>> {
-    let maps = std::fs::read_to_string("/proc/self/maps")?;
+    let maps = read_self_maps()?;
     Ok(summarize_proc_maps_targets_in_text(&maps, max_entries))
 }
 
@@ -195,11 +195,31 @@ pub fn summarize_proc_maps_targets(entries: &[ProcMapsEntry]) -> Vec<ProcMapsMod
         .collect()
 }
 
+/// Address-space snapshot of this process in `/proc/self/maps` line format.
+#[cfg(target_os = "macos")]
+pub fn read_self_maps() -> Result<String> {
+    Ok(crate::macos::self_maps())
+}
+
+/// Address-space snapshot of this process in `/proc/self/maps` line format.
+#[cfg(not(target_os = "macos"))]
+pub fn read_self_maps() -> Result<String> {
+    Ok(std::fs::read_to_string("/proc/self/maps")?)
+}
+
+#[cfg(target_os = "macos")]
+fn read_parent_pid() -> Option<u32> {
+    // SAFETY: getppid has no preconditions.
+    Some(unsafe { libc::getppid() } as u32)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn read_parent_pid() -> Option<u32> {
     let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
     parse_parent_pid_from_stat(&stat)
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn parse_parent_pid_from_stat(stat: &str) -> Option<u32> {
     let after_comm = stat.rsplit_once(") ")?.1;
     after_comm.split_whitespace().nth(1)?.parse().ok()
@@ -213,7 +233,7 @@ pub(crate) fn parse_parent_pid_from_stat(stat: &str) -> Option<u32> {
 /// zero-initialised global, which is where a shared library keeps its pointer
 /// slots.
 pub fn find_proc_self_module_data(name: &str, max_entries: usize) -> Result<Vec<ModuleRange>> {
-    let maps = std::fs::read_to_string("/proc/self/maps")?;
+    let maps = read_self_maps()?;
     Ok(module_data_ranges_in_text(&maps, name, max_entries))
 }
 
@@ -274,9 +294,9 @@ pub(crate) fn parse_proc_maps_entry(line: &str) -> Option<ProcMapsEntry> {
         return None;
     }
 
-    let mut parts = line.split_whitespace();
-    let range = parts.next()?;
-    let permissions = parts.next()?;
+    let mut rest = line;
+    let range = next_field(&mut rest)?;
+    let permissions = next_field(&mut rest)?;
     if permissions.len() > 16 {
         return None;
     }
@@ -285,15 +305,16 @@ pub(crate) fn parse_proc_maps_entry(line: &str) -> Option<ProcMapsEntry> {
     let start = usize::from_str_radix(bounds.next()?, 16).ok()?;
     let end = usize::from_str_radix(bounds.next()?, 16).ok()?;
 
-    let file_offset = usize::from_str_radix(parts.next()?, 16).ok()?;
+    let file_offset = usize::from_str_radix(next_field(&mut rest)?, 16).ok()?;
 
     for _ in 0..2 {
-        parts.next()?;
+        next_field(&mut rest)?;
     }
 
     // Anonymous mappings have no path column; keeping them as empty-path entries
-    // is what makes a module's .bss visible.
-    let path = parts.next().unwrap_or("");
+    // is what makes a module's .bss visible. The path is the rest of the line,
+    // so one containing spaces stays whole.
+    let path = rest.trim();
     if path.len() > MAX_PROC_MAPS_PATH_LEN {
         return None;
     }
@@ -308,6 +329,17 @@ pub(crate) fn parse_proc_maps_entry(line: &str) -> Option<ProcMapsEntry> {
         file_offset,
         path: path.to_owned(),
     })
+}
+
+/// Split the next whitespace-delimited field off the front of `rest`.
+fn next_field<'a>(rest: &mut &'a str) -> Option<&'a str> {
+    let trimmed = rest.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    *rest = &trimmed[end..];
+    Some(&trimmed[..end])
 }
 
 pub(crate) fn range_is_contained_in_entry(

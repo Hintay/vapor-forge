@@ -10,27 +10,31 @@
 use thiserror::Error;
 
 mod elf;
+#[cfg(target_os = "macos")]
+mod macos;
 mod proc_maps;
 mod sampling;
 mod targets;
 mod util;
 
 pub use elf::{
-    analyze_public_dynamic_symbol_questions, summarize_elf_file, DynamicSymbolQuestionResult,
-    ElfMetadataLimits, ElfMetadataSummary,
+    analyze_public_dynamic_symbol_questions, elf_build_id, summarize_elf_file,
+    DynamicSymbolQuestionResult, ElfMetadataLimits, ElfMetadataSummary,
 };
+#[cfg(target_os = "macos")]
+pub use macos::{loaded_image_text, LoadedImageText};
 pub use proc_maps::{
     current_process_context, current_process_range_has_permissions,
     current_process_range_is_readonly_data, current_process_ranges_match,
     current_process_readable_end, find_proc_self_maps_targets, find_proc_self_module_data,
-    summarize_proc_maps_targets, summarize_proc_self_maps_targets, ModuleRange, ProcMapsEntry,
-    ProcMapsModuleInventory, ProcessContext, ProcessRangeQuery,
+    read_self_maps, summarize_proc_maps_targets, summarize_proc_self_maps_targets, ModuleRange,
+    ProcMapsEntry, ProcMapsModuleInventory, ProcessContext, ProcessRangeQuery,
 };
 pub use sampling::{
     sample_mapped_target_module_bytes, MappedByteSample, MappedByteSampleSkip,
     MappedByteSamplingLimits, MappedByteSamplingReport,
 };
-pub use targets::is_steam_target_name;
+pub use targets::{is_steam_target_name, STEAMCLIENT_MODULE, STEAMUI_MODULE};
 
 #[cfg(test)]
 pub(crate) use proc_maps::{
@@ -43,7 +47,7 @@ pub(crate) use util::{bytes_to_hex, fnv1a64_digest, truncate_str};
 
 #[derive(Debug, Error)]
 pub enum MemoryError {
-    #[error("failed to read /proc/self/maps: {0}")]
+    #[error("failed to read the process memory map: {0}")]
     ProcMapsReadFailed(#[from] std::io::Error),
     #[error("ELF metadata path is not a public Steam target module: {0}")]
     ElfUnsupportedTargetPath(String),
@@ -62,6 +66,8 @@ pub type Result<T> = core::result::Result<T, MemoryError>;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use super::elf_build_id;
     use super::{
         analyze_public_dynamic_symbol_questions, bytes_to_hex, find_proc_maps_targets_in_text,
         fnv1a64_digest, is_steam_target_name, module_data_ranges_in_text,
@@ -273,6 +279,28 @@ f7d85000-f7d90000 r--p 00000000 08:01 44 /tmp/steamclient.so\n";
         assert!(!summary.file_kind.is_empty());
         assert!(summary.elf_class == "ELF32" || summary.elf_class == "ELF64");
         assert!(!summary.architecture.is_empty());
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn build_id_from_headers_matches_the_full_summary() {
+        let source = std::env::current_exe().expect("test executable path should be available");
+        let work_dir =
+            std::env::temp_dir().join(format!("vapor-forge-build-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work_dir);
+        std::fs::create_dir_all(&work_dir).expect("test directory should be created");
+        let target = work_dir.join("steamclient.so");
+        std::fs::copy(&source, &target).expect("test executable should be copied");
+        let path = target.display().to_string();
+
+        let summary = summarize_elf_file(&path, ElfMetadataLimits::default())
+            .expect("target-named ELF file should summarize");
+        assert_eq!(
+            elf_build_id(&path).expect("ELF headers should parse"),
+            summary.build_id
+        );
 
         let _ = std::fs::remove_dir_all(&work_dir);
     }
