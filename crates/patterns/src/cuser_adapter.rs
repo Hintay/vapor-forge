@@ -279,6 +279,259 @@ pub fn resolve_get_steam_id_implementation(
     validate_get_steam_id(code, target, bitness).then_some(target)
 }
 
+/// arm64 forms of the adapter resolution. A secondary-base thunk is
+/// `mov xN, #-adjust; add x0, x0, xN; b implementation` (or `sub x0, x0,
+/// #adjust; b implementation`).
+pub mod arm64 {
+    use crate::arm64::{decode, trace, Insn, Origin, ZR_OR_SP};
+
+    const THUNK_SCAN: usize = 0x10;
+    const IMPLEMENTATION_SCAN: usize = 0x80;
+
+    fn insn(code: &[u8], offset: usize) -> Option<Insn> {
+        let bytes = code.get(offset..offset.checked_add(4)?)?;
+        let word = u32::from_le_bytes(bytes.try_into().ok()?);
+        Some(decode(word, offset as i64))
+    }
+
+    /// The `this` adjustment at `offset` and the offset after it.
+    fn this_adjustment(code: &[u8], offset: usize) -> Option<usize> {
+        match insn(code, offset)? {
+            Insn::SubImm { rd: 0, rn: 0, .. } => Some(offset + 4),
+            Insn::MovImm { rd, value } if rd != 0 && (value as i64) < 0 => {
+                match insn(code, offset + 4)? {
+                    Insn::AddReg {
+                        rd: 0,
+                        rn: 0,
+                        rm,
+                        shift: 0,
+                    } if rm == rd => Some(offset + 8),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Offset of the implementation behind a `this`-adjusting adapter thunk at
+    /// `offset`, or `None` when the code there is not such a thunk.
+    pub fn adapter_thunk_target(code: &[u8], offset: usize) -> Option<usize> {
+        let jump = this_adjustment(code, offset)?;
+        if jump >= offset + THUNK_SCAN {
+            return None;
+        }
+        match insn(code, jump)? {
+            Insn::B { target } => usize::try_from(target)
+                .ok()
+                .filter(|&target| target < code.len()),
+            _ => None,
+        }
+    }
+
+    /// `CUser::RequiresLegacyCDKey(this, app, has_key)` clears `*has_key`
+    /// before it can return.
+    pub fn validate_requires_legacy_cdkey(code: &[u8], offset: usize) -> bool {
+        trace(code, offset, IMPLEMENTATION_SCAN)
+            .iter()
+            .filter(|step| step.reachable)
+            .any(|step| {
+                matches!(step.insn, Insn::Store { rt: ZR_OR_SP, rn, offset: 0, size: 1, simd: false }
+                    if step.origin(rn) == Some(Origin::Argument(2)))
+            })
+    }
+
+    /// `CUser::GetSteamID` returns one 64-bit member read through `this`:
+    /// `ldr x0, [x0, #disp]; ret`, or with the secondary-base adjustment
+    /// folded in, `mov xN, #disp; ldr x0, [x0, xN]; ret`.
+    pub fn validate_get_steam_id(code: &[u8], offset: usize) -> bool {
+        let (load, ret) = match insn(code, offset) {
+            Some(Insn::MovImm { rd, .. }) if rd != 0 => match insn(code, offset + 4) {
+                Some(Insn::LoadIndexed {
+                    rt: 0,
+                    rn: 0,
+                    rm,
+                    size: 8,
+                    ..
+                }) if rm == rd => (true, offset + 8),
+                _ => (false, 0),
+            },
+            Some(Insn::Load {
+                rt: 0,
+                rn: 0,
+                size: 8,
+                simd: false,
+                ..
+            }) => (true, offset + 4),
+            _ => (false, 0),
+        };
+        load && matches!(insn(code, ret), Some(Insn::Ret))
+    }
+
+    /// Resolve the `CUser::RequiresLegacyCDKey` implementation behind the
+    /// IClientUser vtable entry at `offset`.
+    pub fn resolve_requires_legacy_cdkey_implementation(
+        code: &[u8],
+        offset: usize,
+    ) -> Option<usize> {
+        let target = adapter_thunk_target(code, offset).unwrap_or(offset);
+        validate_requires_legacy_cdkey(code, target).then_some(target)
+    }
+
+    /// Resolve the `CUser::GetSteamID` implementation behind the IClientUser
+    /// vtable entry at `offset`.
+    pub fn resolve_get_steam_id_implementation(code: &[u8], offset: usize) -> Option<usize> {
+        let target = adapter_thunk_target(code, offset).unwrap_or(offset);
+        validate_get_steam_id(code, target).then_some(target)
+    }
+
+    /// Entry argument `argument` copied into a callee-saved register.
+    fn retains(steps: &[crate::arm64::Step], argument: u8) -> bool {
+        steps.iter().filter(|step| step.reachable).any(|step| {
+            matches!(step.insn, Insn::MovReg { rd, rm }
+                if (19..=28).contains(&rd) && step.origin(rm) == Some(Origin::Argument(argument)))
+        })
+    }
+
+    fn calls(steps: &[crate::arm64::Step]) -> impl Iterator<Item = (&crate::arm64::Step, usize)> {
+        steps
+            .iter()
+            .filter(|step| step.reachable)
+            .filter_map(|step| match step.insn {
+                Insn::Bl { target } => usize::try_from(target).ok().map(|target| (step, target)),
+                _ => None,
+            })
+    }
+
+    /// `CUser::GetAppOwnershipTicketExtendedData(this, app, ticket, size,
+    /// app_offset, steam_id_offset, signature_offset, signature_size)` behind
+    /// the adapter thunk at `entry`: it keeps the buffer, its size and all
+    /// four out-parameters.
+    pub fn resolve_ticket_ext_data(code: &[u8], entry: usize) -> Option<usize> {
+        let target = adapter_thunk_target(code, entry)?;
+        let steps = trace(code, target, 0x100);
+        (2..=7)
+            .all(|argument| retains(&steps, argument))
+            .then_some(target)
+    }
+
+    /// `CUser::BUpdateAppOwnershipTicket(this, app, only_if_stale)` behind the
+    /// adapter thunk at `entry`: it tests the stale flag and asks
+    /// `CUser::CheckAppOwnership` (at `check_ownership`) about the app, on
+    /// macOS through a helper.
+    pub fn resolve_update_ticket(
+        code: &[u8],
+        entry: usize,
+        check_ownership: usize,
+    ) -> Option<usize> {
+        let target = adapter_thunk_target(code, entry)?;
+        let steps = trace(code, target, 0x200);
+        let tests_flag = steps.iter().filter(|step| step.reachable).any(|step| {
+            matches!(step.insn, Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. }
+                if step.origin(rt) == Some(Origin::Argument(2)))
+        });
+        // Asks CheckAppOwnership directly or through a helper it passes
+        // `(this, app)` to.
+        let checks_ownership = calls(&steps).any(|(step, callee)| {
+            callee == check_ownership
+                || (step.origin(0) == Some(Origin::Argument(0))
+                    && step.origin(1) == Some(Origin::Argument(1))
+                    && calls(&trace(code, callee, 0x200))
+                        .any(|(_, inner)| inner == check_ownership))
+        });
+        (retains(&steps, 1) && tests_flag && checks_ownership).then_some(target)
+    }
+
+    /// `CUser::GetEncryptedAppTicket(this, ticket, max, used)` behind the
+    /// adapter thunk at `entry`: it rejects a null `used` pointer first and
+    /// keeps all three arguments.
+    pub fn resolve_get_encrypted_ticket(code: &[u8], entry: usize) -> Option<usize> {
+        let target = adapter_thunk_target(code, entry)?;
+        let steps = trace(code, target, 0x100);
+        let null_check = steps
+            .iter()
+            .filter(|step| step.reachable)
+            .take(8)
+            .any(|step| {
+                matches!(step.insn, Insn::Cbz { rt, nonzero: false, .. }
+                if step.origin(rt) == Some(Origin::Argument(3)))
+            });
+        (null_check && (1..=3).all(|argument| retains(&steps, argument))).then_some(target)
+    }
+
+    /// `CUser::IsUserSubscribedAppInTicket(this, steam_id, app)` behind the
+    /// adapter thunk at `entry` builds the caller's game ID on the stack and
+    /// forwards to `(this, steam_id, &game_id, app)`; that callee is the hook
+    /// target, as on x86_64.
+    pub fn resolve_is_subscribed(code: &[u8], entry: usize) -> Option<usize> {
+        let wrapper = adapter_thunk_target(code, entry)?;
+        let steps = trace(code, wrapper, 0x100);
+        let mut targets = calls(&steps)
+            .filter(|(step, _)| {
+                step.origin(0) == Some(Origin::Argument(0))
+                    && step.origin(1) == Some(Origin::Argument(1))
+                    && step.origin(3) == Some(Origin::Argument(2))
+                    && matches!(step.origin(2), Some(Origin::Stack(_)))
+            })
+            .map(|(_, target)| target)
+            .collect::<Vec<_>>();
+        targets.sort_unstable();
+        targets.dedup();
+        match targets.as_slice() {
+            [target] if *target < code.len() => Some(*target),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn code(words: &[u32]) -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        }
+
+        // mov x8, #-0x1fb0; add x0, x0, x8; b +0x10
+        const THUNK: [u32; 3] = [0x9283_F5E8, 0x8B08_0000, 0x1400_0004];
+
+        #[test]
+        fn follows_the_secondary_base_thunk() {
+            let mut words = THUNK.to_vec();
+            words.extend([0xD503_201F; 3]); // nop
+            words.extend([0x3900_005F, 0xD65F_03C0]); // strb wzr, [x2]; ret
+            let code = code(&words);
+            assert_eq!(adapter_thunk_target(&code, 0), Some(0x18));
+            assert_eq!(
+                resolve_requires_legacy_cdkey_implementation(&code, 0),
+                Some(0x18)
+            );
+        }
+
+        #[test]
+        fn rejects_a_cdkey_body_without_the_flag_clear() {
+            let mut words = THUNK.to_vec();
+            words.extend([0xD503_201F; 3]);
+            words.extend([0x3900_003F, 0xD65F_03C0]); // strb wzr, [x1]; ret
+            assert_eq!(
+                resolve_requires_legacy_cdkey_implementation(&code(&words), 0),
+                None
+            );
+        }
+
+        #[test]
+        fn accepts_both_steam_id_member_reads() {
+            // mov x8, #-0x1d6e; ldr x0, [x0, x8]; ret
+            let folded = code(&[0x9283_ADA8, 0xF868_6800, 0xD65F_03C0]);
+            assert_eq!(resolve_get_steam_id_implementation(&folded, 0), Some(0));
+            // ldr x0, [x0, #0x10]; ret
+            let direct = code(&[0xF940_0800, 0xD65F_03C0]);
+            assert_eq!(resolve_get_steam_id_implementation(&direct, 0), Some(0));
+            // ldr x0, [x0, #0x10]; add x0, x0, #1; ret
+            let extra = code(&[0xF940_0800, 0x9100_0400, 0xD65F_03C0]);
+            assert_eq!(resolve_get_steam_id_implementation(&extra, 0), None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

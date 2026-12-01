@@ -293,9 +293,9 @@ fn validate_live_hotfix(
         let offset = address
             .checked_sub(code.base)
             .ok_or_else(|| format!("hotfix pattern {name:?} resolved outside the module"))?;
-        vapor_forge_patterns::full_semantic::validate_live_pattern(
+        vapor_forge_patterns::validators::validate_live_pattern(
             module,
-            std::mem::size_of::<usize>(),
+            vapor_forge_patterns::scan::CodeArch::CURRENT,
             name,
             code.bytes,
             offset,

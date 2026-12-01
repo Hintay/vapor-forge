@@ -212,6 +212,50 @@ pub fn scan_file(path: &Path, interfaces: Option<&[String]>) -> Result<VtableSca
     })
 }
 
+/// arm64 form of [`config_store_uint64_wrapper_evidence`]: the IPC wrapper
+/// keeps `this`, serializes the store handle as a dword and the value as a
+/// qword, passes the key to the string writer, and returns the decoded
+/// uint64 (`GetUint64`) or the success bit (`SetUint64`).
+#[cfg(any(feature = "tools", feature = "runtime-semantic"))]
+pub fn config_store_uint64_wrapper_evidence_arm64(
+    bytes: &[u8],
+    method: ConfigStoreUint64Method,
+) -> ConfigStoreUint64AbiEvidence {
+    use crate::arm64::{trace, Insn, Origin};
+
+    let from = |step: &crate::arm64::Step, register: u8, argument: u8| {
+        step.origin(register) == Some(Origin::Argument(argument))
+    };
+    let mut evidence = ConfigStoreUint64AbiEvidence::default();
+    for step in trace(bytes, 0, bytes.len())
+        .iter()
+        .filter(|step| step.reachable)
+    {
+        match step.insn {
+            Insn::MovReg { rd, rm } => {
+                evidence.this_argument |= (19..=28).contains(&rd) && from(step, rm, 0);
+                evidence.key_argument |= rd == 1 && from(step, rm, 2);
+                evidence.return_value |= method == ConfigStoreUint64Method::Get
+                    && rd == 0
+                    && evidence.qword_serialization;
+            }
+            Insn::Store { rt, size, .. } => {
+                evidence.store_argument |= size == 4 && from(step, rt, 1);
+                evidence.value_argument |= size == 8 && from(step, rt, 3);
+            }
+            Insn::MovImm { rd: 2, value: 4 } => evidence.dword_serialization = true,
+            Insn::MovImm { rd: 2, value: 8 } => evidence.qword_serialization = true,
+            Insn::AndImm { rd: 0, imm: 1, .. } => {
+                evidence.return_value |=
+                    method == ConfigStoreUint64Method::Set && evidence.qword_serialization;
+            }
+            Insn::Ret => break,
+            _ => {}
+        }
+    }
+    evidence
+}
+
 #[cfg(any(feature = "tools", feature = "runtime-semantic"))]
 pub fn config_store_uint64_wrapper_evidence(
     bytes: &[u8],
@@ -756,6 +800,67 @@ mod tests {
     use iced_x86::code_asm::*;
 
     use super::*;
+
+    /// A synthetic arm64 IPC wrapper with the config-store uint64 ABI.
+    fn wrapper_arm64(method: ConfigStoreUint64Method, include_key: bool) -> Vec<u8> {
+        let mut words = vec![
+            0xAA00_03F3, // mov x19, x0
+            0xAA01_03F6, // mov x22, x1
+            0xAA02_03F5, // mov x21, x2
+            0xAA03_03F4, // mov x20, x3
+            0xB81D_83B6, // stur w22, [x29, #-0x28]
+            0x5280_0082, // mov w2, #4
+            0x9400_0000, // bl
+        ];
+        if include_key {
+            words.extend([0xAA15_03E1, 0x9400_0000]); // mov x1, x21; bl
+        }
+        words.extend([
+            0xF81D_83B4, // stur x20, [x29, #-0x28]
+            0x5280_0102, // mov w2, #8
+            0x9400_0000, // bl
+        ]);
+        words.push(match method {
+            ConfigStoreUint64Method::Get => 0xAA13_03E0, // mov x0, x19
+            ConfigStoreUint64Method::Set => 0x1200_0260, // and w0, w19, #1
+        });
+        words.push(0xD65F_03C0); // ret
+        words
+            .iter()
+            .flat_map(|word: &u32| word.to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn arm64_config_store_wrappers_match_their_abi() {
+        for method in [ConfigStoreUint64Method::Get, ConfigStoreUint64Method::Set] {
+            let evidence =
+                config_store_uint64_wrapper_evidence_arm64(&wrapper_arm64(method, true), method);
+            assert!(
+                evidence.is_complete(),
+                "{method:?}: {}",
+                evidence.describe()
+            );
+        }
+    }
+
+    #[test]
+    fn arm64_config_store_wrapper_rejects_missing_key_and_wrong_return() {
+        let set = ConfigStoreUint64Method::Set;
+        let get = ConfigStoreUint64Method::Get;
+        assert!(
+            !config_store_uint64_wrapper_evidence_arm64(&wrapper_arm64(set, false), set)
+                .key_argument
+        );
+        assert!(
+            !config_store_uint64_wrapper_evidence_arm64(&wrapper_arm64(set, true), get)
+                .return_value
+        );
+        assert!(
+            !config_store_uint64_wrapper_evidence_arm64(&wrapper_arm64(get, true), set)
+                .return_value
+        );
+    }
 
     fn wrapper64(method: ConfigStoreUint64Method, include_key: bool) -> Vec<u8> {
         let mut asm = CodeAssembler::new(64).unwrap();

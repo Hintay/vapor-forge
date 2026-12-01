@@ -47,6 +47,78 @@ pub fn decode_abi(bitness: u32, code: &[u8], offset: usize) -> Option<EnvWriterA
     }
 }
 
+/// arm64 form of [`decode_abi`]: an argument is read when the body copies,
+/// stores, tests or addresses through the register that still holds it.
+pub mod arm64 {
+    use super::{EnvWriterAbi, WINDOW};
+    use crate::arm64::{trace, Insn, Origin, Step};
+
+    fn reads(step: &Step, argument: u8) -> bool {
+        let from = |register: u8| step.origin(register) == Some(Origin::Argument(argument));
+        match step.insn {
+            Insn::MovReg { rm, .. } => from(rm),
+            Insn::Store { rt, rn, .. } => from(rt) || from(rn),
+            Insn::StorePair { rt, rt2, .. } => from(rt) || from(rt2),
+            Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. } => from(rt),
+            Insn::CmpImm { rn, .. } | Insn::TstImm { rn, .. } => from(rn),
+            Insn::CmpReg { rn, rm } => from(rn) || from(rm),
+            Insn::Load { rn, .. } | Insn::AddImm { rn, .. } => from(rn),
+            _ => false,
+        }
+    }
+
+    pub fn decode_abi(code: &[u8], offset: usize) -> Option<EnvWriterAbi> {
+        let steps = trace(code, offset, WINDOW);
+        let read = |argument: u8| {
+            steps
+                .iter()
+                .filter(|step| step.reachable)
+                .any(|step| reads(step, argument))
+        };
+        if !read(1) {
+            return None;
+        }
+        match (read(3), read(4)) {
+            (false, false) => Some(EnvWriterAbi::KeyValue),
+            (true, true) => Some(EnvWriterAbi::KeyValueSeparator),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn bytes(words: &[u32]) -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        }
+
+        #[test]
+        fn counts_the_arguments_the_writer_keeps() {
+            let five = bytes(&[
+                0xAA04_03F4, // mov x20, x4
+                0xAA03_03F5, // mov x21, x3
+                0xAA02_03F6, // mov x22, x2
+                0xAA01_03F7, // mov x23, x1
+                0xD65F_03C0, // ret
+            ]);
+            assert_eq!(decode_abi(&five, 0), Some(EnvWriterAbi::KeyValueSeparator));
+            let three = bytes(&[
+                0xAA02_03F4, // mov x20, x2
+                0xF9000FE1,  // str x1, [sp, #0x18]
+                0xD65F_03C0, // ret
+            ]);
+            assert_eq!(decode_abi(&three, 0), Some(EnvWriterAbi::KeyValue));
+            let one_extra = bytes(&[
+                0xAA03_03F5, // mov x21, x3
+                0xAA01_03F7, // mov x23, x1
+                0xD65F_03C0, // ret
+            ]);
+            assert_eq!(decode_abi(&one_extra, 0), None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -426,6 +426,417 @@ fn read_i32(code: &[u8], offset: usize) -> Option<i32> {
     read_u32(code, offset).map(|value| value as i32)
 }
 
+/// arm64 form of [`decode`]. The site allocates the item, then hands it to
+/// an out-of-line `CWorkItem` base constructor that writes the refcount,
+/// the timer vptrs and the sentinels; those come from that constructor. The
+/// pool global is loaded with `adrp`/`add`/`ldr x0` before the enqueue call.
+pub mod arm64 {
+    use std::collections::{HashMap, HashSet};
+
+    use super::{WorkItemSite, MAX_ITEM_SIZE, MIN_ITEM_SIZE, MIN_TIMER_VPTRS, WINDOW};
+    use crate::arm64::{decode as decode_insn, Insn, ZR_OR_SP};
+
+    /// Longest base constructor walked before giving up.
+    const CONSTRUCTOR_WINDOW: usize = 0x200;
+
+    fn insn_at(code: &[u8], offset: usize) -> Option<Insn> {
+        let bytes = code.get(offset..offset.checked_add(4)?)?;
+        Some(decode_insn(
+            u32::from_le_bytes(bytes.try_into().ok()?),
+            offset as i64,
+        ))
+    }
+
+    /// Known register contents of a straight-line walk. Addresses are
+    /// offsets into `code`.
+    struct Machine<'a> {
+        code: &'a [u8],
+        constants: [Option<u64>; 32],
+        vectors: [Option<[u64; 2]>; 32],
+    }
+
+    impl<'a> Machine<'a> {
+        fn new(code: &'a [u8]) -> Self {
+            Self {
+                code,
+                constants: [None; 32],
+                vectors: [None; 32],
+            }
+        }
+
+        fn reset(&mut self) {
+            self.constants = [None; 32];
+            self.vectors = [None; 32];
+        }
+
+        /// The value `register` holds as a store source.
+        fn value(&self, register: u8) -> Option<u64> {
+            if register == ZR_OR_SP {
+                Some(0)
+            } else {
+                self.constants[usize::from(register)]
+            }
+        }
+
+        fn step(&mut self, insn: Insn) {
+            let constant = match insn {
+                Insn::MovImm { rd, value } => Some((rd, Some(value))),
+                Insn::Movk { rd, imm, shift } => Some((
+                    rd,
+                    self.constants[usize::from(rd)]
+                        .map(|value| (value & !(0xFFFF << shift)) | (u64::from(imm) << shift)),
+                )),
+                Insn::Adrp { rd, page } => Some((rd, Some(page as u64))),
+                Insn::AddImm { rd, rn, imm } if rn != ZR_OR_SP => Some((
+                    rd,
+                    self.constants[usize::from(rn)].map(|base| base.wrapping_add(imm)),
+                )),
+                Insn::MovReg { rd, rm } => Some((rd, self.value(rm))),
+                _ => None,
+            };
+            if let Insn::Load {
+                rt,
+                rn,
+                offset,
+                simd: true,
+                size,
+                ..
+            } = insn
+            {
+                self.vectors[usize::from(rt)] = (size == 16)
+                    .then(|| self.constants[usize::from(rn)])
+                    .flatten()
+                    .and_then(|base| {
+                        let at = usize::try_from(base.wrapping_add(offset as u64)).ok()?;
+                        let bytes = self.code.get(at..at.checked_add(16)?)?;
+                        Some([
+                            u64::from_le_bytes(bytes[..8].try_into().ok()?),
+                            u64::from_le_bytes(bytes[8..].try_into().ok()?),
+                        ])
+                    });
+            }
+            match constant {
+                Some((rd, value)) if rd != ZR_OR_SP => self.constants[usize::from(rd)] = value,
+                Some(_) => {}
+                None => {
+                    for written in insn.written().into_iter().flatten() {
+                        if written != ZR_OR_SP {
+                            self.constants[usize::from(written)] = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        fn call(&mut self) {
+            for register in 0..=18 {
+                self.constants[register] = None;
+            }
+            self.vectors = [None; 32];
+        }
+    }
+
+    /// `(field, width, value)` for every store with a known value the base
+    /// constructor at `constructor` makes into the object it receives in x0.
+    /// A 16-byte vector store is split into two 8-byte fields.
+    fn constructor_stores(code: &[u8], constructor: usize) -> Vec<(usize, usize, u64)> {
+        let mut machine = Machine::new(code);
+        let mut object = HashSet::from([0u8]);
+        let mut stores = Vec::new();
+        let end = constructor.saturating_add(CONSTRUCTOR_WINDOW);
+        for offset in (constructor..end).step_by(4) {
+            let Some(insn) = insn_at(code, offset) else {
+                break;
+            };
+            match insn {
+                Insn::Store {
+                    rt,
+                    rn,
+                    offset: field,
+                    size,
+                    simd,
+                } if object.contains(&rn) && field >= 0 => {
+                    let field = field as usize;
+                    if simd && size == 16 {
+                        if let Some([low, high]) = machine.vectors[usize::from(rt)] {
+                            stores.push((field, 8, low));
+                            stores.push((field + 8, 8, high));
+                        }
+                    } else if !simd {
+                        if let Some(value) = machine.value(rt) {
+                            stores.push((field, usize::from(size), value));
+                        }
+                    }
+                }
+                Insn::StorePair {
+                    rt,
+                    rt2,
+                    rn,
+                    offset: field,
+                    size: size @ (4 | 8),
+                    writeback: false,
+                } if object.contains(&rn) && field >= 0 => {
+                    let field = field as usize;
+                    let width = usize::from(size);
+                    for (register, at) in [(rt, field), (rt2, field + width)] {
+                        if let Some(value) = machine.value(register) {
+                            stores.push((at, width, value));
+                        }
+                    }
+                }
+                Insn::Ret
+                | Insn::B { .. }
+                | Insn::Br { .. }
+                | Insn::Bl { .. }
+                | Insn::Blr { .. } => break,
+                _ => {}
+            }
+            if let Insn::MovReg { rd, rm } = insn {
+                if object.contains(&rm) {
+                    object.insert(rd);
+                } else {
+                    object.remove(&rd);
+                }
+            } else {
+                for written in written(insn) {
+                    object.remove(&written);
+                }
+            }
+            machine.step(insn);
+        }
+        stores
+    }
+
+    /// General registers `insn` may overwrite. SIMD and floating-point data
+    /// processing (`movi v0.2d, #0` while zeroing) writes vector registers
+    /// only, whose numbers the generic decoder would mistake for x0..x31.
+    fn written(insn: Insn) -> impl Iterator<Item = u8> {
+        let vector_only = matches!(insn, Insn::Other(word) if word & 0x0E00_0000 == 0x0E00_0000);
+        insn.written()
+            .into_iter()
+            .flatten()
+            .filter(move |_| !vector_only)
+    }
+
+    fn all_ones(width: usize) -> u64 {
+        if width >= 8 {
+            u64::MAX
+        } else {
+            (1u64 << (width * 8)) - 1
+        }
+    }
+
+    pub fn decode(
+        code_base: usize,
+        code: &[u8],
+        site: usize,
+    ) -> Result<WorkItemSite, &'static str> {
+        let start = site
+            .checked_sub(code_base)
+            .ok_or("site precedes the code region")?;
+        let end = code.len().min(start.saturating_add(WINDOW));
+        let mut machine = Machine::new(code);
+        let mut item: HashSet<u8> = HashSet::new();
+        // Global slots whose pointer each register holds. Builds load the pool
+        // before or after allocating the item.
+        let mut loaded: [Option<u64>; 32] = [None; 32];
+        let mut item_size = None;
+        let mut stores = None;
+        let mut pool_slot = None;
+        let mut add_work_item = None;
+        for offset in (start..end).step_by(4) {
+            let Some(insn) = insn_at(code, offset) else {
+                break;
+            };
+            match insn {
+                Insn::Bl { target } => {
+                    let target = usize::try_from(target).map_err(|_| "call outside the code")?;
+                    if item_size.is_none() {
+                        if let Some(size) = machine.constants[0]
+                            .and_then(|size| usize::try_from(size).ok())
+                            .filter(|size| (MIN_ITEM_SIZE..=MAX_ITEM_SIZE).contains(size))
+                        {
+                            item_size = Some(size);
+                            machine.call();
+                            loaded[..=18].fill(None);
+                            item = HashSet::from([0]);
+                            continue;
+                        }
+                    } else if stores.is_none() && item.contains(&0) {
+                        stores = Some(constructor_stores(code, target));
+                    } else if stores.is_some() && item.contains(&1) {
+                        if let Some(slot) = loaded[0] {
+                            pool_slot = Some(slot);
+                            add_work_item = Some(target);
+                            break;
+                        }
+                    }
+                    machine.call();
+                    loaded[..=18].fill(None);
+                    item.retain(|register| *register >= 19);
+                    continue;
+                }
+                Insn::B { .. } | Insn::Br { .. } | Insn::Ret => {
+                    machine.reset();
+                    loaded = [None; 32];
+                    if item_size.is_none() {
+                        item.clear();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let loaded_slot = match insn {
+                Insn::Load {
+                    rn,
+                    offset: field,
+                    size: 8,
+                    simd: false,
+                    ..
+                } => machine.constants[usize::from(rn)].map(|base| base.wrapping_add(field as u64)),
+                Insn::MovReg { rm, .. } if rm != ZR_OR_SP => loaded[usize::from(rm)],
+                _ => None,
+            };
+            if let Insn::MovReg { rd, rm } = insn {
+                if item.contains(&rm) {
+                    item.insert(rd);
+                } else {
+                    item.remove(&rd);
+                }
+            } else {
+                for written in written(insn) {
+                    item.remove(&written);
+                }
+            }
+            for written in written(insn) {
+                if written != ZR_OR_SP {
+                    loaded[usize::from(written)] = None;
+                }
+            }
+            if let Insn::Load { rt, .. } | Insn::MovReg { rd: rt, .. } = insn {
+                if rt != ZR_OR_SP && loaded_slot.is_some() {
+                    loaded[usize::from(rt)] = loaded_slot;
+                }
+            }
+            machine.step(insn);
+        }
+
+        let item_size = item_size.ok_or("no allocation size at the site")?;
+        if item_size % 8 != 0 {
+            return Err("implausible work item size");
+        }
+        let stores = stores.ok_or("no base constructor call on the new item")?;
+        let pool_slot = pool_slot.ok_or("no dereferenced pool global at the site")?;
+        let add_work_item = add_work_item.ok_or("no enqueue call after the work item is built")?;
+
+        let mut pointers: HashMap<u64, Vec<usize>> = HashMap::new();
+        for &(field, width, value) in &stores {
+            if width == 8 && value != 0 && value != u64::MAX {
+                pointers.entry(value).or_default().push(field);
+            }
+        }
+        let (timer_vtable, mut timer_vptr_offsets) = pointers
+            .into_iter()
+            .filter(|(_, fields)| fields.len() >= MIN_TIMER_VPTRS)
+            .max_by_key(|(_, fields)| fields.len())
+            .ok_or("no repeated vtable store in the constructor")?;
+        timer_vptr_offsets.sort_unstable();
+        timer_vptr_offsets.dedup();
+        let ones = stores
+            .iter()
+            .filter(|&&(_, width, value)| width == 4 && value == 1)
+            .map(|&(field, _, _)| field)
+            .collect::<Vec<_>>();
+        let [refcount_offset] = ones[..] else {
+            return Err("the work item has no single field initialised to 1");
+        };
+        if refcount_offset % 4 != 0 {
+            return Err("the refcount field is not 4-byte aligned");
+        }
+        let mut sentinels = stores
+            .iter()
+            .filter(|&&(_, width, value)| width <= 8 && value == all_ones(width))
+            .map(|&(field, width, _)| (field, width))
+            .collect::<Vec<_>>();
+        sentinels.sort_unstable();
+        sentinels.dedup();
+        if timer_vptr_offsets
+            .iter()
+            .map(|&offset| (offset, 8))
+            .chain(sentinels.iter().copied())
+            .chain(std::iter::once((refcount_offset, 4)))
+            .any(|(offset, width)| offset + width > item_size)
+        {
+            return Err("an initialised field is outside the work item");
+        }
+        Ok(WorkItemSite {
+            pool_slot: code_base.wrapping_add(pool_slot as usize),
+            timer_vtable: code_base.wrapping_add(timer_vtable as usize),
+            item_size,
+            timer_vptr_offsets,
+            refcount_offset,
+            sentinel_offsets: sentinels,
+            add_work_item: code_base.wrapping_add(add_work_item),
+        })
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// `bl` from `from` to `to`.
+        fn bl(from: usize, to: usize) -> u32 {
+            0x9400_0000 | (((to as i64 - from as i64) / 4) as u32 & 0x03FF_FFFF)
+        }
+
+        fn bytes(words: &[u32]) -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        }
+
+        #[test]
+        fn reads_the_item_layout_from_the_base_constructor() {
+            let mut words = vec![
+                0x5280_1D00, // mov w0, #0xe8
+                bl(4, 0x200),
+                0xAA00_03F4, // mov x20, x0
+                bl(12, 0x100),
+                0xB000_0008, // adrp x8, +0x1000
+                0x9101_E108, // add x8, x8, #0x78
+                0xF940_0100, // ldr x0, [x8]
+                0xAA14_03E1, // mov x1, x20
+                bl(32, 0x300),
+                0xD65F_03C0, // ret
+            ];
+            words.resize(0x40, 0xD503_201F);
+            words.extend([
+                0x5280_0028, // mov w8, #1
+                0xB900_0808, // str w8, [x0, #8]
+                0xB000_0008, // adrp x8, +0x1000
+                0x9110_0108, // add x8, x8, #0x400
+                0xF900_2008, // str x8, [x0, #0x40]
+                0xF900_3008, // str x8, [x0, #0x60]
+                0xF900_4008, // str x8, [x0, #0x80]
+                0x1280_0008, // mov w8, #-1
+                0xB900_D808, // str w8, [x0, #0xd8]
+                0xD65F_03C0, // ret
+            ]);
+            words.resize(0x100, 0xD503_201F);
+            let site = decode(0x10_0000, &bytes(&words), 0x10_0000).unwrap();
+            assert_eq!(
+                site,
+                WorkItemSite {
+                    pool_slot: 0x10_1078,
+                    timer_vtable: 0x10_1400,
+                    item_size: 0xe8,
+                    timer_vptr_offsets: vec![0x40, 0x60, 0x80],
+                    refcount_offset: 8,
+                    sentinel_offsets: vec![(0xd8, 4)],
+                    add_work_item: 0x10_0300,
+                }
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

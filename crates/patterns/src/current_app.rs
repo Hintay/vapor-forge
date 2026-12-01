@@ -514,6 +514,175 @@ pub fn validate_helper(code: &[u8], text_vaddr: u64, offset: usize, bitness: u32
     false
 }
 
+/// arm64 form of the resolver. The call site loads the engine with
+/// `adrp xN, slot@page; add xN, xN, slot@pageoff; ldr x0, [xN]` (or the
+/// offset folded into the load) and calls the helper right after.
+pub mod arm64 {
+    use super::{CurrentAppSite, ADAPTER_SCAN, NODE_KEY, NODE_VALUE, SLOT_LOAD_LOOKAHEAD};
+    use crate::arm64::{decode, trace, Insn, Origin};
+
+    /// Fixed-width instructions make the helper longer than on x86; only
+    /// reachable instructions count, so code past its return is ignored.
+    const HELPER_SCAN: usize = 0x100;
+
+    fn decoded(code: &[u8], text_vaddr: u64, offset: usize, len: usize) -> Vec<(usize, Insn)> {
+        let end = code.len().min(offset.saturating_add(len));
+        (offset..end)
+            .step_by(4)
+            .filter_map(|at| {
+                let word = u32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?);
+                Some((at, decode(word, (text_vaddr + at as u64) as i64)))
+            })
+            .collect()
+    }
+
+    fn sites(instructions: &[(usize, Insn)]) -> Vec<(u64, u64)> {
+        let mut sites = Vec::new();
+        for (index, &(_, insn)) in instructions.iter().enumerate() {
+            let Insn::Adrp { rd, page } = insn else {
+                continue;
+            };
+            let mut slot = page as u64;
+            let window = index + 1..(index + 1 + SLOT_LOAD_LOOKAHEAD).min(instructions.len());
+            for next_index in window {
+                let next = instructions[next_index].1;
+                match next {
+                    Insn::AddImm { rd: d, rn, imm } if d == rd && rn == rd => {
+                        slot = slot.wrapping_add(imm);
+                        continue;
+                    }
+                    Insn::Load {
+                        rt: 0,
+                        rn,
+                        offset,
+                        size: 8,
+                        simd: false,
+                        ..
+                    } if rn == rd => {
+                        if let Some(&(_, Insn::Bl { target })) = instructions.get(next_index + 1) {
+                            sites.push((slot.wrapping_add(offset as u64), target as u64));
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+                if next.written().contains(&Some(rd)) || next.written().contains(&Some(0)) {
+                    break;
+                }
+            }
+        }
+        sites
+    }
+
+    /// Resolve the engine slot and lookup helper used by the adapter at
+    /// `adapter_offset`. Exactly one validated site must exist.
+    pub fn resolve(code: &[u8], text_vaddr: u64, adapter_offset: usize) -> Option<CurrentAppSite> {
+        let instructions = decoded(code, text_vaddr, adapter_offset, ADAPTER_SCAN);
+        let mut found = sites(&instructions)
+            .into_iter()
+            .filter_map(|(engine_slot, helper_va)| {
+                let helper = usize::try_from(helper_va.checked_sub(text_vaddr)?).ok()?;
+                validate_helper(code, helper).then_some(CurrentAppSite {
+                    engine_slot,
+                    helper,
+                })
+            })
+            .collect::<Vec<_>>();
+        found.sort_unstable_by_key(|site| (site.engine_slot, site.helper));
+        found.dedup();
+        match found.as_slice() {
+            [site] => Some(*site),
+            _ => None,
+        }
+    }
+
+    /// The helper reads the current pipe and the tree from the engine, walks
+    /// 0x18-byte nodes comparing the pipe with `node->key`, and returns
+    /// `node->value`. It is a leaf.
+    pub fn validate_helper(code: &[u8], offset: usize) -> bool {
+        let steps = trace(code, offset, HELPER_SCAN);
+        let reachable = || steps.iter().filter(|step| step.reachable);
+        if reachable().any(|step| matches!(step.insn, Insn::Bl { .. } | Insn::Blr { .. })) {
+            return false;
+        }
+        let member_loads = reachable()
+            .filter(|step| {
+                matches!(step.insn, Insn::Load { rn, simd: false, .. }
+                    if step.origin(rn) == Some(Origin::Argument(0)))
+            })
+            .count();
+        let compares_key = reachable().enumerate().any(|(index, step)| {
+            matches!(step.insn, Insn::Load { offset, size: 4, simd: false, .. } if offset as u64 == NODE_KEY)
+                && steps
+                    .iter()
+                    .filter(|step| step.reachable)
+                    .skip(index + 1)
+                    .take(3)
+                    .any(|next| matches!(next.insn, Insn::CmpReg { .. }))
+        });
+        let node_stride =
+            reachable().any(|step| matches!(step.insn, Insn::MovImm { value: 0x18, .. }));
+        let returns_value = reachable().enumerate().any(|(index, step)| {
+            matches!(step.insn, Insn::Load { rt: 0, offset, size: 4, simd: false, .. } if offset as u64 == NODE_VALUE)
+                && steps
+                    .iter()
+                    .filter(|step| step.reachable)
+                    .nth(index + 1)
+                    .is_some_and(|next| matches!(next.insn, Insn::Ret))
+        });
+        member_loads >= 3 && compares_key && node_stride && returns_value
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const HELPER: [u32; 11] = [
+            0xB941_3009, // ldr w9, [x0, #0x130]
+            0xB945_000D, // ldr w13, [x0, #0x1450]
+            0xF94A_3408, // ldr x8, [x0, #0x1468]
+            0x5280_030B, // mov w11, #0x18
+            0xB940_110E, // ldr w14, [x8, #0x10]
+            0x6B0E_013F, // cmp w9, w14
+            0x5400_0061, // b.ne +0xc
+            0xB940_1500, // ldr w0, [x8, #0x14]
+            0xD65F_03C0, // ret
+            0x5280_0000, // mov w0, #0
+            0xD65F_03C0, // ret
+        ];
+
+        fn image(helper: &[u32]) -> Vec<u8> {
+            let mut words = vec![
+                0xB000_0008, // adrp x8, +0x1000
+                0x9132_A108, // add x8, x8, #0xca8
+                0xF940_0100, // ldr x0, [x8]
+                0x9400_000D, // bl 0x40
+            ];
+            words.resize(0x10, 0xD503_201F); // nop
+            words.extend_from_slice(helper);
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        }
+
+        #[test]
+        fn resolves_the_engine_slot_and_helper() {
+            assert_eq!(
+                resolve(&image(&HELPER), 0, 0),
+                Some(CurrentAppSite {
+                    engine_slot: 0x1ca8,
+                    helper: 0x40,
+                })
+            );
+        }
+
+        #[test]
+        fn rejects_a_helper_that_calls_out() {
+            let mut helper = HELPER;
+            helper[3] = 0x9400_0000; // bl
+            assert_eq!(resolve(&image(&helper), 0, 0), None);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{resolve, validate_helper, CurrentAppSite};

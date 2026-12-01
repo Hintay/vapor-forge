@@ -1,17 +1,127 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::elf::{ElfImage, ExecutableSegment};
+use crate::elf::ElfImage;
+use crate::macho::{is_macho, MachCpu, MachOImage};
 use crate::registry::{FollowMode, PatternDef, RuntimePatternEntry};
 use crate::{
-    find_entry_pushes, find_prologue_upwards, follow_last_call_before_ret, follow_relative_call,
-    Pattern,
+    arm64, find_entry_pushes, find_prologue_upwards, follow_last_call_before_ret,
+    follow_relative_call, Pattern,
 };
 
 const FOLLOW_CALL_SCAN_BYTES: usize = 256;
 const UPWARD_SCAN_BYTES: usize = 0x10000;
 
 pub use crate::elf::ElfClass;
+
+/// Instruction set of scanned code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CodeArch {
+    X86,
+    X86_64,
+    Arm64,
+}
+
+impl CodeArch {
+    /// The instruction set this build runs on.
+    #[cfg(target_arch = "x86")]
+    pub const CURRENT: Self = Self::X86;
+    /// The instruction set this build runs on.
+    #[cfg(target_arch = "x86_64")]
+    pub const CURRENT: Self = Self::X86_64;
+    /// The instruction set this build runs on.
+    #[cfg(target_arch = "aarch64")]
+    pub const CURRENT: Self = Self::Arm64;
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::X86 => "x86",
+            Self::X86_64 => "x86_64",
+            Self::Arm64 => "arm64",
+        }
+    }
+
+    pub fn bits(self) -> u8 {
+        match self {
+            Self::X86 => 32,
+            Self::X86_64 | Self::Arm64 => 64,
+        }
+    }
+
+    /// Byte alignment every instruction start has.
+    pub fn instruction_alignment(self) -> usize {
+        match self {
+            Self::X86 | Self::X86_64 => 1,
+            Self::Arm64 => 4,
+        }
+    }
+}
+
+/// The code a pattern set is resolved against: an image's executable bytes,
+/// their instruction set, and known function entries as offsets into them.
+#[derive(Clone, Debug)]
+pub struct CodeView<'a> {
+    pub bytes: &'a [u8],
+    pub arch: CodeArch,
+    pub function_starts: Vec<usize>,
+    pub file_offset: u64,
+    pub vaddr: u64,
+}
+
+impl<'a> CodeView<'a> {
+    /// Bare bytes with no image metadata.
+    pub fn raw(bytes: &'a [u8], arch: CodeArch) -> Self {
+        Self {
+            bytes,
+            arch,
+            function_starts: Vec::new(),
+            file_offset: 0,
+            vaddr: 0,
+        }
+    }
+
+    /// The executable code of an ELF file, or the arm64 `__TEXT` segment of
+    /// a Mach-O or universal file.
+    pub fn from_file(data: &'a [u8]) -> Result<Self, String> {
+        if is_macho(data) {
+            return Self::from_macho(&MachOImage::parse(data, MachCpu::Arm64)?);
+        }
+        let segment = ElfImage::parse(data)?.largest_executable_segment()?;
+        Ok(Self {
+            bytes: segment.bytes,
+            arch: match segment.elf_class {
+                ElfClass::Elf32 => CodeArch::X86,
+                ElfClass::Elf64 => CodeArch::X86_64,
+            },
+            function_starts: Vec::new(),
+            file_offset: segment.file_offset,
+            vaddr: segment.vaddr,
+        })
+    }
+
+    pub fn from_macho(image: &MachOImage<'a>) -> Result<Self, String> {
+        let text = image
+            .segment("__TEXT")
+            .ok_or_else(|| "Mach-O image has no __TEXT segment".to_owned())?;
+        let bytes = image.segment_bytes(text)?;
+        let function_starts = image
+            .function_starts()?
+            .into_iter()
+            .filter_map(|address| usize::try_from(address.checked_sub(text.vmaddr)?).ok())
+            .filter(|&offset| offset < bytes.len())
+            .collect();
+        Ok(Self {
+            bytes,
+            arch: match image.cpu {
+                MachCpu::Arm64 => CodeArch::Arm64,
+                MachCpu::X86_64 => CodeArch::X86_64,
+            },
+            function_starts,
+            file_offset: text.fileoff,
+            vaddr: text.vmaddr,
+        })
+    }
+}
 
 /// Borrowed view of one pattern variant.
 ///
@@ -65,7 +175,7 @@ impl<'a> From<&'a (String, RuntimePatternEntry)> for PatternRef<'a> {
 pub struct ModuleScanReport {
     pub module: String,
     pub path: PathBuf,
-    pub elf_class: ElfClass,
+    pub arch: CodeArch,
     pub text_file_off: u64,
     pub text_vaddr: u64,
     pub text_size: usize,
@@ -141,7 +251,7 @@ pub fn scan_module(
     patterns: &[PatternRef<'_>],
     accept: Option<CandidateCheck<'_>>,
 ) -> Result<ModuleScanReport, String> {
-    let segment = executable_segment(data)?;
+    let code = CodeView::from_file(data)?;
     let variants = patterns
         .iter()
         .copied()
@@ -154,19 +264,16 @@ pub fn scan_module(
     let variants = select_variants_for_library_path(&variants, path);
     let entries = group_variants(&variants)
         .into_iter()
-        .map(|group| {
-            let bitness = u32::from(segment.elf_class.bits());
-            scan_entry_group(segment.bytes, bitness, &group, accept)
-        })
+        .map(|group| scan_entry_group(&code, &group, accept))
         .collect();
 
     Ok(ModuleScanReport {
         module: module.to_owned(),
         path: path.to_owned(),
-        elf_class: segment.elf_class,
-        text_file_off: segment.file_offset,
-        text_vaddr: segment.vaddr,
-        text_size: segment.bytes.len(),
+        arch: code.arch,
+        text_file_off: code.file_offset,
+        text_vaddr: code.vaddr,
+        text_size: code.bytes.len(),
         entries,
     })
 }
@@ -219,13 +326,12 @@ pub fn group_variants<'a>(entries: &[PatternRef<'a>]) -> Vec<Vec<PatternRef<'a>>
 }
 
 fn scan_entry_group(
-    haystack: &[u8],
-    bitness: u32,
+    code: &CodeView<'_>,
     entries: &[PatternRef<'_>],
     accept: Option<CandidateCheck<'_>>,
 ) -> PatternScanEntry {
     let entry = entries[0];
-    match resolve_entry_group_with(haystack, bitness, entries, accept) {
+    match resolve_entry_group_with(code, entries, accept) {
         Ok(result) => PatternScanEntry {
             name: entry.name.to_owned(),
             status: PatternScanStatus::Ok,
@@ -267,25 +373,23 @@ pub struct VariantTarget {
 
 /// Resolve every variant of one pattern group and require them to agree.
 pub fn resolve_entry_group(
-    haystack: &[u8],
-    bitness: u32,
+    code: &CodeView<'_>,
     entries: &[PatternRef<'_>],
 ) -> Result<ResolveResult, ResolveError> {
-    resolve_entry_group_with(haystack, bitness, entries, None)
+    resolve_entry_group_with(code, entries, None)
 }
 
 /// [`resolve_entry_group`] with a candidate check that settles patterns
 /// matching more than once.
 pub fn resolve_entry_group_with(
-    haystack: &[u8],
-    bitness: u32,
+    code: &CodeView<'_>,
     entries: &[PatternRef<'_>],
     accept: Option<CandidateCheck<'_>>,
 ) -> Result<ResolveResult, ResolveError> {
     let mut best_error = None;
     let mut successes = Vec::new();
     for (variant_index, entry) in entries.iter().enumerate() {
-        match resolve_entry(haystack, bitness, entry, accept) {
+        match resolve_entry(code, entry, accept) {
             Ok(mut result) => {
                 result.variant_index = variant_index;
                 successes.push(result);
@@ -410,25 +514,36 @@ impl fmt::Display for ResolveError {
 }
 
 fn resolve_entry(
-    haystack: &[u8],
-    bitness: u32,
+    code: &CodeView<'_>,
     entry: &PatternRef<'_>,
     accept: Option<CandidateCheck<'_>>,
 ) -> Result<ResolveResult, ResolveError> {
+    let haystack = code.bytes;
     let pattern = Pattern::parse(entry.pattern)
         .map_err(|error| ResolveError::PatternParse(error.to_string()))?;
-    let matches = pattern.find_all(haystack);
+    let alignment = code.arch.instruction_alignment();
+    let matches = pattern
+        .find_all(haystack)
+        .into_iter()
+        .filter(|offset| offset % alignment == 0)
+        .collect::<Vec<_>>();
     if matches.is_empty() {
         return Err(ResolveError::NoMatch);
     }
 
     let match_count = matches.len();
+    let follow_error =
+        |error: crate::PatternError| ResolveError::Follow(error.to_string(), match_count);
+    let arm64 = code.arch == CodeArch::Arm64;
     let target_offset = match entry.follow {
         FollowMode::None => select_match(haystack, entry, &matches, accept)?,
+        FollowMode::Relative if arm64 => {
+            let offset = select_match(haystack, entry, &matches, accept)?;
+            arm64::follow_branch(haystack, offset).map_err(follow_error)?
+        }
         FollowMode::Relative => {
             let offset = select_match(haystack, entry, &matches, accept)?;
-            let target = follow_relative_call(haystack, offset)
-                .map_err(|error| ResolveError::Follow(error.to_string(), match_count))?;
+            let target = follow_relative_call(haystack, offset).map_err(follow_error)?;
             if target < 0 || target as usize >= haystack.len() {
                 return Err(ResolveError::Follow(
                     "relative target is out of bounds".to_owned(),
@@ -440,21 +555,38 @@ fn resolve_entry(
         FollowMode::Upward => {
             let offset = select_match(haystack, entry, &matches, accept)?;
             let prologue = entry.prologue.ok_or(ResolveError::MissingPrologue)?;
-            find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
-                .map_err(|error| ResolveError::Follow(error.to_string(), match_count))?
+            if arm64 {
+                arm64::find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
+            } else {
+                find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
+            }
+            .map_err(follow_error)?
         }
-        FollowMode::Call => resolve_call_target(haystack, entry, &matches)?,
+        FollowMode::Call => resolve_call_target(code, entry, &matches)?,
+        // Several body matches may sit in one function; the candidates are
+        // the functions, and a validator judges each one from its entry.
+        FollowMode::Entry if arm64 => {
+            let mut functions = matches
+                .iter()
+                .map(|&offset| arm64::containing_function(&code.function_starts, offset))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(follow_error)?;
+            functions.dedup();
+            select_match(haystack, entry, &functions, accept)?
+        }
         FollowMode::Entry => {
             let offset = select_match(haystack, entry, &matches, accept)?;
-            find_entry_pushes(haystack, offset, bitness)
-                .map_err(|error| ResolveError::Follow(error.to_string(), match_count))?
+            find_entry_pushes(haystack, offset, u32::from(code.arch.bits()))
+                .map_err(follow_error)?
         }
     };
 
-    let target_offset = if entry.pic_entry {
-        find_pic_entry(haystack, target_offset).ok_or(ResolveError::PicEntryNotFound)?
-    } else {
-        target_offset
+    let target_offset = match (entry.pic_entry, code.arch) {
+        (false, _) => target_offset,
+        (true, CodeArch::X86) => {
+            find_pic_entry(haystack, target_offset).ok_or(ResolveError::PicEntryNotFound)?
+        }
+        (true, _) => return Err(ResolveError::PicEntryNotFound),
     };
 
     Ok(ResolveResult {
@@ -491,10 +623,11 @@ fn select_match(
 }
 
 fn resolve_call_target(
-    haystack: &[u8],
+    code: &CodeView<'_>,
     entry: &PatternRef<'_>,
     matches: &[usize],
 ) -> Result<usize, ResolveError> {
+    let haystack = code.bytes;
     let callee_pattern = entry
         .callee_pattern
         .map(Pattern::parse)
@@ -502,8 +635,12 @@ fn resolve_call_target(
         .map_err(|error| ResolveError::CalleePatternParse(error.to_string()))?;
 
     for &offset in matches {
-        let Ok(target) = follow_last_call_before_ret(haystack, offset, FOLLOW_CALL_SCAN_BYTES)
-        else {
+        let target = if code.arch == CodeArch::Arm64 {
+            arm64::follow_last_call_before_ret(haystack, offset, FOLLOW_CALL_SCAN_BYTES)
+        } else {
+            follow_last_call_before_ret(haystack, offset, FOLLOW_CALL_SCAN_BYTES)
+        };
+        let Ok(target) = target else {
             continue;
         };
         if let Some(callee_pattern) = callee_pattern.as_ref() {
@@ -551,10 +688,6 @@ fn is_pic_preamble(haystack: &[u8], offset: usize, len: usize) -> bool {
         }
 }
 
-fn executable_segment(data: &[u8]) -> Result<ExecutableSegment<'_>, String> {
-    ElfImage::parse(data)?.largest_executable_segment()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,24 +730,37 @@ mod tests {
         let haystack = [0xAA, 0xBB, 0x90, 0xAA, 0xBB];
         let entries = [PatternRef::from(&AMBIGUOUS)];
         assert!(matches!(
-            resolve_entry_group(&haystack, 64, &entries),
+            resolve_entry_group(&CodeView::raw(&haystack, CodeArch::X86_64), &entries),
             Err(ResolveError::Ambiguous(2))
         ));
 
         let accept_second =
             |_: &[u8], name: &str, offset: usize| name == "Test::Ambiguous" && offset == 3;
-        let result =
-            resolve_entry_group_with(&haystack, 64, &entries, Some(&accept_second)).unwrap();
+        let result = resolve_entry_group_with(
+            &CodeView::raw(&haystack, CodeArch::X86_64),
+            &entries,
+            Some(&accept_second),
+        )
+        .unwrap();
         assert_eq!((result.target_offset, result.match_count), (3, 2));
 
         // Equivalent candidates: the first accepted match wins.
         let accept_all = |_: &[u8], _: &str, _: usize| true;
-        let result = resolve_entry_group_with(&haystack, 64, &entries, Some(&accept_all)).unwrap();
+        let result = resolve_entry_group_with(
+            &CodeView::raw(&haystack, CodeArch::X86_64),
+            &entries,
+            Some(&accept_all),
+        )
+        .unwrap();
         assert_eq!((result.target_offset, result.match_count), (0, 2));
 
         let reject_all = |_: &[u8], _: &str, _: usize| false;
         assert!(matches!(
-            resolve_entry_group_with(&haystack, 64, &entries, Some(&reject_all)),
+            resolve_entry_group_with(
+                &CodeView::raw(&haystack, CodeArch::X86_64),
+                &entries,
+                Some(&reject_all)
+            ),
             Err(ResolveError::Ambiguous(2))
         ));
     }
@@ -624,7 +770,7 @@ mod tests {
         let haystack = [0xAA, 0xBB, 0x90, 0xCC, 0xDD];
         let entries = [PatternRef::from(&VARIANT_A), PatternRef::from(&VARIANT_B)];
 
-        match resolve_entry_group(&haystack, 64, &entries) {
+        match resolve_entry_group(&CodeView::raw(&haystack, CodeArch::X86_64), &entries) {
             Err(error @ ResolveError::VariantConflict(_)) => {
                 let ResolveError::VariantConflict(targets) = &error else {
                     unreachable!()
@@ -673,7 +819,7 @@ mod tests {
         let report = ModuleScanReport {
             module: "steamclient".to_owned(),
             path: PathBuf::from("steamclient.so"),
-            elf_class: ElfClass::Elf64,
+            arch: CodeArch::X86_64,
             text_file_off: 0,
             text_vaddr: 0,
             text_size: 0,
@@ -698,6 +844,80 @@ mod tests {
         assert_eq!(report.ok_count(), 1);
         assert_eq!(report.failure_count(), 3);
         assert_eq!(report.failures().count(), 3);
+    }
+
+    fn arm64_entry(name: &'static str, pattern: &'static str, follow: FollowMode) -> PatternDef {
+        PatternDef {
+            name,
+            pattern,
+            follow,
+            prologue: None,
+            callee_pattern: None,
+            pic_entry: false,
+            steamrt_variant: false,
+            module: "steamclient",
+        }
+    }
+
+    #[test]
+    fn scans_an_arm64_macho_with_every_follow_mode() {
+        // Code at __TEXT+0x1000. Functions start at 0x1000 and 0x1014.
+        let code = [
+            0xA9BF_7BFD, // 0x1000 stp x29, x30, [sp, #-16]!
+            0x9400_0004, // 0x1004 bl 0x1014
+            0x5280_0F00, // 0x1008 mov w0, #0x78
+            0xA8C1_7BFD, // 0x100c ldp x29, x30, [sp], #16
+            0xD65F_03C0, // 0x1010 ret
+            0xA9BF_7BFD, // 0x1014 stp x29, x30, [sp, #-16]!
+            0x5280_1E20, // 0x1018 mov w0, #0xf1
+            0xA8C1_7BFD, // 0x101c ldp x29, x30, [sp], #16
+            0xD65F_03C0, // 0x1020 ret
+        ];
+        let image = crate::macho::tests::build_image(&code, &[0x1000, 0x1014]);
+        let entries = [
+            arm64_entry("Direct", "FD 7B BF A9 04 00 00 94", FollowMode::None),
+            // `bl` with any immediate, then the mov.
+            arm64_entry("Branch", "? ? ? 94/FC 00 0F 80 52", FollowMode::Relative),
+            arm64_entry("Inside", "20 1E 80 52", FollowMode::Entry),
+            arm64_entry("Called", "FD 7B BF A9 04 00 00 94", FollowMode::Call),
+        ];
+        let refs = entries.iter().map(PatternRef::from).collect::<Vec<_>>();
+        let report = scan_module(
+            "steamclient",
+            Path::new("steamclient.dylib"),
+            &image,
+            &refs,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.arch, CodeArch::Arm64);
+        let targets = report
+            .entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.target_offset))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            targets,
+            [
+                ("Direct", Some(0x1000)),
+                ("Branch", Some(0x1014)),
+                ("Inside", Some(0x1014)),
+                ("Called", Some(0x1014)),
+            ]
+        );
+    }
+
+    #[test]
+    fn arm64_matches_must_start_on_instruction_boundaries() {
+        // The bytes `0F 80` occur at offset 2 of a word only.
+        let haystack = 0x5280_0F00u32.to_le_bytes();
+        let entry = arm64_entry("Unaligned", "0F 80", FollowMode::None);
+        let refs = [PatternRef::from(&entry)];
+        assert!(matches!(
+            resolve_entry_group(&CodeView::raw(&haystack, CodeArch::Arm64), &refs),
+            Err(ResolveError::NoMatch)
+        ));
+        assert!(resolve_entry_group(&CodeView::raw(&haystack, CodeArch::X86_64), &refs).is_ok());
     }
 
     #[test]

@@ -21,9 +21,9 @@ pub(crate) fn validate_resolved_pattern(
         error!(hook = name, "pattern resolved outside the module");
         return false;
     };
-    match vapor_forge_patterns::full_semantic::validate_live_pattern(
+    match vapor_forge_patterns::validators::validate_live_pattern(
         module,
-        std::mem::size_of::<usize>(),
+        vapor_forge_patterns::scan::CodeArch::CURRENT,
         name,
         code.bytes,
         offset,

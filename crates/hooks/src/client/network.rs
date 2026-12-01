@@ -211,9 +211,9 @@ fn resolve_work_item_site(
     };
     let mut accepted = candidates.iter().filter_map(|&site| {
         let offset = site.checked_sub(code.base)?;
-        vapor_forge_patterns::full_semantic::validate_live_pattern(
+        vapor_forge_patterns::validators::validate_live_pattern(
             "steamclient",
-            std::mem::size_of::<usize>(),
+            vapor_forge_patterns::scan::CodeArch::CURRENT,
             WORK_ITEM_SITE_NAME,
             code.bytes,
             offset,

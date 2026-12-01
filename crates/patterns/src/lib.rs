@@ -9,6 +9,7 @@ use thiserror::Error;
 pub mod appinfo_cache;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod arg_flow;
+pub mod arm64;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod cnet_packet;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
@@ -22,11 +23,12 @@ pub mod elf;
 pub mod engine_work_item_site;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod env_writer;
-#[cfg(feature = "runtime-semantic")]
-pub mod full_semantic;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod http;
+pub mod macho;
 pub mod semantic;
+#[cfg(feature = "runtime-semantic")]
+pub mod validators;
 pub mod vtable_scan;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod work_item_site;
@@ -35,6 +37,27 @@ pub mod work_item_site;
 pub enum PatternToken {
     Byte(u8),
     Wildcard,
+    /// `VV/MM`: a byte whose bits under `MM` equal `VV`. AArch64 packs
+    /// registers and immediates into bit fields that do not line up with
+    /// bytes, so an opcode is often only part of one.
+    Masked {
+        value: u8,
+        mask: u8,
+    },
+}
+
+impl PatternToken {
+    pub fn is_literal(self) -> bool {
+        matches!(self, Self::Byte(_))
+    }
+
+    pub fn matches(self, byte: u8) -> bool {
+        match self {
+            Self::Byte(expected) => expected == byte,
+            Self::Wildcard => true,
+            Self::Masked { value, mask } => byte & mask == value,
+        }
+    }
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -99,6 +122,7 @@ impl Pattern {
         for raw in text.split_whitespace() {
             let token = match raw {
                 "?" | "??" => PatternToken::Wildcard,
+                masked if masked.contains('/') => parse_masked_token(masked)?,
                 hex => {
                     let value = u8::from_str_radix(hex, 16)
                         .map_err(|_| PatternError::InvalidToken(hex.to_owned()))?;
@@ -113,6 +137,11 @@ impl Pattern {
         }
 
         Ok(Self { tokens })
+    }
+
+    /// Whether the pattern constrains fewer than all bits of its bytes.
+    pub fn has_wildcard(&self) -> bool {
+        self.tokens.iter().any(|token| !token.is_literal())
     }
 
     pub fn tokens(&self) -> &[PatternToken] {
@@ -134,10 +163,7 @@ impl Pattern {
         self.tokens
             .iter()
             .zip(window)
-            .all(|(token, &byte)| match token {
-                PatternToken::Byte(expected) => *expected == byte,
-                PatternToken::Wildcard => true,
-            })
+            .all(|(token, &byte)| token.matches(byte))
     }
 
     pub fn find_all(&self, haystack: &[u8]) -> Vec<usize> {
@@ -217,7 +243,7 @@ impl Pattern {
                         best_len = current_len;
                     }
                 }
-                PatternToken::Wildcard => {
+                PatternToken::Wildcard | PatternToken::Masked { .. } => {
                     current_len = 0;
                 }
             }
@@ -231,11 +257,28 @@ impl Pattern {
             .iter()
             .map(|token| match token {
                 PatternToken::Byte(byte) => *byte,
-                PatternToken::Wildcard => unreachable!("literal run contains no wildcards"),
+                PatternToken::Wildcard | PatternToken::Masked { .. } => {
+                    unreachable!("literal run contains no wildcards")
+                }
             })
             .collect();
         Some((best_start, bytes))
     }
+}
+
+fn parse_masked_token(text: &str) -> Result<PatternToken, PatternError> {
+    let invalid = || PatternError::InvalidToken(text.to_owned());
+    let (value, mask) = text.split_once('/').ok_or_else(invalid)?;
+    let value = u8::from_str_radix(value, 16).map_err(|_| invalid())?;
+    let mask = u8::from_str_radix(mask, 16).map_err(|_| invalid())?;
+    if value & !mask != 0 {
+        return Err(invalid());
+    }
+    Ok(match mask {
+        0 => PatternToken::Wildcard,
+        0xFF => PatternToken::Byte(value),
+        _ => PatternToken::Masked { value, mask },
+    })
 }
 
 /// Scan backward from `body_offset` to find a function prologue.
@@ -575,6 +618,32 @@ mod tests {
         let haystack = [0x00, 0x11, 0x22];
         let pattern = Pattern::parse("DE AD").expect("pattern should parse");
         assert_eq!(pattern.find_unique(&haystack), Err(PatternError::NoMatch));
+    }
+
+    #[test]
+    fn masked_tokens_match_only_the_masked_bits() {
+        let pattern = Pattern::parse("? ? ? 94/FC").unwrap();
+        assert_eq!(
+            pattern.tokens()[3],
+            PatternToken::Masked {
+                value: 0x94,
+                mask: 0xFC
+            }
+        );
+        assert!(pattern.has_wildcard());
+        // bl with a negative immediate sets the low bits of the top byte.
+        assert!(pattern.matches_at(&0x97FF_FFFFu32.to_le_bytes(), 0));
+        assert!(!pattern.matches_at(&0x17FF_FFFFu32.to_le_bytes(), 0));
+        assert_eq!(
+            Pattern::parse("94/FF").unwrap().tokens(),
+            &[PatternToken::Byte(0x94)]
+        );
+        assert_eq!(
+            Pattern::parse("00/00").unwrap().tokens(),
+            &[PatternToken::Wildcard]
+        );
+        assert!(Pattern::parse("95/FC").is_err(), "value outside its mask");
+        assert!(Pattern::parse("94/").is_err());
     }
 
     #[test]

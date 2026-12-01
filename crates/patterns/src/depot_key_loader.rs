@@ -126,6 +126,91 @@ fn passes_zero(instruction: &Instruction) -> bool {
     }
 }
 
+/// arm64 form of [`decode`]: the capacity and the seek type travel in `w1`.
+pub mod arm64 {
+    use super::{KeyBufferCalls, KEY_CAPACITY, SEEK_HEAD, WINDOW};
+    use crate::arm64::{trace, Insn, Origin};
+
+    pub fn decode(
+        code_base: usize,
+        code: &[u8],
+        entry: usize,
+    ) -> Result<KeyBufferCalls, &'static str> {
+        let offset = entry
+            .checked_sub(code_base)
+            .ok_or("loader precedes the code region")?;
+        let mut ensure_capacity = None;
+        let mut read = false;
+        let mut seek_put = None;
+        for step in trace(code, offset, WINDOW)
+            .iter()
+            .filter(|step| step.reachable)
+        {
+            match step.insn {
+                Insn::Bl { target } => {
+                    let target = usize::try_from(target).map_err(|_| "call outside the code")?;
+                    let out_buffer = step.origin(0) == Some(Origin::Argument(2));
+                    if ensure_capacity.is_none() {
+                        if out_buffer && step.constant(1) == Some(u64::from(KEY_CAPACITY)) {
+                            ensure_capacity = Some(target);
+                        }
+                    } else if read && out_buffer && step.constant(1) == Some(SEEK_HEAD as u64) {
+                        seek_put = Some(target);
+                        break;
+                    }
+                }
+                Insn::Blr { .. } => read |= ensure_capacity.is_some(),
+                _ => {}
+            }
+        }
+        let ensure_capacity = ensure_capacity.ok_or("no capacity reservation call")?;
+        if !read {
+            return Err("no config-store read after the capacity reservation");
+        }
+        let seek_put = seek_put.ok_or("no put-position call after the read")?;
+        if ensure_capacity == seek_put {
+            return Err("buffer call targets are not distinct code addresses");
+        }
+        Ok(KeyBufferCalls {
+            ensure_capacity: code_base + ensure_capacity,
+            seek_put: code_base + seek_put,
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn decodes_both_buffer_calls_around_the_read() {
+            let words: [u32; 9] = [
+                0xAA02_03F3, // mov x19, x2
+                0xAA13_03E0, // mov x0, x19
+                0x5280_1001, // mov w1, #0x80
+                0x9400_0010, // bl +0x40
+                0xD63F_0100, // blr x8
+                0xAA13_03E0, // mov x0, x19
+                0x5280_0001, // mov w1, #0
+                0x9400_0010, // bl +0x40
+                0xD65F_03C0, // ret
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            assert_eq!(
+                decode(0x1000, &code, 0x1000),
+                Ok(KeyBufferCalls {
+                    ensure_capacity: 0x1000 + 0xC + 0x40,
+                    seek_put: 0x1000 + 0x1C + 0x40,
+                })
+            );
+            // Without the read in between, no put-position call is accepted.
+            let mut words = words;
+            words[4] = 0xD503_201F; // nop
+            let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            assert!(decode(0x1000, &code, 0x1000).is_err());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

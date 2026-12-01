@@ -355,6 +355,360 @@ fn decode_window(
     )
 }
 
+/// arm64 form of [`decode`]. `CUser::RemoveSiteLicenses` ends with the
+/// rebuild and the notice call on `this` before returning whether anything
+/// changed; the rebuild passes `engine + cache` (the engine read from its
+/// global) to `GetAppInfo`.
+pub mod arm64 {
+    use super::{
+        AppInfoLookup, TreeLayout, MAX_CACHE_OFFSET, MIN_CACHE_OFFSET, REBUILD_WINDOW,
+        SITE_LICENSE_WINDOW,
+    };
+    use crate::arm64::{decode as decode_insn, trace, Insn, Origin, ZR_OR_SP};
+
+    const LOOKUP_WINDOW: usize = 0x100;
+
+    fn insn_at(code: &[u8], offset: usize) -> Option<Insn> {
+        let bytes = code.get(offset..offset.checked_add(4)?)?;
+        Some(decode_insn(
+            u32::from_le_bytes(bytes.try_into().ok()?),
+            offset as i64,
+        ))
+    }
+
+    /// The first of the last two calls on `this`: rebuild, then notice.
+    fn rebuild_call(code: &[u8], entry: usize) -> Result<usize, &'static str> {
+        let mut calls = Vec::new();
+        for step in trace(code, entry, SITE_LICENSE_WINDOW)
+            .iter()
+            .filter(|step| step.reachable)
+        {
+            match step.insn {
+                Insn::Bl { target } if step.origin(0) == Some(Origin::Argument(0)) => {
+                    calls.push(usize::try_from(target).map_err(|_| "call outside the code")?);
+                }
+                Insn::Ret => break,
+                _ => {}
+            }
+        }
+        match calls[..] {
+            [.., rebuild, notify] if rebuild != notify => Ok(rebuild),
+            _ => Err("site-license removal has no rebuild and notice calls"),
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Value {
+        Constant(u64),
+        Global(u64),
+        Field(u64, u64),
+    }
+
+    /// Calls in the rebuild whose first argument is `global + offset`, with
+    /// the global slot and the offset. A linear walk: the loop reloads the
+    /// engine right before each lookup.
+    fn engine_member_calls(code: &[u8], rebuild: usize) -> Vec<(usize, u64, u64)> {
+        let mut registers: [Option<Value>; 32] = [None; 32];
+        let mut calls = Vec::new();
+        let end = code.len().min(rebuild.saturating_add(REBUILD_WINDOW));
+        for offset in (rebuild..end).step_by(4) {
+            let Some(insn) = insn_at(code, offset) else {
+                break;
+            };
+            let get = |register: u8| {
+                (register != ZR_OR_SP)
+                    .then(|| registers[usize::from(register)])
+                    .flatten()
+            };
+            let update = match insn {
+                Insn::Bl { target } => {
+                    if let (Some(Value::Field(slot, field)), Ok(target)) =
+                        (get(0), usize::try_from(target))
+                    {
+                        calls.push((target, slot, field));
+                    }
+                    registers[..=18].fill(None);
+                    continue;
+                }
+                Insn::Ret => break,
+                Insn::MovImm { rd, value } => Some((rd, Some(Value::Constant(value)))),
+                Insn::Adrp { rd, page } => Some((rd, Some(Value::Constant(page as u64)))),
+                Insn::MovReg { rd, rm } => Some((rd, get(rm))),
+                Insn::AddImm { rd, rn, imm } if rn != ZR_OR_SP => Some((
+                    rd,
+                    match get(rn) {
+                        Some(Value::Constant(base)) => {
+                            Some(Value::Constant(base.wrapping_add(imm)))
+                        }
+                        Some(Value::Global(slot)) => Some(Value::Field(slot, imm)),
+                        _ => None,
+                    },
+                )),
+                Insn::AddReg {
+                    rd,
+                    rn,
+                    rm,
+                    shift: 0,
+                } => Some((
+                    rd,
+                    match (get(rn), get(rm)) {
+                        (Some(Value::Global(slot)), Some(Value::Constant(field)))
+                        | (Some(Value::Constant(field)), Some(Value::Global(slot))) => {
+                            Some(Value::Field(slot, field))
+                        }
+                        _ => None,
+                    },
+                )),
+                Insn::Load {
+                    rt,
+                    rn,
+                    offset: 0,
+                    size: 8,
+                    simd: false,
+                    ..
+                } => Some((
+                    rt,
+                    match get(rn) {
+                        Some(Value::Constant(slot)) => Some(Value::Global(slot)),
+                        _ => None,
+                    },
+                )),
+                _ => None,
+            };
+            match update {
+                Some((rd, value)) if rd != ZR_OR_SP => registers[usize::from(rd)] = value,
+                Some(_) => {}
+                None => {
+                    let vector_only =
+                        matches!(insn, Insn::Other(word) if word & 0x0E00_0000 == 0x0E00_0000);
+                    for register in insn.written().into_iter().flatten() {
+                        if !vector_only && register != ZR_OR_SP {
+                            registers[usize::from(register)] = None;
+                        }
+                    }
+                }
+            }
+        }
+        calls
+    }
+
+    /// `GetAppInfo(cache, app_id)`: the root index (compared with -1) and the
+    /// node array are cache fields; nodes are walked with a shifted index,
+    /// keyed by a dword compared with the app ID, and hold the record
+    /// pointer, whose first byte test is the unknown-app flag.
+    fn decode_lookup(code: &[u8], entry: usize) -> Option<(TreeLayout, usize)> {
+        let steps = trace(code, entry, LOOKUP_WINDOW);
+        let steps = steps
+            .iter()
+            .filter(|step| step.reachable)
+            .collect::<Vec<_>>();
+        let from_cache =
+            |step: &crate::arm64::Step, rn: u8| step.origin(rn) == Some(Origin::Argument(0));
+        let root_index = steps.iter().position(|step| {
+            matches!(step.insn, Insn::Load { rn, size: 4, simd: false, .. } if from_cache(step, rn))
+        })?;
+        let Insn::Load { offset: root, .. } = steps[root_index].insn else {
+            return None;
+        };
+        if !steps
+            .iter()
+            .skip(root_index + 1)
+            .take(2)
+            .any(|step| matches!(step.insn, Insn::CmpImm { imm: -1, .. }))
+        {
+            return None;
+        }
+        let nodes_index = root_index
+            + 1
+            + steps[root_index + 1..].iter().position(|step| {
+                matches!(step.insn, Insn::Load { rn, size: 8, simd: false, .. } if from_cache(step, rn))
+            })?;
+        let Insn::Load { offset: nodes, .. } = steps[nodes_index].insn else {
+            return None;
+        };
+        let stride = steps[nodes_index..]
+            .iter()
+            .find_map(|step| match step.insn {
+                Insn::AddReg { shift, .. } if shift > 0 => Some(1usize << shift),
+                Insn::Lsl { shift, .. } => Some(1usize << shift),
+                _ => None,
+            })?;
+        let key_index = nodes_index
+            + steps[nodes_index..].iter().position(|step| {
+                matches!(step.insn, Insn::Load { offset, size: 4, simd: false, .. }
+                    if offset > TreeLayout::RIGHT as i64)
+            })?;
+        let Insn::Load { offset: key, .. } = steps[key_index].insn else {
+            return None;
+        };
+        let compares_app = steps[key_index..].iter().take(4).any(|step| {
+            matches!(step.insn, Insn::CmpReg { rn, rm }
+                if step.origin(rn) == Some(Origin::Argument(1))
+                    || step.origin(rm) == Some(Origin::Argument(1)))
+        });
+        let right_child = steps.iter().any(
+            |step| matches!(step.insn, Insn::AddImm { imm, .. } if imm == TreeLayout::RIGHT as u64),
+        );
+        // `ldr w, [nodes, index]` or, after adding the child offset, `ldr w, [x]`.
+        let child_load = steps.iter().any(|step| {
+            matches!(
+                step.insn,
+                Insn::LoadIndexed { size: 4, .. }
+                    | Insn::Load {
+                        offset: 0,
+                        size: 4,
+                        simd: false,
+                        ..
+                    }
+            )
+        });
+        if !compares_app || !right_child || !child_load {
+            return None;
+        }
+        let (value_index, value) =
+            steps
+                .iter()
+                .enumerate()
+                .skip(key_index + 1)
+                .find_map(|(index, step)| match step.insn {
+                    Insn::Load {
+                        offset,
+                        size: 8,
+                        simd: false,
+                        ..
+                    } if offset >= key + 4 && (offset as usize) + 8 <= stride => {
+                        Some((index, offset as usize))
+                    }
+                    _ => None,
+                })?;
+        let unknown_flag = steps
+            .iter()
+            .skip(value_index + 1)
+            .find_map(|step| match step.insn {
+                Insn::Load {
+                    offset,
+                    size: 1,
+                    simd: false,
+                    ..
+                } => usize::try_from(offset).ok(),
+                _ => None,
+            })?;
+        let (root, nodes, key) = (
+            usize::try_from(root).ok()?,
+            usize::try_from(nodes).ok()?,
+            usize::try_from(key).ok()?,
+        );
+        (root != nodes && stride >= key + 4).then_some((
+            TreeLayout {
+                root,
+                nodes,
+                stride,
+                key,
+                value,
+            },
+            unknown_flag,
+        ))
+    }
+
+    pub fn decode(
+        code_base: usize,
+        code: &[u8],
+        remove_site_licenses: usize,
+    ) -> Result<AppInfoLookup, &'static str> {
+        let entry = remove_site_licenses
+            .checked_sub(code_base)
+            .ok_or("site-license removal precedes the code region")?;
+        let rebuild = rebuild_call(code, entry)?;
+        for (target, slot, cache_offset) in engine_member_calls(code, rebuild) {
+            if !(MIN_CACHE_OFFSET as u64..MAX_CACHE_OFFSET as u64).contains(&cache_offset) {
+                continue;
+            }
+            let Some((tree, unknown_flag)) = decode_lookup(code, target) else {
+                continue;
+            };
+            return Ok(AppInfoLookup {
+                rebuild: code_base + rebuild,
+                get_app_info: code_base + target,
+                cache_offset: cache_offset as usize,
+                engine_slot: Some(code_base.wrapping_add(slot as usize)),
+                tree,
+                unknown_flag,
+            });
+        }
+        Err("license cache rebuild makes no app-info lookup")
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// `bl` from `from` to `to`.
+        fn bl(from: usize, to: usize) -> u32 {
+            0x9400_0000 | (((to as i64 - from as i64) / 4) as u32 & 0x03FF_FFFF)
+        }
+
+        fn bytes(words: &[u32]) -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        }
+
+        #[test]
+        fn decodes_the_lookup_through_the_rebuild() {
+            let mut words = vec![
+                0xAA00_03F3, // mov x19, x0
+                0xAA13_03E0, // mov x0, x19
+                bl(8, 0x40),
+                0xAA13_03E0, // mov x0, x19
+                bl(16, 0x80),
+                0xD65F_03C0, // ret
+            ];
+            words.resize(0x10, 0xD503_201F);
+            // Rebuild: engine + 0x15c8 into the lookup.
+            words.extend([
+                0xB000_0019, // adrp x25, +0x1000
+                0x9132_A339, // add x25, x25, #0xca8
+                0xF940_0336, // ldr x22, [x25]
+                0x5282_B91B, // mov w27, #0x15c8
+                0x8B1B_02C0, // add x0, x22, x27
+                bl(0x54, 0xC0),
+                0xD65F_03C0, // ret
+            ]);
+            words.resize(0x20, 0xD503_201F);
+            words.push(0xD65F_03C0); // notice: ret
+            words.resize(0x30, 0xD503_201F);
+            // GetAppInfo(cache, app_id).
+            words.extend([
+                0xB940_280A, // ldr w10, [x0, #0x28]
+                0x3100_055F, // cmn w10, #1
+                0x5400_0140, // b.eq +0x28
+                0xF940_2008, // ldr x8, [x0, #0x40]
+                0x9100_1109, // add x9, x8, #4
+                0x8B0A_150B, // add x11, x8, x10, lsl #5
+                0xB940_116D, // ldr w13, [x11, #0x10]
+                0x6B01_01BF, // cmp w13, w1
+                0xB86A_698A, // ldr w10, [x12, x10]
+                0xF940_0D68, // ldr x8, [x11, #0x18]
+                0x3940_5109, // ldrb w9, [x8, #0x14]
+                0xD65F_03C0, // ret
+            ]);
+            let lookup = decode(0, &bytes(&words), 0).unwrap();
+            assert_eq!(lookup.rebuild, 0x40);
+            assert_eq!(lookup.get_app_info, 0xC0);
+            assert_eq!(lookup.cache_offset, 0x15c8);
+            assert_eq!(lookup.engine_slot, Some(0x1ca8));
+            assert_eq!(
+                lookup.tree,
+                TreeLayout {
+                    root: 0x28,
+                    nodes: 0x40,
+                    stride: 0x20,
+                    key: 0x10,
+                    value: 0x18,
+                }
+            );
+            assert_eq!(lookup.unknown_flag, 0x14);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

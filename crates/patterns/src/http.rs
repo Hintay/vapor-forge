@@ -483,6 +483,260 @@ fn buffer_constructor(code: &[u8], target: usize) -> bool {
         && body.iter().any(|i| i.mnemonic() == Mnemonic::Ret)
 }
 
+/// arm64 form of [`decode_request64`]. A streaming consumer loads the request
+/// from the handle (`ldr x, [x1, #0x68]`), the download handler from the
+/// request tail and calls the handler's vtable slot 0x30 (headers, with the
+/// response's headers at +0x50) or 0x38 (body, with a buffer). The tail
+/// positions are confirmed from how the request code reads them.
+pub mod arm64 {
+    use std::collections::HashMap;
+
+    use super::RequestLayout64;
+    use crate::arm64::{decode, Insn, ZR_OR_SP};
+
+    const CONSUMER_WINDOW: usize = 0x80;
+    /// Range of the request pointer in the request handle; builds move it.
+    const JOB_REQUEST_FIELDS: std::ops::Range<usize> = 0x58..0x90;
+
+    /// Request handle fields the streaming consumers read.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct JobFields {
+        pub request: usize,
+        /// The response pointer follows the request pointer.
+        pub response: usize,
+    }
+
+    /// `ldr x?, [x1, #imm]` with the offset of a possible request field.
+    fn request_load(word: u32) -> Option<usize> {
+        let offset = ((word >> 10) & 0xFFF) as usize * 8;
+        (word & 0xFFC0_03E0 == 0xF940_0020 && JOB_REQUEST_FIELDS.contains(&offset))
+            .then_some(offset)
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Value {
+        Handle,
+        Buffer,
+        Request,
+        Response,
+        Headers,
+        Handler(usize),
+        Vtable(usize),
+        Slot(usize, i64),
+    }
+
+    fn insn_at(code: &[u8], offset: usize) -> Option<Insn> {
+        let bytes = code.get(offset..offset.checked_add(4)?)?;
+        Some(decode(
+            u32::from_le_bytes(bytes.try_into().ok()?),
+            offset as i64,
+        ))
+    }
+
+    /// `(handler offset, body)` for the consumer whose request load (from
+    /// handle field `request`) is at `start`.
+    fn consumer(code: &[u8], start: usize, request: usize) -> Option<(usize, bool)> {
+        use Value::*;
+        let mut registers: HashMap<u8, Value> = HashMap::from([(1, Handle), (2, Buffer)]);
+        for offset in (start..start.saturating_add(CONSUMER_WINDOW)).step_by(4) {
+            let insn = insn_at(code, offset)?;
+            match insn {
+                Insn::Blr { rn } => {
+                    let Some(Slot(handler, slot)) = registers.get(&rn).copied() else {
+                        return None;
+                    };
+                    if registers.get(&0) != Some(&Handler(handler))
+                        || registers.get(&1) != Some(&Handle)
+                    {
+                        return None;
+                    }
+                    return match (slot, registers.get(&2)) {
+                        (0x30, Some(Headers)) => Some((handler, false)),
+                        // The incoming buffer, or a local copy on the stack.
+                        (0x38, Some(Buffer)) => Some((handler, true)),
+                        _ => None,
+                    };
+                }
+                Insn::Bl { .. } | Insn::B { .. } | Insn::Br { .. } | Insn::Ret => return None,
+                _ => {}
+            }
+            let value = match insn {
+                Insn::MovReg { rm, .. } if rm != ZR_OR_SP => registers.get(&rm).copied(),
+                Insn::Load {
+                    rn,
+                    offset,
+                    size: 8,
+                    simd: false,
+                    ..
+                } => match (registers.get(&rn).copied(), offset) {
+                    (Some(Handle), field) if field as usize == request => Some(Request),
+                    (Some(Handle), field) if field as usize == request + 8 => Some(Response),
+                    (Some(Request), offset)
+                        if (0xc0..0x140).contains(&offset) && offset % 8 == 0 =>
+                    {
+                        Some(Handler(offset as usize))
+                    }
+                    (Some(Response), 0x50) => Some(Headers),
+                    (Some(Handler(handler)), 0) => Some(Vtable(handler)),
+                    (Some(Vtable(handler)), slot) => Some(Slot(handler, slot)),
+                    _ => None,
+                },
+                Insn::AddImm { rn, imm: 0x50, .. } if registers.get(&rn) == Some(&Response) => {
+                    Some(Headers)
+                }
+                Insn::AddImm { rn: ZR_OR_SP, .. } => Some(Buffer),
+                _ => None,
+            };
+            for written in insn.written().into_iter().flatten() {
+                registers.remove(&written);
+            }
+            if let (Some(value), Some(rd)) = (value, insn.written()[0]) {
+                registers.insert(rd, value);
+            }
+        }
+        None
+    }
+
+    /// Minimum `ldp` reads of the host/path pair.
+    const MIN_PAIR_READS: usize = 4;
+
+    /// The tail as the request code reads it: the host/path pair is loaded
+    /// with one `ldp x, x, [base, #host]`, and the body pointer and size are
+    /// read together from one base.
+    fn field_reads(code: &[u8], layout: RequestLayout64) -> bool {
+        let count = code.len() / 4;
+        // LDP (64-bit, signed offset): imm7 scaled by 8.
+        let pair_reads = code
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+            .filter(|&word| {
+                word & 0xFFC0_0000 == 0xA940_0000
+                    && ((word >> 15) & 0x7F) as usize * 8 == layout.host
+                    && (word >> 5) & 0x1F != u32::from(ZR_OR_SP)
+            })
+            .count();
+        let body_reads = (0..count).any(|index| {
+            let Some(Insn::Load {
+                rn,
+                offset,
+                size: 8,
+                simd: false,
+                ..
+            }) = insn_at(code, index * 4)
+            else {
+                return false;
+            };
+            offset as usize == layout.body_data
+                && rn != ZR_OR_SP
+                && (index.saturating_sub(4)..(index + 5).min(count)).any(|other| {
+                    matches!(insn_at(code, other * 4), Some(Insn::Load { rn: base, offset, size: 4, simd: false, .. })
+                        if base == rn && offset as usize == layout.body_size)
+                })
+        });
+        pair_reads >= MIN_PAIR_READS && body_reads
+    }
+
+    pub fn decode_request64(code: &[u8]) -> Result<(RequestLayout64, JobFields), &'static str> {
+        let mut headers = Vec::new();
+        let mut bodies = Vec::new();
+        for start in (0..code.len().saturating_sub(4)).step_by(4) {
+            let word = u32::from_le_bytes(code[start..start + 4].try_into().unwrap());
+            let Some(request) = request_load(word) else {
+                continue;
+            };
+            if let Some((handler, body)) = consumer(code, start, request) {
+                let offsets = if body { &mut bodies } else { &mut headers };
+                if !offsets.contains(&(handler, request)) {
+                    offsets.push((handler, request));
+                }
+            }
+        }
+        headers.retain(|found| bodies.contains(found));
+        let layouts = headers
+            .into_iter()
+            .filter_map(|(handler, request)| {
+                let host = handler.checked_sub(0x60)?;
+                let layout = RequestLayout64 {
+                    host,
+                    path: host + 8,
+                    body_data: host + 0x18,
+                    body_size: host + 0x2c,
+                    download_handler: handler,
+                };
+                field_reads(code, layout).then_some((
+                    layout,
+                    JobFields {
+                        request,
+                        response: request + 8,
+                    },
+                ))
+            })
+            .collect::<Vec<_>>();
+        match layouts.as_slice() {
+            [layout] => Ok(*layout),
+            [] => Err("HTTP request constructor and streaming consumers disagree"),
+            _ => Err("HTTP request layout is ambiguous"),
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn bytes(words: &[u32]) -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        }
+
+        fn image(request: u32) -> Vec<u8> {
+            // `ldr x8, [x1, #request]` and `ldr x8, [x1, #request + 8]`.
+            let load = |offset: u32| 0xF940_0028 | ((offset / 8) << 10);
+            let mut words = vec![
+                load(request),
+                0xF940_7900, // ldr x0, [x8, #0xf0]
+                load(request + 8),
+                0xF940_0009, // ldr x9, [x0]
+                0xF940_1929, // ldr x9, [x9, #0x30]
+                0x9101_4102, // add x2, x8, #0x50
+                0xD63F_0120, // blr x9
+                load(request),
+                0xF940_7900, // ldr x0, [x8, #0xf0]
+                0xF940_0008, // ldr x8, [x0]
+                0xF940_1D08, // ldr x8, [x8, #0x38]
+                0x9100_43E2, // add x2, sp, #0x10
+                0xD63F_0100, // blr x8
+            ];
+            // ldp x8, x9, [x19, #0x90]
+            words.extend(std::iter::repeat_n(0xA949_2668, 4));
+            words.push(0xF940_5668); // ldr x8, [x19, #0xa8]
+            words.push(0xB940_BE69); // ldr w9, [x19, #0xbc]
+            bytes(&words)
+        }
+
+        #[test]
+        fn decodes_the_request_tail_and_handle_fields() {
+            for request in [0x68, 0x70] {
+                let (layout, job) = decode_request64(&image(request)).unwrap();
+                assert_eq!(
+                    layout,
+                    RequestLayout64 {
+                        host: 0x90,
+                        path: 0x98,
+                        body_data: 0xa8,
+                        body_size: 0xbc,
+                        download_handler: 0xf0,
+                    }
+                );
+                assert_eq!(
+                    job,
+                    JobFields {
+                        request: request as usize,
+                        response: request as usize + 8,
+                    }
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

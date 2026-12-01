@@ -8,8 +8,11 @@ use keyvalues_parser::Obj;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use vapor_forge_patterns::elf::{ElfClass, ElfImage};
+use vapor_forge_patterns::macho::is_macho;
 use vapor_forge_patterns::registry::parse_toml_patterns;
-use vapor_forge_patterns::scan::{scan_module, ModuleScanReport, PatternRef, PatternScanEntry};
+use vapor_forge_patterns::scan::{
+    scan_module, CodeArch, ModuleScanReport, PatternRef, PatternScanEntry,
+};
 use zip::ZipArchive;
 
 const CDN_BASE: &str = "https://client-update.akamai.steamstatic.com";
@@ -17,6 +20,7 @@ const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 const PATTERNS_X86: &str = include_str!("../../../../res/patterns/x86.toml");
 const PATTERNS_X86_64: &str = include_str!("../../../../res/patterns/x86_64.toml");
+const PATTERNS_ARM64: &str = include_str!("../../../../res/patterns/macos-arm64.toml");
 
 fn main() {
     if let Err(error) = run() {
@@ -117,6 +121,12 @@ impl Channel {
             (Self::PublicBeta, Platform::Ubuntu12) => {
                 "https://client-update.akamai.steamstatic.com/steam_client_publicbeta_ubuntu12"
             }
+            (Self::Public, Platform::Osx) => {
+                "https://client-update.akamai.steamstatic.com/steam_client_osx"
+            }
+            (Self::PublicBeta, Platform::Osx) => {
+                "https://client-update.akamai.steamstatic.com/steam_client_publicbeta_osx"
+            }
         }
     }
 }
@@ -125,6 +135,7 @@ impl Channel {
 enum Platform {
     SteamRt64,
     Ubuntu12,
+    Osx,
 }
 
 impl Platform {
@@ -132,6 +143,7 @@ impl Platform {
         match value {
             "steamrt64" => Ok(Self::SteamRt64),
             "ubuntu12" => Ok(Self::Ubuntu12),
+            "osx" | "macos" => Ok(Self::Osx),
             other => Err(format!("unsupported platform {other:?}")),
         }
     }
@@ -159,6 +171,10 @@ impl Arch {
 enum PackageKind {
     Ubuntu12,
     SteamRt,
+    /// macOS `bins_client_osx`, which carries steamclient.dylib.
+    OsxClient,
+    /// macOS `bins_osx`, which carries steamui.dylib.
+    OsxUi,
 }
 
 impl PackageKind {
@@ -168,6 +184,9 @@ impl PackageKind {
             (Self::SteamRt, Platform::Ubuntu12) => "bins_steamrt_ubuntu12",
             (Self::Ubuntu12, Platform::SteamRt64) => "bins_steamrt64",
             (Self::SteamRt, Platform::SteamRt64) => "bins_steamrt_steamrt64",
+            (Self::OsxClient, _) => "bins_client_osx",
+            (Self::OsxUi, _) => "bins_osx",
+            (_, Platform::Osx) => unreachable!("Linux packages are not requested for macOS"),
         }
     }
 
@@ -175,6 +194,7 @@ impl PackageKind {
         match self {
             Self::Ubuntu12 => "ubuntu12",
             Self::SteamRt => "steamrt",
+            Self::OsxClient | Self::OsxUi => "osx",
         }
     }
 }
@@ -188,6 +208,8 @@ struct PackageRequest {
 const ROOTS_UBUNTU12_32: &[&str] = &["ubuntu12_32"];
 const ROOTS_STEAMRT64: &[&str] = &["steamrt64"];
 const ROOTS_STEAMRT_BOTH: &[&str] = &["steamrt32", "steamrt64"];
+/// macOS packages hold their libraries at the archive root.
+const ROOTS_ARCHIVE_ROOT: &[&str] = &[];
 
 struct Args {
     channel: Channel,
@@ -258,6 +280,12 @@ impl Args {
             library_roots,
         };
 
+        if self.platform == Platform::Osx {
+            return vec![
+                request(PackageKind::OsxClient, ROOTS_ARCHIVE_ROOT),
+                request(PackageKind::OsxUi, ROOTS_ARCHIVE_ROOT),
+            ];
+        }
         match self.arch {
             None => match (self.platform, self.channel) {
                 (Platform::SteamRt64, _) => vec![request(PackageKind::SteamRt, ROOTS_STEAMRT64)],
@@ -267,6 +295,7 @@ impl Args {
                 (Platform::Ubuntu12, Channel::PublicBeta) => {
                     vec![request(PackageKind::SteamRt, ROOTS_STEAMRT_BOTH)]
                 }
+                (Platform::Osx, _) => unreachable!("handled above"),
             },
             Some(Arch::X86) => vec![request(PackageKind::Ubuntu12, ROOTS_UBUNTU12_32)],
             Some(Arch::X64) => vec![request(PackageKind::SteamRt, ROOTS_STEAMRT64)],
@@ -293,12 +322,13 @@ fn usage() -> String {
     concat!(
         "usage: vapor-forge-steam-cdn-fetch ",
         "[--channel public|publicbeta] [--arch x86|x64|both] ",
-        "[--platform steamrt64|ubuntu12] ",
+        "[--platform steamrt64|ubuntu12|osx] ",
         "[--version MANIFEST_VERSION] [--out DIR] [--no-keep-zip] ",
         "[--scan] [--format text|json]\n",
         "\n",
         "Defaults: --platform steamrt64 uses the current 64-bit client; ",
         "--platform ubuntu12 selects the legacy client (public: x86; publicbeta: steamrt32+steamrt64); ",
+        "--platform osx fetches the universal macOS libraries and scans their arm64 slice; ",
         "--out $TMPDIR/vapor-steam-cdn"
     )
     .to_owned()
@@ -574,6 +604,11 @@ fn scan_extracted_libraries(
 ) -> Result<(Vec<JsonPatternScan>, bool), String> {
     let patterns_x86 = parse_toml_patterns(PATTERNS_X86)?;
     let patterns_x86_64 = parse_toml_patterns(PATTERNS_X86_64)?;
+    let patterns_arm64 = parse_toml_patterns(PATTERNS_ARM64)?;
+    let refs_arm64 = patterns_arm64
+        .iter()
+        .map(PatternRef::from)
+        .collect::<Vec<_>>();
     let refs_x86 = patterns_x86
         .iter()
         .map(PatternRef::from)
@@ -598,14 +633,14 @@ fn scan_extracted_libraries(
     let mut failed = false;
     let mut scans = Vec::new();
     for (module, path) in libraries {
-        match scan_library(module, &path, &refs_x86, &refs_x86_64) {
+        match scan_library(module, &path, &refs_x86, &refs_x86_64, &refs_arm64) {
             Ok(report) => {
                 let fail_count = report.failure_count();
                 failed |= fail_count != 0;
                 args.text_print(format_args!(
                     "scan {} {}-bit: {} ok={} miss={} failures={} path={}",
                     report.module,
-                    report.elf_class.bits(),
+                    report.arch.bits(),
                     if fail_count == 0 { "OK" } else { "MISS" },
                     report.ok_count(),
                     report.miss_count(),
@@ -643,38 +678,37 @@ fn scan_extracted_libraries(
     Ok((scans, failed))
 }
 
-/// Scan a library with the pattern set of its own ELF class, so a tool built
-/// for any host covers both the 32-bit and the 64-bit Steam client.
+/// Scan a library with the pattern set of its own format and class, so a tool
+/// built for any host covers every Steam client.
 fn scan_library(
     module: &str,
     path: &Path,
     patterns_x86: &[PatternRef<'_>],
     patterns_x86_64: &[PatternRef<'_>],
+    patterns_arm64: &[PatternRef<'_>],
 ) -> Result<ModuleScanReport, String> {
     let data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let (patterns, pointer_width) = match ElfImage::parse(&data)?.class {
-        ElfClass::Elf32 => (patterns_x86, 4),
-        ElfClass::Elf64 => (patterns_x86_64, 8),
+    let (patterns, arch) = if is_macho(&data) {
+        (patterns_arm64, CodeArch::Arm64)
+    } else {
+        match ElfImage::parse(&data)?.class {
+            ElfClass::Elf32 => (patterns_x86, CodeArch::X86),
+            ElfClass::Elf64 => (patterns_x86_64, CodeArch::X86_64),
+        }
     };
     // Several matches of one pattern are settled by the entry's registered
     // body validator, the rule the runtime applies as well.
     let accept = |code: &[u8], name: &str, offset: usize| {
-        vapor_forge_patterns::full_semantic::validate_live_pattern(
-            module,
-            pointer_width,
-            name,
-            code,
-            offset,
-        )
-        .is_ok()
+        vapor_forge_patterns::validators::validate_live_pattern(module, arch, name, code, offset)
+            .is_ok()
     };
     scan_module(module, path, &data, patterns, Some(&accept))
 }
 
 fn module_from_library_path(path: &Path) -> Option<&'static str> {
     match path.file_name()?.to_str()? {
-        "steamclient.so" => Some("steamclient"),
-        "steamui.so" => Some("steamui"),
+        "steamclient.so" | "steamclient.dylib" => Some("steamclient"),
+        "steamui.so" | "steamui.dylib" => Some("steamui"),
         _ => None,
     }
 }
@@ -699,7 +733,7 @@ fn arch_bits_label(bits: u8) -> String {
 }
 
 fn json_scan_from_report(report: ModuleScanReport) -> JsonPatternScan {
-    let arch_bits = report.elf_class.bits();
+    let arch_bits = report.arch.bits();
     let path = report.path.display().to_string();
     let ok_count = report.ok_count();
     let miss_count = report.miss_count();
@@ -729,7 +763,7 @@ fn json_failure(report: &ModuleScanReport, entry: &PatternScanEntry) -> JsonPatt
     JsonPatternFailure {
         module: report.module.clone(),
         path: report.path.display().to_string(),
-        arch_bits: report.elf_class.bits(),
+        arch_bits: report.arch.bits(),
         pattern: entry.name.to_owned(),
         status: entry.status.label().to_owned(),
         hits: entry.match_count,
@@ -861,13 +895,18 @@ fn extract_steam_libraries(
     }
 
     if extracted == 0 {
-        return Err("zip did not contain steamclient.so or steamui.so".to_owned());
+        return Err("zip did not contain a Steam client library".to_owned());
     }
 
     Ok(files)
 }
 
 fn is_steam_library(library_roots: &[&str], path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    if library_roots.is_empty() {
+        return path.components().count() == 1
+            && name.is_some_and(|name| name == "steamclient.dylib" || name == "steamui.dylib");
+    }
     let Some(root) = path
         .components()
         .next()
@@ -879,9 +918,7 @@ fn is_steam_library(library_roots: &[&str], path: &Path) -> bool {
         return false;
     }
 
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name == "steamclient.so" || name == "steamui.so")
+    name.is_some_and(|name| name == "steamclient.so" || name == "steamui.so")
 }
 
 #[cfg(test)]
@@ -1019,6 +1056,33 @@ mod tests {
             "bins_steamrt_ubuntu12"
         );
         assert_eq!(requests[1].library_roots, ROOTS_STEAMRT64);
+    }
+
+    #[test]
+    fn osx_fetches_both_root_level_libraries() {
+        let args = Args::parse(["--platform".to_owned(), "osx".to_owned()]).unwrap();
+        let keys = args
+            .package_requests()
+            .iter()
+            .map(|request| request.kind.manifest_key(args.platform))
+            .collect::<Vec<_>>();
+        assert_eq!(keys, ["bins_client_osx", "bins_osx"]);
+        assert!(args
+            .channel
+            .manifest_url(args.platform)
+            .ends_with("/steam_client_osx"));
+        assert!(is_steam_library(
+            ROOTS_ARCHIVE_ROOT,
+            Path::new("steamclient.dylib")
+        ));
+        assert!(!is_steam_library(
+            ROOTS_ARCHIVE_ROOT,
+            Path::new("Frameworks/steamclient.dylib")
+        ));
+        assert!(!is_steam_library(
+            ROOTS_ARCHIVE_ROOT,
+            Path::new("steamclient.so")
+        ));
     }
 
     #[test]

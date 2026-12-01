@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::{Pattern, PatternToken};
+use crate::Pattern;
 
 const HOTFIX_FORMAT: u32 = 1;
 const MAX_HOTFIX_VARIANTS_PER_PATTERN: usize = 8;
@@ -15,6 +15,7 @@ const MAX_HOTFIX_PROLOGUE_BYTES: usize = 64;
 pub enum PatternArchitecture {
     X86,
     X86_64,
+    Arm64,
 }
 
 impl PatternArchitecture {
@@ -23,6 +24,8 @@ impl PatternArchitecture {
             Some(Self::X86)
         } else if cfg!(target_arch = "x86_64") {
             Some(Self::X86_64)
+        } else if cfg!(target_arch = "aarch64") {
+            Some(Self::Arm64)
         } else {
             None
         }
@@ -32,6 +35,7 @@ impl PatternArchitecture {
         match self {
             Self::X86 => "x86",
             Self::X86_64 => "x86_64",
+            Self::Arm64 => "arm64",
         }
     }
 
@@ -39,6 +43,7 @@ impl PatternArchitecture {
         match value {
             "x86" => Ok(Self::X86),
             "x86_64" => Ok(Self::X86_64),
+            "arm64" => Ok(Self::Arm64),
             _ => Err(format!("unsupported hotfix architecture {value:?}")),
         }
     }
@@ -106,8 +111,17 @@ pub struct PatternDef {
     pub module: &'static str,
 }
 
-// Generated at compile time from res/patterns/x86.toml
+// Generated at compile time from res/patterns
 include!(concat!(env!("OUT_DIR"), "/patterns_generated.rs"));
+
+/// The shipped pattern table for one architecture.
+pub fn embedded_patterns(architecture: PatternArchitecture) -> &'static [PatternDef] {
+    match architecture {
+        PatternArchitecture::X86 => EMBEDDED_X86,
+        PatternArchitecture::X86_64 => EMBEDDED_X86_64,
+        PatternArchitecture::Arm64 => EMBEDDED_ARM64,
+    }
+}
 
 /// Runtime pattern entry (loaded from external TOML file).
 #[derive(Clone, Debug)]
@@ -188,6 +202,14 @@ impl PatternRegistry {
         self.target
     }
 
+    /// Embedded table for the registry's target, or for this build's own
+    /// architecture when no target was given.
+    fn embedded_table(&self) -> &'static [PatternDef] {
+        self.target
+            .map(|target| embedded_patterns(target.architecture))
+            .unwrap_or(EMBEDDED_PATTERNS)
+    }
+
     /// Look up a pattern by function name. Runtime override wins over embedded.
     pub fn get(&self, name: &str) -> Option<PatternLookup<'_>> {
         if let Some(rt) = self.overrides.get(name) {
@@ -199,7 +221,8 @@ impl PatternRegistry {
                     .collect(),
             });
         }
-        let candidates = EMBEDDED_PATTERNS
+        let candidates = self
+            .embedded_table()
             .iter()
             .filter(|p| p.name == name)
             .collect::<Vec<_>>();
@@ -213,7 +236,7 @@ impl PatternRegistry {
     /// Number of unique patterns (embedded + overrides).
     pub fn len(&self) -> usize {
         let mut names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for p in EMBEDDED_PATTERNS {
+        for p in self.embedded_table() {
             names.insert(p.name);
         }
         for k in self.overrides.keys() {
@@ -223,7 +246,7 @@ impl PatternRegistry {
     }
 
     pub fn is_empty(&self) -> bool {
-        EMBEDDED_PATTERNS.is_empty() && self.overrides.is_empty()
+        self.embedded_table().is_empty() && self.overrides.is_empty()
     }
 
     pub fn override_names_for_module(&self, module: &str) -> Vec<&str> {
@@ -510,7 +533,7 @@ fn validate_hotfix_entries(
                 "hotfix exceeds {MAX_HOTFIX_SELECTED_VARIANTS} selected variants"
             ));
         }
-        EMBEDDED_PATTERNS
+        embedded_patterns(target.architecture)
             .iter()
             .find(|entry| entry.name == name && entry.module == first.module)
             .ok_or_else(|| {
@@ -529,7 +552,7 @@ fn validate_hotfix_entries(
             }
             let pattern = Pattern::parse(&first.pattern)
                 .map_err(|error| format!("invalid pattern for {name:?}: {error}"))?;
-            if !pattern.tokens().contains(&PatternToken::Wildcard) {
+            if !pattern.has_wildcard() {
                 return Err(format!(
                     "ordinary hotfix pattern {name:?} must contain a wildcard"
                 ));
@@ -860,7 +883,8 @@ mod tests {
 
     #[test]
     fn embedded_patterns_loaded() {
-        assert!(EMBEDDED_PATTERNS.len() >= 16);
+        assert!(EMBEDDED_X86.len() >= 16);
+        assert!(EMBEDDED_X86_64.len() >= 16);
     }
 
     #[test]
@@ -888,13 +912,18 @@ mod tests {
 
     #[test]
     fn registry_finds_embedded() {
-        let reg = PatternRegistry::embedded();
-        let lookup = reg.get("CUser::CheckAppOwnership").expect("should find");
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        assert_eq!(lookup.follow(), FollowMode::None);
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        assert_eq!(lookup.follow(), FollowMode::Relative);
-        assert!(!lookup.pattern().is_empty());
+        for (architecture, follow) in [
+            (PatternArchitecture::X86, FollowMode::Relative),
+            (PatternArchitecture::X86_64, FollowMode::None),
+        ] {
+            let reg = PatternRegistry::embedded_for_target(PatternTarget {
+                architecture,
+                binary_family: SteamBinaryFamily::Ordinary,
+            });
+            let lookup = reg.get("CUser::CheckAppOwnership").expect("should find");
+            assert_eq!(lookup.follow(), follow);
+            assert!(!lookup.pattern().is_empty());
+        }
     }
 
     #[test]
@@ -1079,6 +1108,10 @@ pattern = "AA ? CC"
             (
                 PatternArchitecture::X86_64,
                 include_str!("../../../res/patterns/x86_64.toml"),
+            ),
+            (
+                PatternArchitecture::Arm64,
+                include_str!("../../../res/patterns/macos-arm64.toml"),
             ),
         ];
         for (architecture, text) in shipped {

@@ -178,12 +178,266 @@ pub fn decode_api(
     })
 }
 
+/// [`decode_init`] for the given instruction set.
+pub fn decode_init_for(
+    arch: crate::scan::CodeArch,
+    code: &[u8],
+    offset: usize,
+) -> Result<PacketFields, &'static str> {
+    match arch {
+        crate::scan::CodeArch::Arm64 => arm64::decode_init(code, offset),
+        x86 => decode_init(u32::from(x86.bits()), code, offset),
+    }
+}
+
+/// [`decode_api`] for the given instruction set.
+pub fn decode_api_for(
+    arch: crate::scan::CodeArch,
+    code: &[u8],
+    alloc: usize,
+    init: usize,
+    release: usize,
+) -> Result<PacketApi, &'static str> {
+    let crate::scan::CodeArch::Arm64 = arch else {
+        return decode_api(u32::from(arch.bits()), code, alloc, init, release);
+    };
+    let fields = arm64::decode_init(code, init)?;
+    let refcount = arm64::decode_release(code, release)?;
+    let object_size = arm64::decode_alloc(code, alloc)?;
+    let mut spans = fields.spans(8).to_vec();
+    spans.push((refcount, 4));
+    if overlaps(&spans) {
+        return Err("refcount apart from the packet fields");
+    }
+    if fields.end(8).max(refcount + 4) > object_size {
+        return Err("packet fields inside the allocation");
+    }
+    Ok(PacketApi {
+        fields,
+        refcount,
+        object_size,
+    })
+}
+
+/// The same reads on AArch64, through register and stack provenance.
+mod arm64 {
+    use super::{overlaps, PacketFields, MAX_FIELD_END, MAX_OBJECT_SIZE, MIN_OBJECT_SIZE};
+    use crate::arm64::{trace, Insn, Origin, ZR_OR_SP};
+
+    const INIT_WINDOW: usize = 0x200;
+    const RELEASE_WINDOW: usize = 0x40;
+    const ALLOC_WINDOW: usize = 0x80;
+
+    pub(super) fn decode_init(code: &[u8], offset: usize) -> Result<PacketFields, &'static str> {
+        let steps = trace(code, offset, INIT_WINDOW);
+        // (offset, width) of every store of argument `argument` into the packet.
+        let stores = |argument: u8| {
+            let mut offsets = Vec::new();
+            for step in steps.iter().filter(|step| step.reachable) {
+                let into_packet = |rn: u8| step.origin(rn) == Some(Origin::Argument(0));
+                let holds =
+                    |rt: u8| rt != ZR_OR_SP && step.origin(rt) == Some(Origin::Argument(argument));
+                match step.insn {
+                    Insn::Store {
+                        rt,
+                        rn,
+                        offset,
+                        size,
+                        simd: false,
+                    } if into_packet(rn) && holds(rt) => {
+                        offsets.push((offset, usize::from(size)));
+                    }
+                    Insn::StorePair {
+                        rt,
+                        rt2,
+                        rn,
+                        offset,
+                        size,
+                        writeback: false,
+                    } if into_packet(rn) => {
+                        if holds(rt) {
+                            offsets.push((offset, usize::from(size)));
+                        }
+                        if holds(rt2) {
+                            offsets.push((offset + i64::from(size), usize::from(size)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            offsets.sort_unstable();
+            offsets.dedup();
+            offsets
+        };
+        let field = |argument: u8, width: usize, label: &'static str| match stores(argument)[..] {
+            [(offset, stored)] if stored == width => usize::try_from(offset)
+                .ok()
+                .filter(|offset| offset % width == 0 && offset + width <= MAX_FIELD_END)
+                .ok_or(label),
+            _ => Err(label),
+        };
+        let fields = PacketFields {
+            conn_id: field(1, 4, "connection id store")?,
+            data: field(2, 8, "data pointer store")?,
+            size: field(3, 4, "size store")?,
+            owned_data: field(4, 8, "owned buffer store")?,
+        };
+        if overlaps(&fields.spans(8)) {
+            return Err("distinct packet fields");
+        }
+        Ok(fields)
+    }
+
+    pub(super) fn decode_release(code: &[u8], offset: usize) -> Result<usize, &'static str> {
+        const LABEL: &str = "refcount decrement";
+        let steps = trace(code, offset, RELEASE_WINDOW);
+        let head = &steps[..steps.len().min(8)];
+        head.windows(3)
+            .find_map(|window| {
+                let [load, sub, store] = window else {
+                    return None;
+                };
+                match (load.insn, sub.insn, store.insn) {
+                    (
+                        Insn::Load {
+                            rt,
+                            rn,
+                            offset,
+                            size: 4,
+                            simd: false,
+                            ..
+                        },
+                        Insn::SubImm {
+                            rd,
+                            rn: source,
+                            imm: 1,
+                        },
+                        Insn::Store {
+                            rt: stored,
+                            rn: base,
+                            offset: target,
+                            size: 4,
+                            simd: false,
+                        },
+                    ) if load.origin(rn) == Some(Origin::Argument(0))
+                        && source == rt
+                        && stored == rd
+                        && store.origin(base) == Some(Origin::Argument(0))
+                        && target == offset =>
+                    {
+                        usize::try_from(offset).ok()
+                    }
+                    _ => None,
+                }
+            })
+            .filter(|offset| offset % 4 == 0 && offset + 4 <= MAX_FIELD_END)
+            .ok_or(LABEL)
+    }
+
+    pub(super) fn decode_alloc(code: &[u8], offset: usize) -> Result<usize, &'static str> {
+        let steps = trace(code, offset, ALLOC_WINDOW);
+        // An indirect call to the allocator interface whose first argument
+        // after `this` is the object size; the constructor receives the result.
+        steps
+            .iter()
+            .enumerate()
+            .filter(|(_, step)| step.reachable && matches!(step.insn, Insn::Blr { .. }))
+            .find_map(|(index, call)| {
+                let size = usize::try_from(call.constant(1)?).ok()?;
+                let allocated = Some(Origin::Returned(call.offset));
+                steps[index + 1..]
+                    .iter()
+                    .any(|step| {
+                        matches!(step.insn, Insn::Bl { .. } | Insn::B { .. })
+                            && step.origin(0) == allocated
+                    })
+                    .then_some(size)
+            })
+            .filter(|size| (MIN_OBJECT_SIZE..=MAX_OBJECT_SIZE).contains(size))
+            .ok_or("allocator call with a constant size")
+    }
+}
+
 fn overlaps(spans: &[(usize, usize)]) -> bool {
     spans.iter().enumerate().any(|(index, &(start, width))| {
         spans[index + 1..]
             .iter()
             .any(|&(other, other_width)| start < other + other_width && other < start + width)
     })
+}
+
+#[cfg(test)]
+mod arm64_tests {
+    use super::*;
+    use crate::scan::CodeArch;
+
+    fn code(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    /// Alloc at 0x00, Init at 0x40, Release at 0x100.
+    fn api_region() -> Vec<u8> {
+        let mut words = vec![0xD503_201Fu32; 0x60];
+        // Alloc: ldr x0, [x8] ; ldr x8, [x0] ; ldr x8, [x8, #0x28] ;
+        //        mov w1, #0x58 ; blr x8 ; b ctor
+        words[0x00..0x06].copy_from_slice(&[
+            0xF940_0100,
+            0xF940_0008,
+            0xF940_1508,
+            0x5280_0B01,
+            0xD63F_0100,
+            0x1400_0040,
+        ]);
+        // Init(packet, conn, data, size, owned): mov x19, x0 ; str x2, [x19, #0x10] ;
+        //   str w3, [x19, #0x18] ; str x4, [x19, #0x20] ; stp w1, wzr, [x19] ; ret
+        words[0x10..0x16].copy_from_slice(&[
+            0xAA00_03F3,
+            0xF900_0A62,
+            0xB900_1A63,
+            0xF900_1264,
+            0x2900_7E61,
+            0xD65F_03C0,
+        ]);
+        // Release: ldr w8, [x0, #0x1c] ; subs w8, w8, #1 ; str w8, [x0, #0x1c] ;
+        //          b.eq free ; ret
+        words[0x40..0x45].copy_from_slice(&[
+            0xB940_1C08,
+            0x7100_0508,
+            0xB900_1C08,
+            0x5400_0040,
+            0xD65F_03C0,
+        ]);
+        code(&words)
+    }
+
+    #[test]
+    fn decodes_the_arm64_packet_api() {
+        let region = api_region();
+        assert_eq!(
+            decode_api_for(CodeArch::Arm64, &region, 0x00, 0x40, 0x100),
+            Ok(PacketApi {
+                fields: PacketFields {
+                    conn_id: 0,
+                    data: 0x10,
+                    size: 0x18,
+                    owned_data: 0x20,
+                },
+                refcount: 0x1C,
+                object_size: 0x58,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_an_arm64_init_that_stores_an_argument_twice() {
+        let mut region = api_region();
+        // A second store of the data pointer, at +0x28.
+        region[0x40 + 5 * 4..0x40 + 6 * 4].copy_from_slice(&0xF900_1662u32.to_le_bytes());
+        assert_eq!(
+            decode_init_for(CodeArch::Arm64, &region, 0x40),
+            Err("data pointer store")
+        );
+    }
 }
 
 #[cfg(test)]

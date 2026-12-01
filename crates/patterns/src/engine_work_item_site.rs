@@ -466,6 +466,345 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     None
 }
 
+/// arm64 form of [`discover`]. A producer allocates the 0x28-byte item with
+/// `mov w0, #0x28; bl new`, after locking `engine + mutex` and before growing
+/// `engine + queue` (a `CUtlVector` whose allocation count and size follow at
+/// +8 and +0x10). The engine is loaded from its global with `adrp`/`add`/`ldr`.
+pub mod arm64 {
+    use std::collections::{HashMap, HashSet};
+
+    use super::{
+        DiscoveredEngineWorkItemSite, EngineWorkItemSite, MAX_ENGINE_FIELD, MIN_AGREEING_PRODUCERS,
+        MIN_ENGINE_FIELD,
+    };
+    use crate::arm64::{decode, Insn, ZR_OR_SP};
+
+    const ITEM_SIZE: usize = 0x28;
+    const BACKWARD_WINDOW: usize = 0x60;
+    const FORWARD_WINDOW: usize = 0x140;
+    /// `mov w0, #0x28`.
+    const ALLOCATION_SIZE: u32 = 0x5280_0500;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Value {
+        Constant(u64),
+        /// The pointer loaded from this global slot.
+        Global(u64),
+        /// `Global(slot) + offset`.
+        Field(u64, u64),
+    }
+
+    fn insn_at(code: &[u8], offset: usize) -> Option<Insn> {
+        let bytes = code.get(offset..offset.checked_add(4)?)?;
+        Some(decode(
+            u32::from_le_bytes(bytes.try_into().ok()?),
+            offset as i64,
+        ))
+    }
+
+    fn word_at(code: &[u8], offset: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(
+            code.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
+        ))
+    }
+
+    /// General registers `insn` writes; SIMD data processing writes none.
+    fn written(insn: Insn) -> impl Iterator<Item = u8> {
+        let vector_only = matches!(insn, Insn::Other(word) if word & 0x0E00_0000 == 0x0E00_0000);
+        insn.written()
+            .into_iter()
+            .flatten()
+            .filter(move |register| !vector_only && *register != ZR_OR_SP)
+    }
+
+    struct Walk {
+        registers: [Option<Value>; 32],
+    }
+
+    impl Walk {
+        fn new() -> Self {
+            Self {
+                registers: [None; 32],
+            }
+        }
+
+        fn get(&self, register: u8) -> Option<Value> {
+            if register == ZR_OR_SP {
+                None
+            } else {
+                self.registers[usize::from(register)]
+            }
+        }
+
+        fn step(&mut self, insn: Insn) {
+            use Value::{Constant, Field, Global};
+            let update = match insn {
+                Insn::MovImm { rd, value } => Some((rd, Some(Constant(value)))),
+                Insn::Adrp { rd, page } => Some((rd, Some(Constant(page as u64)))),
+                Insn::MovReg { rd, rm } => Some((
+                    rd,
+                    if rm == ZR_OR_SP {
+                        Some(Constant(0))
+                    } else {
+                        self.get(rm)
+                    },
+                )),
+                Insn::AddImm { rd, rn, imm } if rn != ZR_OR_SP => Some((
+                    rd,
+                    match self.get(rn) {
+                        Some(Constant(base)) => Some(Constant(base.wrapping_add(imm))),
+                        Some(Global(slot)) => Some(Field(slot, imm)),
+                        _ => None,
+                    },
+                )),
+                Insn::AddReg {
+                    rd,
+                    rn,
+                    rm,
+                    shift: 0,
+                } => Some((
+                    rd,
+                    match (self.get(rn), self.get(rm)) {
+                        (Some(Global(slot)), Some(Constant(offset)))
+                        | (Some(Constant(offset)), Some(Global(slot))) => Some(Field(slot, offset)),
+                        (Some(Constant(a)), Some(Constant(b))) => Some(Constant(a.wrapping_add(b))),
+                        _ => None,
+                    },
+                )),
+                Insn::Load {
+                    rt,
+                    rn,
+                    offset,
+                    size: 8,
+                    simd: false,
+                    ..
+                } => Some((
+                    rt,
+                    match self.get(rn) {
+                        Some(Constant(base)) => Some(Global(base.wrapping_add(offset as u64))),
+                        _ => None,
+                    },
+                )),
+                _ => None,
+            };
+            match update {
+                Some((rd, value)) if rd != ZR_OR_SP => self.registers[usize::from(rd)] = value,
+                Some(_) => {}
+                None => {
+                    for register in written(insn) {
+                        self.registers[usize::from(register)] = None;
+                    }
+                }
+            }
+        }
+
+        fn call(&mut self) {
+            self.registers[..=18].fill(None);
+        }
+    }
+
+    fn producer(code: &[u8], anchor: usize) -> Option<EngineWorkItemSite> {
+        let Insn::Bl { target: allocate } = insn_at(code, anchor + 4)? else {
+            return None;
+        };
+        let allocate = usize::try_from(allocate).ok()?;
+
+        // The lock on `engine + mutex` right before the allocation.
+        let mut walk = Walk::new();
+        let mut mutex = None;
+        for offset in (anchor.saturating_sub(BACKWARD_WINDOW)..anchor).step_by(4) {
+            let insn = insn_at(code, offset)?;
+            match insn {
+                Insn::Bl { .. } => {
+                    mutex = match walk.get(0) {
+                        Some(Value::Field(slot, field))
+                            if (MIN_ENGINE_FIELD as u64..MAX_ENGINE_FIELD as u64)
+                                .contains(&field) =>
+                        {
+                            Some((slot, field))
+                        }
+                        _ => None,
+                    };
+                    walk.call();
+                }
+                Insn::B { .. } | Insn::Br { .. } | Insn::Ret => {
+                    walk = Walk::new();
+                    mutex = None;
+                }
+                _ => walk.step(insn),
+            }
+        }
+        let (slot, mutex_offset) = mutex?;
+        if !(19..=28).any(|register| walk.get(register) == Some(Value::Global(slot))) {
+            return None;
+        }
+
+        // The queue fields and the grow call on `engine + queue` after it.
+        walk.call();
+        let mut fields: HashMap<u64, HashSet<u8>> = HashMap::new();
+        let mut grows = Vec::new();
+        let end = anchor.saturating_add(FORWARD_WINDOW);
+        for offset in (anchor + 8..end).step_by(4) {
+            let insn = insn_at(code, offset)?;
+            match insn {
+                Insn::Load {
+                    rn,
+                    offset: field,
+                    size,
+                    ..
+                }
+                | Insn::Store {
+                    rn,
+                    offset: field,
+                    size,
+                    ..
+                } => {
+                    if walk.get(rn) == Some(Value::Global(slot)) && field > 0 {
+                        fields.entry(field as u64).or_default().insert(size);
+                    }
+                }
+                Insn::Bl { target } => {
+                    if let Some(Value::Field(grow_slot, queue)) = walk.get(0) {
+                        if grow_slot == slot {
+                            grows.push((queue, usize::try_from(target).ok()?));
+                        }
+                    }
+                    walk.call();
+                    continue;
+                }
+                Insn::Ret => break,
+                _ => {}
+            }
+            walk.step(insn);
+        }
+        let has = |field: u64, size: u8| {
+            fields
+                .get(&field)
+                .is_some_and(|sizes| sizes.contains(&size))
+        };
+        let mut queues = grows
+            .into_iter()
+            .filter(|&(queue, _)| has(queue, 8) && has(queue + 8, 4) && has(queue + 0x10, 4))
+            .collect::<Vec<_>>();
+        queues.sort_unstable();
+        queues.dedup();
+        let [(queue_offset, grow)] = queues[..] else {
+            return None;
+        };
+        if queue_offset <= mutex_offset {
+            return None;
+        }
+        Some(EngineWorkItemSite {
+            engine_slot: slot as usize,
+            mutex_offset: mutex_offset as usize,
+            queue_offset: queue_offset as usize,
+            grow,
+            allocate,
+            item_size: ITEM_SIZE,
+        })
+    }
+
+    pub fn discover(
+        code_base: usize,
+        code: &[u8],
+    ) -> Result<DiscoveredEngineWorkItemSite, &'static str> {
+        let mut layouts: HashMap<EngineWorkItemSite, usize> = HashMap::new();
+        for anchor in (0..code.len().saturating_sub(8)).step_by(4) {
+            if word_at(code, anchor) != Some(ALLOCATION_SIZE) {
+                continue;
+            }
+            if let Some(site) = producer(code, anchor) {
+                *layouts.entry(site).or_default() += 1;
+            }
+        }
+        let mut admitted = layouts
+            .into_iter()
+            .filter(|(_, count)| *count >= MIN_AGREEING_PRODUCERS);
+        let Some((site, agreeing_producers)) = admitted.next() else {
+            return Err("no repeated CSteamEngine work-item producer was found");
+        };
+        if admitted.next().is_some() {
+            return Err("CSteamEngine work-item producers disagree on their layout");
+        }
+        Ok(DiscoveredEngineWorkItemSite {
+            site: EngineWorkItemSite {
+                engine_slot: code_base.wrapping_add(site.engine_slot),
+                grow: code_base.wrapping_add(site.grow),
+                allocate: code_base.wrapping_add(site.allocate),
+                ..site
+            },
+            agreeing_producers,
+        })
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// `bl` from `from` to `to`.
+        fn bl(from: usize, to: usize) -> u32 {
+            0x9400_0000 | (((to as i64 - from as i64) / 4) as u32 & 0x03FF_FFFF)
+        }
+
+        fn bytes(words: &[u32]) -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        }
+
+        /// A producer at word `at`: lock `engine + 0x23e8`, allocate the item,
+        /// then grow `engine + 0x2438`.
+        fn producer(words: &mut Vec<u32>, at: usize) {
+            words.resize(at, 0xD503_201F);
+            let pc = |index: usize| index * 4;
+            let base = words.len();
+            words.extend([
+                0xB000_0008, // adrp x8, +0x1000
+                0x9132_A108, // add x8, x8, #0xca8
+                0xF940_0114, // ldr x20, [x8]
+                0x5284_7D15, // mov w21, #0x23e8
+                0x8B15_0280, // add x0, x20, x21
+                bl(pc(base + 5), 0x800),
+                0x5280_0500, // mov w0, #0x28
+                bl(pc(base + 7), 0x900),
+                0xF952_1E88, // ldr x8, [x20, #0x2438]
+                0xB9A4_4A89, // ldrsw x9, [x20, #0x2448]
+                0xB964_428A, // ldr w10, [x20, #0x2440]
+                0x5284_870B, // mov w11, #0x2438
+                0x8B0B_0280, // add x0, x20, x11
+                bl(pc(base + 13), 0xA00),
+                0xD65F_03C0, // ret
+            ]);
+        }
+
+        #[test]
+        fn agreeing_producers_give_the_queue_layout() {
+            let mut words = Vec::new();
+            producer(&mut words, 0x10);
+            producer(&mut words, 0x40);
+            words.resize(0x300, 0xD503_201F);
+            let discovered = discover(0x10_0000, &bytes(&words)).unwrap();
+            assert_eq!(discovered.agreeing_producers, 2);
+            assert_eq!(
+                discovered.site,
+                EngineWorkItemSite {
+                    engine_slot: 0x10_1ca8,
+                    mutex_offset: 0x23e8,
+                    queue_offset: 0x2438,
+                    grow: 0x10_0A00,
+                    allocate: 0x10_0900,
+                    item_size: ITEM_SIZE,
+                }
+            );
+        }
+
+        #[test]
+        fn a_single_producer_is_not_enough() {
+            let mut words = Vec::new();
+            producer(&mut words, 0x10);
+            words.resize(0x300, 0xD503_201F);
+            assert!(discover(0, &bytes(&words)).is_err());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
