@@ -29,6 +29,7 @@ const PORTED: &[Capability] = &[
     Capability::ShaderCacheControl,
     Capability::FamilyLockBypass,
     Capability::CloudHttp,
+    Capability::LaunchEnvironment,
 ];
 
 /// The whole mapped image of steamclient64.dll.
@@ -801,7 +802,7 @@ fn install_feature_hooks(
                 .and_then(|address| super::resolve_from_address(code, $name, address, $hook as $ty))
         };
     }
-    use super::super::{cloud, cloud_http, dlc, family_lock, legacy_cdkey, shader};
+    use super::super::{cloud, cloud_http, dlc, env, family_lock, legacy_cdkey, shader};
 
     let mut d_dlc_installed = pending!(
         dlc::IS_APP_DLC_INSTALLED_NAME,
@@ -882,6 +883,13 @@ fn install_feature_hooks(
         }
     };
 
+    let d_spawn = pending!(
+        "CUser::SpawnProcess",
+        &targets.spawn_process,
+        env::hk_spawn_process,
+        env::SpawnProcessFn
+    );
+
     let mut results = vec![
         result(dlc::IS_APP_DLC_INSTALLED_NAME, &d_dlc_installed),
         result(dlc::B_IS_DLC_ENABLED_NAME, &d_dlc_enabled),
@@ -892,6 +900,7 @@ fn install_feature_hooks(
         result(shader::GET_SHADER_CACHE_DEPOT_NAME, &d_shader),
         result(family_lock::GET_LOCKING_ACCOUNT_NAME, &d_family),
         result(cloud_http::HTTP_JOB_START_NAME, &d_http_start),
+        result("CUser::SpawnProcess", &d_spawn),
     ];
     // SAFETY: each process-lifetime detour slot is written once here.
     unsafe {
@@ -940,6 +949,11 @@ fn install_feature_hooks(
             std::ptr::addr_of_mut!(cloud_http::HTTP_JOB_START_DETOUR),
             d_http_start,
         );
+        results[9].installed = detour::store_and_finalize(
+            results[9].name,
+            std::ptr::addr_of_mut!(env::SPAWN_PROCESS_DETOUR),
+            d_spawn,
+        );
     }
 
     crate::capability::set_from_requirements(
@@ -974,6 +988,12 @@ fn install_feature_hooks(
     crate::capability::set_from_requirements(
         Capability::CloudHttp,
         &[(results[8].name, results[8].installed)],
+    );
+    // Windows games load nothing through the spawn environment, so the launch
+    // options SpawnProcess evaluates are all this capability covers here.
+    crate::capability::set_from_requirements(
+        Capability::LaunchEnvironment,
+        &[(results[9].name, results[9].installed)],
     );
     results
 }

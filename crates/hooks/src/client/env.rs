@@ -478,6 +478,9 @@ pub(crate) unsafe extern "C" fn hk_spawn_process(
                 &launch_opts,
             );
         }
+        // Library injection writes the Linux loader environment, which a
+        // Windows game does not read.
+        #[cfg(not(windows))]
         if vapor_forge_features::library_inject::section_is_active(&cfg.library_inject) {
             vapor_forge_features::library_inject::on_launch_section(
                 app_id,
