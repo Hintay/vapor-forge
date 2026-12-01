@@ -149,6 +149,8 @@ pub struct WindowsTargets {
     /// `MarkUnknownEntries` and `GetOrAddAppData`, and `engine_slot` is the
     /// RVA of the engine pointer.
     pub app_info: Result<AppInfoLookup, String>,
+    /// `CUser::SpawnProcess(this, exe, command_line, directory, game_id, ...)`.
+    pub spawn_process: Result<u32, String>,
 }
 
 /// `CHTTPRequestJob::Start(client, handle, request, flag)` and the request,
@@ -173,6 +175,11 @@ pub struct CloudHttp {
     pub response_status: usize,
 }
 
+/// `CUser::SpawnProcess` names its inner scope and reports a failed launch.
+const SPAWN_PROCESS_STRINGS: [&str; 2] = [
+    "SpawnProcessInternal",
+    "Failed running GameID %s: \"%s\" (OS Error %u)",
+];
 const APP_DATA_LOOKUP_SCOPE: &str = "CAppInfoCache::GetOrAddAppData";
 const MARK_UNKNOWN_APPS_SCOPE: &str = "CPICSJobRequestProductInfoUpdate::MarkUnknownEntries";
 /// `GetOrAddAppData` searches the tree before it creates a missing record.
@@ -279,6 +286,7 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         load_depot_key: context.load_depot_key(),
         user_run_frame: context.user_run_frame(),
         app_info: context.app_info(),
+        spawn_process: context.spawn_process(),
         check_user_licenses,
         mark_license_as_changed: context.mark_license_as_changed(),
         get_package_info: context.get_package_info(),
@@ -2498,5 +2506,27 @@ impl Context<'_, '_> {
             tree,
             unknown_flag,
         })
+    }
+}
+
+impl Context<'_, '_> {
+    fn spawn_process(&self) -> Result<u32, String> {
+        let mut functions = self.functions_loading(SPAWN_PROCESS_STRINGS[0]);
+        let second = self.functions_loading(SPAWN_PROCESS_STRINGS[1]);
+        functions.retain(|function| second.contains(function));
+        let function = match functions[..] {
+            [function] => function,
+            _ => return Err(format!("{} SpawnProcess candidates", functions.len())),
+        };
+        let trace = self
+            .text
+            .trace(function)
+            .ok_or("SpawnProcess is outside .text")?;
+        // The command line and directory; the GameID arrives on the stack,
+        // which the frame-pointer prologue hides from the trace.
+        if !(2..=3).all(|argument| trace.arguments_read.contains(&argument)) {
+            return Err("SpawnProcess does not take the command line and directory".to_owned());
+        }
+        Ok(function)
     }
 }
