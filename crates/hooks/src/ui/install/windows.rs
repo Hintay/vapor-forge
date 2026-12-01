@@ -1,6 +1,7 @@
-//! SteamUI.dll library hooks. Targets come from
-//! [`vapor_forge_patterns::win_targets::resolve_steamui`]; the reverse bridge
-//! is not located on Windows, so the conflict UI stays off.
+//! SteamUI.dll library and reverse bridge hooks. Targets come from
+//! [`vapor_forge_patterns::win_targets::resolve_steamui`].
+
+use core::ffi::c_void;
 
 use tracing::{error, info, warn};
 use vapor_forge_patterns::msvc_vtable::PeImage;
@@ -64,12 +65,34 @@ pub(crate) fn install() -> Result<bool, &'static str> {
         }
         add
     });
+    let window = targets.html_window.as_ref().ok().map(|window| {
+        crate::ui::toast_bridge::html_window::set_execute_javascript(
+            base + window.execute_javascript as usize,
+        );
+        // SAFETY: both RVAs are the calls SteamUI makes to allocate a JS
+        // method binding and that its handler destructor makes to free one.
+        let allocator = unsafe {
+            crate::ui::reverse_bridge::BindingAllocator {
+                new: std::mem::transmute::<usize, unsafe extern "C" fn(usize) -> *mut c_void>(
+                    base + window.operator_new as usize,
+                ),
+                delete: std::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void, usize)>(
+                    base + window.operator_delete as usize,
+                ),
+            }
+        };
+        let lifecycle = (
+            base + window.register_js_method as usize,
+            base + window.destructor as usize,
+        );
+        (lifecycle, allocator)
+    });
     Ok(super::install_resolved(
         &code,
         hook_addrs,
         repeated_field_add,
         all_found,
-        Vec::new,
+        || crate::ui::reverse_bridge::install_windows(&code, window),
     ))
 }
 
@@ -101,5 +124,16 @@ fn report_targets(targets: &SteamUiTargets) {
             "steamui: located RepeatedField<uint32>"
         ),
         Err(error) => warn!(%error, "steamui: RepeatedField<uint32> not located"),
+    }
+    match &targets.html_window {
+        Ok(window) => info!(
+            execute_javascript = format_args!("0x{:x}", window.execute_javascript),
+            register_js_method = format_args!("0x{:x}", window.register_js_method),
+            destructor = format_args!("0x{:x}", window.destructor),
+            operator_new = format_args!("0x{:x}", window.operator_new),
+            operator_delete = format_args!("0x{:x}", window.operator_delete),
+            "steamui: located CHTMLWindow"
+        ),
+        Err(error) => warn!(%error, "steamui: CHTMLWindow not located"),
     }
 }

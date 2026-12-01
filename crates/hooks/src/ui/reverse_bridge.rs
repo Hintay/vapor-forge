@@ -63,15 +63,64 @@ type StringCallbackFn = unsafe extern "C" fn(*mut c_void, *const c_char);
 static mut REGISTER_JS_METHOD_DETOUR: Option<Detour<RegisterJsMethodFn>> = None;
 static mut DESTRUCTOR_DETOUR: Option<Detour<DestructorFn>> = None;
 
+/// A one-string JS method handler: Steam's handler vtable, the context the
+/// member function receives as `this`, and the member function pointer.
 #[repr(C)]
 struct StringBinding {
     vptr: usize,
     context: *mut c_void,
     function: StringCallbackFn,
+    /// Itanium member function pointers carry a `this` adjustment; MSVC ones
+    /// for single inheritance are the code address alone.
+    #[cfg(not(windows))]
     adjustment: isize,
 }
 
+#[cfg(not(windows))]
 const _: [(); std::mem::size_of::<usize>() * 4] = [(); std::mem::size_of::<StringBinding>()];
+#[cfg(windows)]
+const _: [(); std::mem::size_of::<usize>() * 3] = [(); std::mem::size_of::<StringBinding>()];
+
+/// SteamUI.dll's `operator new` and `operator delete`. The window deletes
+/// the bindings registered with it, so they come from Steam's allocator.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) struct BindingAllocator {
+    pub(crate) new: unsafe extern "C" fn(usize) -> *mut c_void,
+    pub(crate) delete: unsafe extern "C" fn(*mut c_void, usize),
+}
+
+#[cfg(windows)]
+static BINDING_ALLOCATOR: std::sync::OnceLock<BindingAllocator> = std::sync::OnceLock::new();
+
+fn allocate_binding() -> *mut StringBinding {
+    #[cfg(not(windows))]
+    // SAFETY: Steam's handler deleting destructor uses the process allocator.
+    let binding = unsafe { libc::malloc(std::mem::size_of::<StringBinding>()) };
+    #[cfg(windows)]
+    let binding = match BINDING_ALLOCATOR.get() {
+        // SAFETY: SteamUI's operator new takes the size and returns storage
+        // its handler deleting destructor frees.
+        Some(allocator) => unsafe { (allocator.new)(std::mem::size_of::<StringBinding>()) },
+        None => std::ptr::null_mut(),
+    };
+    binding.cast()
+}
+
+/// # Safety
+/// `binding` came from [`allocate_binding`] and Steam has not received it.
+unsafe fn free_binding(binding: *mut StringBinding) {
+    #[cfg(not(windows))]
+    // SAFETY: the caller passes a malloc allocation Steam does not own.
+    unsafe {
+        libc::free(binding.cast())
+    };
+    #[cfg(windows)]
+    if let Some(allocator) = BINDING_ALLOCATOR.get() {
+        // SAFETY: the caller passes an operator new allocation of this size.
+        unsafe { (allocator.delete)(binding.cast(), std::mem::size_of::<StringBinding>()) };
+    }
+}
 
 unsafe extern "C" fn hook(
     window: *mut c_void,
@@ -181,25 +230,24 @@ fn register_window(original: RegisterJsMethodFn, window: usize) {
     ];
     let mut bindings: Vec<*mut StringBinding> = Vec::with_capacity(methods.len());
     for _ in &methods {
-        // SAFETY: Steam's handler deleting destructor uses the process allocator.
-        let binding =
-            unsafe { libc::malloc(std::mem::size_of::<StringBinding>()) }.cast::<StringBinding>();
+        let binding = allocate_binding();
         if binding.is_null() {
             for allocated in bindings {
                 // SAFETY: Steam has not received these allocations yet.
-                unsafe { libc::free(allocated.cast()) };
+                unsafe { free_binding(allocated) };
             }
             return;
         }
         bindings.push(binding);
     }
     for ((name, function), binding) in methods.into_iter().zip(bindings) {
-        // SAFETY: malloc returned writable storage with the requested size.
+        // SAFETY: the allocator returned writable storage with the requested size.
         unsafe {
             binding.write(StringBinding {
                 vptr,
                 context: generation as usize as *mut c_void,
                 function,
+                #[cfg(not(windows))]
                 adjustment: 0,
             });
             original(
@@ -447,7 +495,32 @@ pub(super) fn take_callbacks() -> Vec<CallbackToken> {
         .collect()
 }
 
+#[cfg(not(windows))]
 pub(super) fn install(steamui_code: &CodeRegion) -> Vec<HookResult> {
+    let addresses = super::toast_bridge::html_window::lifecycle_method_addresses();
+    if addresses.is_none() {
+        warn!("steamui: CHTMLWindow lifecycle vtable slots not found");
+    }
+    install_at(steamui_code, addresses)
+}
+
+/// Install the bridge on SteamUI.dll's `CHTMLWindow` lifecycle methods, whose
+/// bindings come from the paired allocator.
+#[cfg(windows)]
+pub(super) fn install_windows(
+    steamui_code: &CodeRegion,
+    window: Option<((usize, usize), BindingAllocator)>,
+) -> Vec<HookResult> {
+    let addresses = window.map(|(addresses, allocator)| {
+        let _ = BINDING_ALLOCATOR.set(allocator);
+        addresses
+    });
+    install_at(steamui_code, addresses)
+}
+
+/// Hook `RegisterJSMethod` and the complete-object destructor at
+/// `addresses`.
+fn install_at(steamui_code: &CodeRegion, addresses: Option<(usize, usize)>) -> Vec<HookResult> {
     const REGISTER_NAME: &str = "CHTMLWindow::RegisterJSMethod";
     const DESTRUCTOR_NAME: &str = "CHTMLWindow::~CHTMLWindow";
     let mut results = vec![
@@ -462,10 +535,7 @@ pub(super) fn install(steamui_code: &CodeRegion) -> Vec<HookResult> {
             addr: 0,
         },
     ];
-    let Some((register_address, destructor_address)) =
-        super::toast_bridge::html_window::lifecycle_method_addresses()
-    else {
-        warn!("steamui: CHTMLWindow lifecycle vtable slots not found");
+    let Some((register_address, destructor_address)) = addresses else {
         return results;
     };
     results[0].addr = register_address;
