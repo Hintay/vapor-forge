@@ -262,6 +262,7 @@ fn print_pe(
     show("GetShaderCacheDepot", rva(&targets.get_shader_cache_depot));
     show("GetLockingAccount", rva(&targets.get_locking_account));
     show("CUser::SpawnProcess", rva(&targets.spawn_process));
+    show("CIPCServer dispatch", rva(&targets.ipc_dispatch));
     show(
         "app-info lookup",
         targets

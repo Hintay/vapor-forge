@@ -153,6 +153,9 @@ pub struct WindowsTargets {
     pub app_info: Result<AppInfoLookup, String>,
     /// `CUser::SpawnProcess(this, exe, command_line, directory, game_id, ...)`.
     pub spawn_process: Result<u32, String>,
+    /// `CIPCServer`'s message dispatch `(this, pipe, read, write)`, which runs
+    /// every IPC command, the handshake included.
+    pub ipc_dispatch: Result<u32, String>,
 }
 
 /// `CHTTPRequestJob::Start(client, handle, request, flag)` and the request,
@@ -181,6 +184,12 @@ pub struct CloudHttp {
 const SPAWN_PROCESS_STRINGS: [&str; 2] = [
     "SpawnProcessInternal",
     "Failed running GameID %s: \"%s\" (OS Error %u)",
+];
+const IPC_SERVER_TYPE: &str = ".?AVCIPCServer@@";
+/// The dispatch asserts the pipe it serves and reports unknown commands.
+const IPC_DISPATCH_STRINGS: [&str; 2] = [
+    "hSteamPipe == m_hSteamPipeCurrent",
+    "Unknown IPC command code /+/ %u.  %s",
 ];
 const APP_DATA_LOOKUP_SCOPE: &str = "CAppInfoCache::GetOrAddAppData";
 const MARK_UNKNOWN_APPS_SCOPE: &str = "CPICSJobRequestProductInfoUpdate::MarkUnknownEntries";
@@ -289,6 +298,7 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         user_run_frame: context.user_run_frame(),
         app_info: context.app_info(),
         spawn_process: context.spawn_process(),
+        ipc_dispatch: context.ipc_dispatch(),
         check_user_licenses,
         mark_license_as_changed: context.mark_license_as_changed(),
         get_package_info: context.get_package_info(),
@@ -2544,6 +2554,36 @@ impl Context<'_, '_> {
         // which the frame-pointer prologue hides from the trace.
         if !(2..=3).all(|argument| trace.arguments_read.contains(&argument)) {
             return Err("SpawnProcess does not take the command line and directory".to_owned());
+        }
+        Ok(function)
+    }
+}
+
+impl Context<'_, '_> {
+    fn ipc_dispatch(&self) -> Result<u32, String> {
+        let mut functions = self.functions_loading(IPC_DISPATCH_STRINGS[0]);
+        let second = self.functions_loading(IPC_DISPATCH_STRINGS[1]);
+        functions.retain(|function| second.contains(function));
+        let function = match functions[..] {
+            [function] => function,
+            _ => return Err(format!("{} IPC dispatch candidates", functions.len())),
+        };
+        let virtual_of_server = self.vtables.iter().any(|vtable| {
+            vtable.type_name == IPC_SERVER_TYPE
+                && vtable
+                    .slots
+                    .iter()
+                    .any(|&slot| self.text.through_thunk(slot) == function)
+        });
+        if !virtual_of_server {
+            return Err("the IPC dispatch is not a CIPCServer virtual".to_owned());
+        }
+        let trace = self
+            .text
+            .trace(function)
+            .ok_or("the IPC dispatch is outside .text")?;
+        if !(1..=3).all(|argument| trace.arguments_read.contains(&argument)) {
+            return Err("the IPC dispatch does not take the pipe and both buffers".to_owned());
         }
         Ok(function)
     }
