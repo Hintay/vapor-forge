@@ -126,7 +126,26 @@ pub struct WindowsTargets {
     /// Proxy vtables of `IClientUser`, `IClientUserStats` and
     /// `IClientConfigStore`, the members `CUserInterface` owns.
     pub proxy_vtables: Result<ProxyVtables, String>,
+    /// IPC proxy wrappers VF hooks the way it does on Linux.
+    pub is_app_dlc_installed: Result<u32, String>,
+    pub b_is_dlc_enabled: Result<u32, String>,
+    pub is_cloud_enabled_for_app: Result<u32, String>,
+    pub set_cloud_enabled_for_app: Result<u32, String>,
+    pub is_cloud_enabled_for_account: Result<u32, String>,
+    /// `CUser`'s implementation of `IClientUser::RequiresLegacyCDKey`.
+    pub requires_legacy_cdkey: Result<u32, String>,
+    /// `CUserRemoteStorage::FileWrite(app, root, file, data, size)`, which VF
+    /// names `CConfigStore::WriteVdfFile` on Linux.
+    pub remote_storage_file_write: Result<u32, String>,
+    /// `CShaderCacheManager::GetShaderCacheDepot(app_info)`.
+    pub get_shader_cache_depot: Result<u32, String>,
+    /// `CFamilySharing::GetLockingAccount(this, app)`; a `CUser` method here.
+    pub get_locking_account: Result<u32, String>,
 }
+
+/// `CUserRemoteStorage::FileWrite` refuses data larger than this.
+const FILE_WRITE_LIMIT: u64 = 0x0640_0000;
+const SHADER_CACHE_DEPOT_KEY: &str = "shadercachedepot";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProxyVtables {
@@ -195,6 +214,35 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         config_store_get_uint64: context.config_store_uint64("GetUint64", 3),
         config_store_set_uint64: context.config_store_uint64("SetUint64", 11),
         proxy_vtables: context.proxy_vtables(),
+        is_app_dlc_installed: context.proxy_method_reading(
+            "IClientAppManager",
+            "IsAppDlcInstalled",
+            &[1, 2],
+        ),
+        b_is_dlc_enabled: context.proxy_method_reading(
+            "IClientAppManager",
+            "BIsDlcEnabled",
+            &[1, 2, 3],
+        ),
+        is_cloud_enabled_for_app: context.proxy_method_reading(
+            "IClientRemoteStorage",
+            "IsCloudEnabledForApp",
+            &[1],
+        ),
+        set_cloud_enabled_for_app: context.proxy_method_reading(
+            "IClientRemoteStorage",
+            "SetCloudEnabledForApp",
+            &[1, 2],
+        ),
+        is_cloud_enabled_for_account: context.proxy_method_reading(
+            "IClientRemoteStorage",
+            "IsCloudEnabledForAccount",
+            &[],
+        ),
+        requires_legacy_cdkey: context.user_method_reading("RequiresLegacyCDKey", &[1, 2]),
+        remote_storage_file_write: context.remote_storage_file_write(),
+        get_shader_cache_depot: context.get_shader_cache_depot(),
+        get_locking_account: context.get_locking_account(),
         check_app_ownership,
         build_depot_dependency,
     })
@@ -1038,5 +1086,147 @@ impl Context<'_, '_> {
             ));
         }
         Ok(entry.wrapper_rva)
+    }
+
+    /// The proxy wrapper of `interface::method`, required to read `arguments`.
+    fn proxy_method_reading(
+        &self,
+        interface: &str,
+        method: &str,
+        arguments: &[u8],
+    ) -> Result<u32, String> {
+        let wrapper = self.proxy_method(interface, method)?;
+        let trace = self
+            .text
+            .trace(wrapper)
+            .ok_or_else(|| format!("{interface}::{method} is outside .text"))?;
+        if !arguments
+            .iter()
+            .all(|argument| trace.arguments_read.contains(argument))
+        {
+            return Err(format!("{interface}::{method} does not take its arguments"));
+        }
+        Ok(wrapper)
+    }
+
+    fn has_immediate(instruction: &Instruction, value: u64) -> bool {
+        (0..instruction.op_count()).any(|operand| {
+            matches!(
+                instruction.op_kind(operand),
+                OpKind::Immediate8
+                    | OpKind::Immediate16
+                    | OpKind::Immediate32
+                    | OpKind::Immediate8to16
+                    | OpKind::Immediate8to32
+                    | OpKind::Immediate8to64
+                    | OpKind::Immediate32to64
+            ) && instruction.immediate(operand) == value
+        })
+    }
+
+    /// The remote storage write behind `IClientRemoteStorage::FileWrite`; it
+    /// rejects data over 100 MB.
+    fn remote_storage_file_write(&self) -> Result<u32, String> {
+        let (function, _) =
+            self.implementation("CUserRemoteStorage", "IClientRemoteStorage", "FileWrite")?;
+        let limited = self.body(function, 0x100).iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Cmp
+                && Self::has_immediate(instruction, FILE_WRITE_LIMIT)
+        });
+        if !limited {
+            return Err("FileWrite does not check the size limit".to_owned());
+        }
+        Ok(function)
+    }
+
+    /// The one function looking up the app's `shadercachedepot` key; it reads
+    /// the AppID from its argument at +0xC.
+    fn get_shader_cache_depot(&self) -> Result<u32, String> {
+        let function = match self.functions_loading(SHADER_CACHE_DEPOT_KEY)[..] {
+            [function] => function,
+            ref found => return Err(format!("{} shader cache depot lookups", found.len())),
+        };
+        let reads_app_id = self.body(function, 0x100).iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op1_kind() == OpKind::Memory
+                && instruction.memory_displacement64() == 0xc
+                && instruction.memory_size().size() == 4
+        });
+        if !reads_app_id {
+            return Err("shader cache depot lookup does not read the AppID".to_owned());
+        }
+        Ok(function)
+    }
+
+    /// Functions reached by direct calls from `function`, up to `depth` calls.
+    fn callees(&self, function: u32, depth: usize) -> Vec<u32> {
+        let mut seen = vec![function];
+        let mut frontier = vec![function];
+        for _ in 0..depth {
+            let mut next = Vec::new();
+            for &caller in &frontier {
+                for instruction in self.body(caller, 0x1000) {
+                    if instruction.flow_control() != FlowControl::Call
+                        || instruction.op0_kind() != OpKind::NearBranch64
+                    {
+                        continue;
+                    }
+                    let target = instruction.near_branch_target() as u32;
+                    if !seen.contains(&target) {
+                        seen.push(target);
+                        next.push(target);
+                    }
+                }
+            }
+            frontier = next;
+        }
+        seen.remove(0);
+        seen
+    }
+
+    /// The lock owner lookup: a tree of 0x38-byte nodes keyed by AppID at
+    /// +0x10, whose result is cleared when it is this account (the member
+    /// `CUser::GetSteamID` reads). It is reached from `GetAppStateInfo`.
+    fn get_locking_account(&self) -> Result<u32, String> {
+        let (get_steam_id, steam_id_subobject) =
+            self.implementation("CUser", "IClientUser", "GetSteamID")?;
+        let steam_id_member = self
+            .text
+            .decode(get_steam_id, 0x10)
+            .first()
+            .filter(|load| load.op1_kind() == OpKind::Memory && load.memory_base() == Register::RCX)
+            .map(|load| i64::from(steam_id_subobject) + load.memory_displacement64() as i64)
+            .ok_or("GetSteamID does not read a member")?;
+        // The account ID is the low half of the SteamID.
+        let account_member = steam_id_member as u64;
+        let (state_info, _) =
+            self.implementation("CUserAppManager", "IClientAppManager", "GetAppStateInfo")?;
+        let mut matches: Vec<u32> = self
+            .callees(state_info, 2)
+            .into_iter()
+            .filter(|&function| {
+                let body = self.body(function, 0x200);
+                let stride = body.iter().any(|instruction| {
+                    instruction.mnemonic() == Mnemonic::Imul
+                        && Self::has_immediate(instruction, 0x38)
+                });
+                let key = body.iter().any(|instruction| {
+                    instruction.mnemonic() == Mnemonic::Cmp
+                        && instruction.op1_kind() == OpKind::Memory
+                        && instruction.memory_displacement64() == 0x10
+                });
+                let own_account = body.iter().any(|instruction| {
+                    instruction.mnemonic() == Mnemonic::Cmp
+                        && instruction.op1_kind() == OpKind::Memory
+                        && instruction.memory_displacement64() == account_member
+                });
+                stride && key && own_account
+            })
+            .collect();
+        matches.dedup();
+        match matches[..] {
+            [function] => Ok(function),
+            _ => Err(format!("{} locking account lookups", matches.len())),
+        }
     }
 }

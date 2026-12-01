@@ -231,6 +231,30 @@ fn print_pe(
             )
         }),
     );
+    show(
+        "IsAppDlcInstalled proxy",
+        rva(&targets.is_app_dlc_installed),
+    );
+    show("BIsDlcEnabled proxy", rva(&targets.b_is_dlc_enabled));
+    show(
+        "IsCloudEnabledForApp proxy",
+        rva(&targets.is_cloud_enabled_for_app),
+    );
+    show(
+        "SetCloudEnabledForApp proxy",
+        rva(&targets.set_cloud_enabled_for_app),
+    );
+    show(
+        "IsCloudEnabledForAccount proxy",
+        rva(&targets.is_cloud_enabled_for_account),
+    );
+    show("RequiresLegacyCDKey", rva(&targets.requires_legacy_cdkey));
+    show(
+        "CUserRemoteStorage::FileWrite",
+        rva(&targets.remote_storage_file_write),
+    );
+    show("GetShaderCacheDepot", rva(&targets.get_shader_cache_depot));
+    show("GetLockingAccount", rva(&targets.get_locking_account));
     let names: Vec<String> = match interfaces {
         Some(names) => names.to_vec(),
         None => vtables
