@@ -28,6 +28,7 @@ const PORTED: &[Capability] = &[
     Capability::LegacyCdKeyControl,
     Capability::ShaderCacheControl,
     Capability::FamilyLockBypass,
+    Capability::CloudHttp,
 ];
 
 /// The whole mapped image of steamclient64.dll.
@@ -790,7 +791,7 @@ fn install_feature_hooks(
                 .and_then(|address| super::resolve_from_address(code, $name, address, $hook as $ty))
         };
     }
-    use super::super::{cloud, dlc, family_lock, legacy_cdkey, shader};
+    use super::super::{cloud, cloud_http, dlc, family_lock, legacy_cdkey, shader};
 
     let mut d_dlc_installed = pending!(
         dlc::IS_APP_DLC_INSTALLED_NAME,
@@ -854,6 +855,23 @@ fn install_feature_hooks(
         family_lock::GetLockingAccountFn
     );
 
+    let d_http_start = match &targets.cloud_http {
+        Ok(http) => {
+            cloud_http::set_windows_layout(http, base);
+            let address = base + http.start as usize;
+            super::resolve_from_address(
+                code,
+                cloud_http::HTTP_JOB_START_NAME,
+                address,
+                cloud_http::hk_http_job_start as cloud_http::HttpJobStartFn,
+            )
+        }
+        Err(error) => {
+            warn!(%error, "hook-install: cloud HTTP job start not located");
+            None
+        }
+    };
+
     let mut results = vec![
         result(dlc::IS_APP_DLC_INSTALLED_NAME, &d_dlc_installed),
         result(dlc::B_IS_DLC_ENABLED_NAME, &d_dlc_enabled),
@@ -863,6 +881,7 @@ fn install_feature_hooks(
         result(legacy_cdkey::REQUIRES_LEGACY_CDKEY_NAME, &d_legacy_cdkey),
         result(shader::GET_SHADER_CACHE_DEPOT_NAME, &d_shader),
         result(family_lock::GET_LOCKING_ACCOUNT_NAME, &d_family),
+        result(cloud_http::HTTP_JOB_START_NAME, &d_http_start),
     ];
     // SAFETY: each process-lifetime detour slot is written once here.
     unsafe {
@@ -906,6 +925,11 @@ fn install_feature_hooks(
             std::ptr::addr_of_mut!(family_lock::GET_LOCKING_ACCOUNT_DETOUR),
             d_family,
         );
+        results[8].installed = detour::store_and_finalize(
+            results[8].name,
+            std::ptr::addr_of_mut!(cloud_http::HTTP_JOB_START_DETOUR),
+            d_http_start,
+        );
     }
 
     crate::capability::set_from_requirements(
@@ -936,6 +960,10 @@ fn install_feature_hooks(
     crate::capability::set_from_requirements(
         Capability::FamilyLockBypass,
         &[(results[7].name, results[7].installed)],
+    );
+    crate::capability::set_from_requirements(
+        Capability::CloudHttp,
+        &[(results[8].name, results[8].installed)],
     );
     results
 }

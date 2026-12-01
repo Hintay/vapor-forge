@@ -46,6 +46,24 @@ pub(crate) fn wake_one(word: &'static AtomicU32) {
     imp::wake_one(word);
 }
 
+/// What a committed mapping allows.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RangeAccess {
+    pub(crate) read: bool,
+    pub(crate) write: bool,
+    pub(crate) execute: bool,
+    /// Backed by a loaded image or a mapped file.
+    pub(crate) file_backed: bool,
+}
+
+/// The access of `[address, address + len)`, or `None` when part of it is
+/// not committed or its parts differ.
+#[cfg(windows)]
+pub(crate) fn range_access(address: usize, len: usize) -> Option<RangeAccess> {
+    imp::range_access(address, len)
+}
+
 /// An identifier for the calling thread, stable for its lifetime.
 pub(crate) fn current_thread() -> usize {
     #[cfg(unix)]

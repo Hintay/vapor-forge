@@ -41,6 +41,41 @@ struct HttpLayout {
     job_response: usize,
     response_status: usize,
     download_body_vtable: usize,
+    /// `CUtlBuffer(this, memory, size, flags)`, used on Windows to hand the
+    /// body callback the same buffer Steam builds.
+    #[cfg(windows)]
+    buffer_init: usize,
+}
+
+/// `CUtlBuffer::READ_ONLY`, the flag Steam's own body delivery uses.
+#[cfg(windows)]
+const UTL_BUFFER_READ_ONLY: i32 = 8;
+/// Room for a `CUtlBuffer` (0x30 bytes on x86_64).
+#[cfg(windows)]
+const UTL_BUFFER_STORAGE_WORDS: usize = 8;
+
+#[cfg(windows)]
+type UtlBufferInit = unsafe extern "C" fn(*mut c_void, *const u8, i32, i32) -> *mut c_void;
+
+/// Record the layout located in steamclient64.dll. The handle's completion
+/// flags share the Linux x86_64 offsets.
+#[cfg(windows)]
+pub(crate) fn set_windows_layout(http: &vapor_forge_patterns::win_targets::CloudHttp, base: usize) {
+    info!(?http, "cloud-http: located request layout");
+    let _ = HTTP_LAYOUT.set(HttpLayout {
+        request_host: http.host,
+        request_path: http.path,
+        request_body_data: http.body_data,
+        request_body_size: http.body_size,
+        request_download_handler: http.download_handler,
+        job_complete: 0x22,
+        job_success: 0x23,
+        job_request: http.job_request,
+        job_response: http.job_response,
+        response_status: http.response_status,
+        download_body_vtable: http.download_body_slot,
+        buffer_init: base + http.buffer_init as usize,
+    });
 }
 
 static HTTP_LAYOUT: std::sync::OnceLock<HttpLayout> = std::sync::OnceLock::new();
@@ -66,7 +101,11 @@ fn decode_layout(code: &[u8]) -> Result<HttpLayout, &'static str> {
     })
 }
 
-#[cfg(all(target_pointer_width = "64", not(target_arch = "aarch64")))]
+#[cfg(all(
+    target_pointer_width = "64",
+    not(target_arch = "aarch64"),
+    not(windows)
+))]
 fn decode_layout(code: &[u8]) -> Result<HttpLayout, &'static str> {
     let request = vapor_forge_patterns::http::decode_request64(code)?;
     info!(?request, "cloud-http: decoded request layout");
@@ -104,6 +143,7 @@ fn decode_layout(code: &[u8]) -> Result<HttpLayout, &'static str> {
     })
 }
 
+#[cfg(not(windows))]
 pub(crate) fn resolve_layout(code: &crate::pattern_resolver::CodeRegion) {
     match decode_layout(code.bytes) {
         Ok(layout) => {
@@ -320,7 +360,7 @@ fn prepare_download_handler(layout: &HttpLayout, handler: usize) -> Option<Downl
     let vtable_len = layout.download_body_vtable.checked_add(pointer_size)?;
     let body_slot = vtable.checked_add(layout.download_body_vtable)?;
     let body_address: usize = read_process_value(body_slot)?;
-    let valid = vapor_forge_memory::current_process_ranges_match(&[
+    let valid = ranges_match(&[
         vapor_forge_memory::ProcessRangeQuery {
             address: handler,
             len: pointer_size,
@@ -345,8 +385,7 @@ fn prepare_download_handler(layout: &HttpLayout, handler: usize) -> Option<Downl
             execute: Some(true),
             file_backed: false,
         },
-    ])
-    .unwrap_or(false);
+    ]);
     if !valid {
         return None;
     }
@@ -384,14 +423,42 @@ unsafe fn invoke_download_handler(
     let put = i32::try_from(body.len()).map_err(|_| {
         vapor_forge_cloud_core::BackendError::new("local download exceeds CUtlBuffer range", false)
     })?;
+    #[cfg(not(windows))]
     let buffer = UtlBufferView {
         data: body.as_ptr(),
         reserved: [0; 12],
         put,
     };
+    #[cfg(windows)]
+    let mut storage = [0u64; UTL_BUFFER_STORAGE_WORDS];
+    #[cfg(windows)]
+    let buffer = {
+        let Some(layout) = active_layout() else {
+            return Err(vapor_forge_cloud_core::BackendError::new(
+                "cloud HTTP layout is not located",
+                false,
+            ));
+        };
+        // SAFETY: the address is the located CUtlBuffer constructor over
+        // external memory with this signature.
+        let init: UtlBufferInit = unsafe { std::mem::transmute(layout.buffer_init) };
+        // SAFETY: storage outlives the call and is larger than a CUtlBuffer;
+        // a read-only buffer over `body` never writes to or frees it.
+        unsafe {
+            init(
+                storage.as_mut_ptr().cast(),
+                body.as_ptr(),
+                put,
+                UTL_BUFFER_READ_ONLY,
+            )
+        };
+        storage.as_ptr().cast::<UtlBufferView>()
+    };
+    #[cfg(not(windows))]
+    let buffer = &buffer as *const UtlBufferView;
     // SAFETY: `handler` and `handle` belong to the admitted live request, and
-    // the buffer view remains readable for the synchronous callback.
-    unsafe { (handler.body)(handler.handler, handle, &buffer) };
+    // the buffer remains readable for the synchronous callback.
+    unsafe { (handler.body)(handler.handler, handle, buffer) };
     Ok(())
 }
 
@@ -509,7 +576,7 @@ unsafe fn unset_response_status(
         );
         return None;
     }
-    vapor_forge_memory::current_process_ranges_match(&[
+    ranges_match(&[
         vapor_forge_memory::ProcessRangeQuery {
             address: base.checked_add(layout.job_complete)?,
             len: layout.job_success - layout.job_complete + 1,
@@ -527,7 +594,6 @@ unsafe fn unset_response_status(
             file_backed: false,
         },
     ])
-    .unwrap_or(false)
     .then_some(status_address as *mut i32)
 }
 
@@ -548,6 +614,27 @@ unsafe fn complete_job(job: *mut c_void, layout: &HttpLayout, status: *mut i32, 
             .add(layout.job_success)
             .write(u8::from(success));
         job.cast::<u8>().add(layout.job_complete).write(1);
+    }
+}
+
+/// Every query's range is mapped with the asked access.
+fn ranges_match(queries: &[vapor_forge_memory::ProcessRangeQuery]) -> bool {
+    #[cfg(not(windows))]
+    {
+        vapor_forge_memory::current_process_ranges_match(queries).unwrap_or(false)
+    }
+    #[cfg(windows)]
+    {
+        queries.iter().all(|query| {
+            crate::platform::range_access(query.address, query.len).is_some_and(|access| {
+                query.read.is_none_or(|expected| access.read == expected)
+                    && query.write.is_none_or(|expected| access.write == expected)
+                    && query
+                        .execute
+                        .is_none_or(|expected| access.execute == expected)
+                    && (!query.file_backed || access.file_backed)
+            })
+        })
     }
 }
 

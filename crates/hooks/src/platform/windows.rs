@@ -35,6 +35,49 @@ pub(super) fn read_memory(address: usize, destination: &mut [u8]) -> usize {
     }
 }
 
+pub(super) fn range_access(address: usize, len: usize) -> Option<super::RangeAccess> {
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, PAGE_GUARD,
+        PAGE_NOACCESS,
+    };
+    let end = address.checked_add(len.max(1))?;
+    let mut cursor = address;
+    let mut access: Option<super::RangeAccess> = None;
+    while cursor < end {
+        let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+        // SAFETY: VirtualQuery fills at most the given size and reports how
+        // much it wrote; any address is a valid query.
+        let written = unsafe {
+            VirtualQuery(
+                cursor as *const c_void,
+                info.as_mut_ptr(),
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if written == 0 {
+            return None;
+        }
+        // SAFETY: a non-zero return means the structure was filled in.
+        let info = unsafe { info.assume_init() };
+        if info.State != MEM_COMMIT || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+            return None;
+        }
+        let protect = info.Protect & 0xff;
+        let region = super::RangeAccess {
+            read: matches!(protect, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80),
+            write: matches!(protect, 0x04 | 0x08 | 0x40 | 0x80),
+            execute: matches!(protect, 0x10 | 0x20 | 0x40 | 0x80),
+            file_backed: info.Type == MEM_IMAGE || info.Type == MEM_MAPPED,
+        };
+        match access {
+            Some(previous) if previous != region => return None,
+            _ => access = Some(region),
+        }
+        cursor = (info.BaseAddress as usize).checked_add(info.RegionSize)?;
+    }
+    access
+}
+
 pub(super) fn wait_on(word: &'static AtomicU32, observed: u32) {
     // SAFETY: both pointers are valid for 4 bytes for the duration of the call.
     unsafe {
