@@ -165,9 +165,11 @@ pub(super) fn symbol(module: *mut c_void, name: &CStr) -> *mut c_void {
 }
 
 /// One worker thread per directory waits on an overlapped
-/// `ReadDirectoryChangesW` and forwards entries through a channel.
-/// [`DirWatcher::add`] returns only after the first read is armed, so changes
-/// made right after it returns are never missed.
+/// `ReadDirectoryChangesW` and forwards entries through a channel. The worker
+/// owns the directory handle and closes it; [`DirWatcher::remove`] only
+/// signals the worker's stop event. [`DirWatcher::add`] returns only after
+/// the first read is armed, so changes made right after it returns are never
+/// missed.
 pub(super) struct DirWatcher {
     sender: std::sync::mpsc::Sender<super::DirEvent>,
     receiver: std::sync::mpsc::Receiver<super::DirEvent>,
@@ -177,10 +179,36 @@ pub(super) struct DirWatcher {
 }
 
 struct DirWatch {
-    /// Directory handle, as an integer so it can cross into the worker thread.
-    handle: usize,
     path: PathBuf,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<OwnedHandle>,
+}
+
+/// A handle closed when its last owner drops it.
+struct OwnedHandle(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: kernel handles may be used and closed from any thread.
+unsafe impl Send for OwnedHandle {}
+// SAFETY: as above; the handle value itself is never mutated.
+unsafe impl Sync for OwnedHandle {}
+
+impl OwnedHandle {
+    /// A new manual-reset event, not signalled.
+    fn event() -> std::io::Result<Self> {
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        // SAFETY: no security attributes and no name.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(event))
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned and closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
 }
 
 /// State one pending read needs; it stays at a fixed heap address while the
@@ -210,7 +238,7 @@ impl DirWatcher {
 
     pub(super) fn add(&mut self, dir: &Path) -> std::io::Result<super::WatchId> {
         use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::Storage::FileSystem::{
             CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
             FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -219,6 +247,7 @@ impl DirWatcher {
         if let Some(&id) = self.paths.get(dir) {
             return Ok(id);
         }
+        let stop = std::sync::Arc::new(OwnedHandle::event()?);
         let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: wide is NUL-terminated; the returned handle is owned below.
         let handle = unsafe {
@@ -235,21 +264,14 @@ impl DirWatcher {
         if handle == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::last_os_error());
         }
-        let raw = handle as usize;
+        let directory = OwnedHandle(handle);
         let id = self.next_id;
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_stop = stop.clone();
         let sender = self.sender.clone();
         let (armed_tx, armed_rx) = std::sync::mpsc::sync_channel(1);
-        let spawned = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("vf-dir-watch".into())
-            .spawn(move || watch_directory(raw, id, sender, worker_stop, armed_tx));
-        if let Err(error) = spawned {
-            // SAFETY: no read was issued, so nothing else refers to the handle.
-            unsafe { CloseHandle(handle) };
-            return Err(error);
-        }
-        // The worker closes the handle itself when arming fails.
+            .spawn(move || watch_directory(directory, id, sender, &worker_stop, armed_tx))?;
         armed_rx
             .recv()
             .map_err(|_| std::io::Error::other("directory watcher thread exited"))??;
@@ -257,7 +279,6 @@ impl DirWatcher {
         self.watches.insert(
             id,
             DirWatch {
-                handle: raw,
                 path: dir.to_path_buf(),
                 stop,
             },
@@ -267,15 +288,14 @@ impl DirWatcher {
     }
 
     pub(super) fn remove(&mut self, watch: super::WatchId) {
-        use windows_sys::Win32::System::IO::CancelIoEx;
+        use windows_sys::Win32::System::Threading::SetEvent;
         let Some(entry) = self.watches.remove(&watch) else {
             return;
         };
         self.paths.remove(&entry.path);
-        entry.stop.store(true, std::sync::atomic::Ordering::Release);
-        // SAFETY: the handle stays open until the worker closes it; cancelling
-        // its pending read only makes that read complete.
-        unsafe { CancelIoEx(entry.handle as _, std::ptr::null()) };
+        // SAFETY: the event stays open while this Arc and the worker's share
+        // it; signalling a worker that already stopped has no effect.
+        unsafe { SetEvent(entry.stop.0) };
     }
 
     pub(super) fn wait(&mut self) -> std::io::Result<Vec<super::DirEvent>> {
@@ -302,20 +322,24 @@ impl Drop for DirWatcher {
     }
 }
 
-/// Start an overlapped directory read into `pending`.
+/// Start an overlapped directory read into `pending`, signalling `event`.
 ///
 /// # Safety
-/// `handle` must be an open directory handle opened with
-/// `FILE_FLAG_OVERLAPPED`, and `pending` must stay allocated and untouched
-/// until the read completes.
-unsafe fn issue_read(handle: usize, pending: &mut PendingRead) -> std::io::Result<()> {
+/// `directory` must be opened with `FILE_FLAG_OVERLAPPED`, and `pending` must
+/// stay allocated and untouched until the read completes.
+unsafe fn issue_read(
+    directory: &OwnedHandle,
+    event: &OwnedHandle,
+    pending: &mut PendingRead,
+) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::ReadDirectoryChangesW;
     // SAFETY: OVERLAPPED is plain data; all-zero is its documented initial state.
     pending.overlapped = unsafe { std::mem::zeroed() };
+    pending.overlapped.hEvent = event.0;
     // SAFETY: guaranteed by the caller; the byte length matches the buffer.
     let ok = unsafe {
         ReadDirectoryChangesW(
-            handle as _,
+            directory.0,
             pending.buffer.as_mut_ptr().cast(),
             std::mem::size_of_val(&pending.buffer) as u32,
             0,
@@ -331,57 +355,73 @@ unsafe fn issue_read(handle: usize, pending: &mut PendingRead) -> std::io::Resul
     Ok(())
 }
 
+/// Read `directory` until `stop` is signalled or the receiver is gone. The
+/// directory handle is closed when this returns, after any pending read has
+/// finished.
 fn watch_directory(
-    handle: usize,
+    directory: OwnedHandle,
     watch: super::WatchId,
     sender: std::sync::mpsc::Sender<super::DirEvent>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop: &OwnedHandle,
     armed: std::sync::mpsc::SyncSender<std::io::Result<()>>,
 ) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::IO::GetOverlappedResult;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects, INFINITE};
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
 
+    let read_event = match OwnedHandle::event() {
+        Ok(event) => event,
+        Err(error) => {
+            let _ = armed.send(Err(error));
+            return;
+        }
+    };
     // SAFETY: OVERLAPPED and the buffer are plain data; all-zero is valid.
     let mut pending: Box<PendingRead> = unsafe { Box::new(std::mem::zeroed()) };
-    // SAFETY: handle is the open directory handle and pending outlives the read.
-    let first = unsafe { issue_read(handle, &mut pending) };
+    // SAFETY: the directory was opened for overlapped reads and pending
+    // outlives the read.
+    let first = unsafe { issue_read(&directory, &read_event, &mut pending) };
     let failed = first.is_err();
     let _ = armed.send(first);
     if failed {
-        // SAFETY: no read is outstanding and the worker owns the handle.
-        unsafe { CloseHandle(handle as _) };
         return;
     }
 
     loop {
-        let mut returned = 0u32;
-        // SAFETY: the read on handle targets pending, which this thread owns;
-        // waiting (bWait = TRUE) returns once the kernel is done with it.
-        let ok = unsafe { GetOverlappedResult(handle as _, &pending.overlapped, &mut returned, 1) };
-        if ok == 0 || stop.load(std::sync::atomic::Ordering::Acquire) {
+        let handles = [read_event.0, stop.0];
+        // SAFETY: both handles stay open for the call.
+        let woke = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+        if woke != WAIT_OBJECT_0 {
             break;
         }
+        let mut returned = 0u32;
+        // SAFETY: the read on the directory targets pending, which this
+        // thread owns; the event says it has completed.
+        let ok = unsafe { GetOverlappedResult(directory.0, &pending.overlapped, &mut returned, 1) };
+        if ok == 0 {
+            return;
+        }
+        // SAFETY: the event is owned by this thread.
+        unsafe { ResetEvent(read_event.0) };
         let bytes = (returned as usize).min(std::mem::size_of_val(&pending.buffer));
         let events = parse_notifications(&pending.buffer, bytes, watch);
         // Re-arm before forwarding so changes made in reaction to these events
         // are captured.
-        // SAFETY: handle is open and pending is owned by this thread.
-        let rearmed = unsafe { issue_read(handle, &mut pending) }.is_ok();
-        if events.into_iter().any(|event| sender.send(event).is_err()) || !rearmed {
-            if rearmed {
-                use windows_sys::Win32::System::IO::CancelIoEx;
-                // SAFETY: cancel the read just issued and wait for it to finish
-                // before pending is dropped.
-                unsafe {
-                    CancelIoEx(handle as _, std::ptr::null());
-                    GetOverlappedResult(handle as _, &pending.overlapped, &mut returned, 1);
-                }
-            }
+        // SAFETY: as for the first read.
+        if unsafe { issue_read(&directory, &read_event, &mut pending) }.is_err() {
+            return;
+        }
+        if events.into_iter().any(|event| sender.send(event).is_err()) {
             break;
         }
     }
-    // SAFETY: no read is outstanding and the worker is the last owner.
-    unsafe { CloseHandle(handle as _) };
+    let mut returned = 0u32;
+    // SAFETY: cancel the outstanding read and wait for the kernel to finish
+    // with pending before it is dropped.
+    unsafe {
+        CancelIoEx(directory.0, &pending.overlapped);
+        GetOverlappedResult(directory.0, &pending.overlapped, &mut returned, 1);
+    }
 }
 
 fn parse_notifications(
