@@ -205,18 +205,18 @@ pub(super) fn do_install() {
     // Package injection: the callables it makes and the two hooks it needs.
     let package_functions = match (
         &targets.mark_license_as_changed,
-        &targets.check_user_licenses,
+        &targets.remove_site_licenses,
         &targets.grow_vector_u32,
         &targets.get_package_info,
     ) {
-        (Ok(mark), Ok(check), Ok(grow), Ok(get)) => {
+        (Ok(mark), Ok(remove), Ok(grow), Ok(get)) => {
             // SAFETY: each address is the located function of this module, and
             // no hook using them is enabled yet.
             unsafe {
                 super::super::package::set_windows_functions(
                     super::super::package::WindowsPackageFunctions {
                         mark_license_as_changed: base + *mark as usize,
-                        check_user_licenses: base + *check as usize,
+                        remove_site_licenses: base + *remove as usize,
                         grow_vector_u32: base + *grow as usize,
                         get_package_info: base + *get as usize,
                     },
@@ -722,10 +722,7 @@ fn report_targets(targets: &WindowsTargets) {
     );
     report("BuildDepotDependency", &targets.build_depot_dependency);
     report("CUser::RunFrame", &targets.user_run_frame);
-    report(
-        "CUser::BCheckUserLicensesUpdate",
-        &targets.check_user_licenses,
-    );
+    report("CUser::RemoveSiteLicenses", &targets.remove_site_licenses);
     report(
         "CUser::MarkLicenseAsChanged",
         &targets.mark_license_as_changed,

@@ -161,8 +161,8 @@ fn print_pe(
     show("BuildDepotDependency", rva(&targets.build_depot_dependency));
     show("CUser::RunFrame", rva(&targets.user_run_frame));
     show(
-        "BCheckUserLicensesUpdate",
-        rva(&targets.check_user_licenses),
+        "CUser::RemoveSiteLicenses",
+        rva(&targets.remove_site_licenses),
     );
     show(
         "CUser::MarkLicenseAsChanged",

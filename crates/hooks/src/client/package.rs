@@ -590,7 +590,7 @@ pub(crate) fn set_appinfo_lookup(lookup: AppInfoLookup) {
 #[cfg(windows)]
 pub(crate) struct WindowsPackageFunctions {
     pub(crate) mark_license_as_changed: usize,
-    pub(crate) check_user_licenses: usize,
+    pub(crate) remove_site_licenses: usize,
     pub(crate) grow_vector_u32: usize,
     pub(crate) get_package_info: usize,
 }
@@ -613,7 +613,7 @@ pub(crate) unsafe fn set_windows_functions(functions: WindowsPackageFunctions) {
             usize,
             RemoveSiteLicensesFn,
         >(
-            functions.check_user_licenses,
+            functions.remove_site_licenses,
         )));
         std::ptr::addr_of_mut!(FN_GROW).write(Some(grow_memory_through_vector as CUtlMemoryGrowFn));
         std::ptr::addr_of_mut!(FN_GET_PKG_INFO)

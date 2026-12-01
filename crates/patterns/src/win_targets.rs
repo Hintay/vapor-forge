@@ -25,7 +25,6 @@ pub const BUILD_DEPOT_DEPENDENCY_SCOPE: &str = "CUserAppManager::BuildDepotDepen
 const PACKET_DATA_ASSERT: &str = "pubData";
 const DEPOT_KEY_FORMAT: &str = "Software\\Valve\\Steam\\Depots\\%u\\DecryptionKey";
 pub const USER_RUN_FRAME_SCOPE: &str = "User().RunFrame()";
-pub const USER_LICENSES_CHECK_SCOPE: &str = "BCheckUserLicensesUpdate - package/app info walk";
 pub const UPDATE_LICENSES_SCOPE: &str = "CUser::BUpdateLicenses";
 const UTL_MEMORY_GROW_ASSERT: &str = "num > 0";
 /// `GetPackageInfo` allocates a missing package entry of this size.
@@ -95,9 +94,10 @@ pub struct WindowsTargets {
     pub load_depot_key: Result<(u32, KeyBufferCalls), String>,
     /// `CUser::RunFrame`, run once per frame on Steam's engine thread.
     pub user_run_frame: Result<u32, String>,
-    /// `CUser::BCheckUserLicensesUpdate`: rebuilds the license cache after a
-    /// license was marked as changed.
-    pub check_user_licenses: Result<u32, String>,
+    /// `CUser::RemoveSiteLicenses`: drops site licenses, then rebuilds the
+    /// license cache and sends the license notices once any license was marked
+    /// as changed.
+    pub remove_site_licenses: Result<u32, String>,
     pub mark_license_as_changed: Result<u32, String>,
     pub get_package_info: Result<u32, String>,
     /// `CUtlVector<uint32>::GrowVector`: grows the memory and the element count.
@@ -280,7 +280,11 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
 
     let check_app_ownership = context.check_app_ownership();
     let cnet_packet_init = context.cnet_packet_init();
-    let check_user_licenses = context.self_named(USER_LICENSES_CHECK_SCOPE);
+    let mark_license_as_changed = context.mark_license_as_changed();
+    let remove_site_licenses = match &mark_license_as_changed {
+        Ok(mark) => context.remove_site_licenses(*mark),
+        Err(_) => Err("MarkLicenseAsChanged is unresolved".to_owned()),
+    };
     let native_delivery = match &cnet_packet_init {
         Ok((init, _)) => context.native_delivery(*init),
         Err(_) => Err("CNetPacket::Init is unresolved".to_owned()),
@@ -299,8 +303,8 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         app_info: context.app_info(),
         spawn_process: context.spawn_process(),
         ipc_dispatch: context.ipc_dispatch(),
-        check_user_licenses,
-        mark_license_as_changed: context.mark_license_as_changed(),
+        remove_site_licenses,
+        mark_license_as_changed,
         get_package_info: context.get_package_info(),
         grow_vector_u32: context.grow_vector_u32(),
         ticket_ext_data: context.ticket_ext_data(),
@@ -761,6 +765,63 @@ impl Context<'_, '_> {
 
     /// `GetSubscribedApps` looks every license up through `GetPackageInfo`, a
     /// tree lookup that allocates the entry when it is missing.
+    /// `RemoveSiteLicenses` marks each site license (payment method 0x50 at
+    /// +0x14 of a license entry) as changed, then ends with
+    /// `RebuildLicensesCache(this); SendLicenseUpdates(this); return true`.
+    fn remove_site_licenses(&self, mark: u32) -> Result<u32, String> {
+        let mut found: Vec<u32> = Vec::new();
+        for site in self.call_sites(mark) {
+            let Some(function) = self.functions.function_containing(self.image, site) else {
+                continue;
+            };
+            if found.contains(&function) {
+                continue;
+            }
+            let body = self.body(function, 0x200);
+            let site_license_filter = body.iter().any(|instruction| {
+                instruction.mnemonic() == Mnemonic::Cmp
+                    && instruction.op0_kind() == OpKind::Memory
+                    && instruction.memory_displacement64() == 0x14
+                    && instruction.memory_index() != Register::None
+                    && Self::has_immediate(instruction, 0x50)
+            });
+            if site_license_filter && Self::rebuilds_and_notifies(&body) {
+                found.push(function);
+            }
+        }
+        match found[..] {
+            [function] => Ok(function),
+            _ => Err(format!(
+                "{} MarkLicenseAsChanged callers filter site licenses and rebuild",
+                found.len()
+            )),
+        }
+    }
+
+    /// `mov rcx, this; call A; mov rcx, this; call B; mov al, 1` with A != B.
+    fn rebuilds_and_notifies(body: &[Instruction]) -> bool {
+        let receiver = |instruction: &Instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_register() == Register::RCX
+                && instruction.op1_kind() == OpKind::Register
+        };
+        let direct_call = |instruction: &Instruction| {
+            instruction.mnemonic() == Mnemonic::Call
+                && instruction.op0_kind() == OpKind::NearBranch64
+        };
+        body.windows(5).any(|window| {
+            receiver(&window[0])
+                && direct_call(&window[1])
+                && receiver(&window[2])
+                && window[2].op1_register() == window[0].op1_register()
+                && direct_call(&window[3])
+                && window[1].near_branch_target() != window[3].near_branch_target()
+                && window[4].mnemonic() == Mnemonic::Mov
+                && window[4].op0_register() == Register::AL
+                && Self::has_immediate(&window[4], 1)
+        })
+    }
+
     fn get_package_info(&self) -> Result<u32, String> {
         let subscribed = self.get_subscribed_apps()?;
         let mut targets: Vec<u32> = self
