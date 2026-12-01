@@ -597,7 +597,20 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use vapor_forge_patterns::registry::{PatternArchitecture, PatternTarget, SteamBinaryFamily};
 
+    /// The hotfix architecture of this build, whose embedded patterns decide
+    /// which names a hotfix may carry.
+    #[cfg(not(windows))]
+    const ARCHITECTURE: PatternArchitecture = PatternArchitecture::X86_64;
+    #[cfg(windows)]
+    const ARCHITECTURE: PatternArchitecture = PatternArchitecture::Win64;
+
     const TARGET: PatternTarget = PatternTarget {
+        architecture: ARCHITECTURE,
+        binary_family: SteamBinaryFamily::SteamRt,
+    };
+
+    /// A fixed target for naming URLs and cache files.
+    const NAMED: PatternTarget = PatternTarget {
         architecture: PatternArchitecture::X86_64,
         binary_family: SteamBinaryFamily::SteamRt,
     };
@@ -610,11 +623,12 @@ mod tests {
         format!(
             r#"[hotfix]
 format = 1
-architecture = "x86_64"
+architecture = "{architecture}"
 
 [steamclient."CUser::CheckAppOwnership"]
 pattern = "{pattern}"
-"#
+"#,
+            architecture = ARCHITECTURE.as_str(),
         )
         .into_bytes()
     }
@@ -752,12 +766,13 @@ pattern = "{pattern}"
             r#"[hotfix]
 format = 1
 revision = {revision}
-architecture = "x86_64"
+architecture = "{architecture}"
 binary_family = "steamrt"
 
 [steamclient."CUser::CheckAppOwnership"]
 pattern = "{pattern}"
-"#
+"#,
+            architecture = ARCHITECTURE.as_str(),
         )
         .into_bytes()
     }
@@ -765,7 +780,7 @@ pattern = "{pattern}"
     #[test]
     fn url_template_selects_architecture_and_family() {
         let url =
-            expand_source_url("https://patterns.example/{arch}/{family}.toml", TARGET).unwrap();
+            expand_source_url("https://patterns.example/{arch}/{family}.toml", NAMED).unwrap();
         assert_eq!(url, "https://patterns.example/x86_64/steamrt.toml");
     }
 
@@ -782,7 +797,7 @@ pattern = "{pattern}"
         // are variants inside it, so demanding {family} would force two
         // byte-identical files.
         let expanded =
-            expand_source_url("https://patterns.example/patterns/{arch}.toml", TARGET).unwrap();
+            expand_source_url("https://patterns.example/patterns/{arch}.toml", NAMED).unwrap();
         assert_eq!(expanded, "https://patterns.example/patterns/x86_64.toml");
     }
 
@@ -799,6 +814,7 @@ pattern = "{pattern}"
         for (architecture, expected) in [
             (PatternArchitecture::X86, "patterns/x86.toml"),
             (PatternArchitecture::X86_64, "patterns/x86_64.toml"),
+            (PatternArchitecture::Win64, "patterns/win64.toml"),
         ] {
             let target = PatternTarget {
                 architecture,
@@ -832,8 +848,8 @@ pattern = "{pattern}"
 
     #[test]
     fn candidate_isolated_by_source_while_active_is_source_independent() {
-        let candidate_a = candidate_pattern_file_name(TARGET, SOURCE_A);
-        let candidate_b = candidate_pattern_file_name(TARGET, SOURCE_B);
+        let candidate_a = candidate_pattern_file_name(NAMED, SOURCE_A);
+        let candidate_b = candidate_pattern_file_name(NAMED, SOURCE_B);
         assert_ne!(candidate_a, candidate_b);
         assert!(candidate_a.starts_with("patterns.x86_64.steamrt."));
         assert!(candidate_a.ends_with(".candidate.toml"));
@@ -842,7 +858,7 @@ pattern = "{pattern}"
             "patterns.x86_64.steamrt.".len() + 64 + ".candidate.toml".len()
         );
         assert_eq!(
-            active_pattern_file_name(TARGET, "steamui"),
+            active_pattern_file_name(NAMED, "steamui"),
             "patterns.x86_64.steamrt.steamui.toml"
         );
     }
@@ -1031,9 +1047,10 @@ pattern = "{pattern}"
         let candidate = directory.path().join("candidate.toml");
         let active = directory.path().join("active.toml");
         let active_content = hotfix(1, "AA BB CC");
-        let wrong_architecture = String::from_utf8(hotfix(2, "11 22 33"))
-            .unwrap()
-            .replace("architecture = \"x86_64\"", "architecture = \"x86\"");
+        let wrong_architecture = String::from_utf8(hotfix(2, "11 22 33")).unwrap().replace(
+            &format!("architecture = \"{}\"", ARCHITECTURE.as_str()),
+            "architecture = \"x86\"",
+        );
         std::fs::write(&candidate, wrong_architecture).unwrap();
         std::fs::write(&active, &active_content).unwrap();
 

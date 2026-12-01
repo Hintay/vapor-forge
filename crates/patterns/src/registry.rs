@@ -19,11 +19,17 @@ pub enum PatternArchitecture {
     MacosArm64,
     /// The Linux steamrtarm64 client (GCC).
     LinuxArm64,
+    /// 64-bit Windows `steamclient64.dll` and `SteamUI.dll`.
+    Win64,
 }
 
 impl PatternArchitecture {
     pub const fn current() -> Option<Self> {
-        if cfg!(target_arch = "x86") {
+        if cfg!(all(windows, target_arch = "x86_64")) {
+            Some(Self::Win64)
+        } else if cfg!(windows) {
+            None
+        } else if cfg!(target_arch = "x86") {
             Some(Self::X86)
         } else if cfg!(target_arch = "x86_64") {
             Some(Self::X86_64)
@@ -42,6 +48,7 @@ impl PatternArchitecture {
             Self::X86_64 => "x86_64",
             Self::MacosArm64 => "macos-arm64",
             Self::LinuxArm64 => "linux-arm64",
+            Self::Win64 => "win64",
         }
     }
 
@@ -51,6 +58,7 @@ impl PatternArchitecture {
             "x86_64" => Ok(Self::X86_64),
             "macos-arm64" => Ok(Self::MacosArm64),
             "linux-arm64" => Ok(Self::LinuxArm64),
+            "win64" => Ok(Self::Win64),
             _ => Err(format!("unsupported hotfix architecture {value:?}")),
         }
     }
@@ -128,6 +136,7 @@ pub fn embedded_patterns(architecture: PatternArchitecture) -> &'static [Pattern
         PatternArchitecture::X86_64 => EMBEDDED_X86_64,
         PatternArchitecture::MacosArm64 => EMBEDDED_MACOS_ARM64,
         PatternArchitecture::LinuxArm64 => EMBEDDED_LINUX_ARM64,
+        PatternArchitecture::Win64 => EMBEDDED_WIN64,
     }
 }
 
@@ -541,15 +550,12 @@ fn validate_hotfix_entries(
                 "hotfix exceeds {MAX_HOTFIX_SELECTED_VARIANTS} selected variants"
             ));
         }
-        embedded_patterns(target.architecture)
-            .iter()
-            .find(|entry| entry.name == name && entry.module == first.module)
-            .ok_or_else(|| {
-                format!(
-                    "hotfix pattern {name:?} is not registered for module {:?}",
-                    first.module
-                )
-            })?;
+        if !is_registered(target.architecture, name, &first.module) {
+            return Err(format!(
+                "hotfix pattern {name:?} is not registered for module {:?}",
+                first.module
+            ));
+        }
         // A hotfix written for ordinary builds alone gets the strict shape; a
         // file serving both families carries steamrt variants by design.
         if declared_family == Some(SteamBinaryFamily::Ordinary) {
@@ -605,6 +611,64 @@ fn validate_hotfix_entries(
         }
     }
     Ok(())
+}
+
+/// Windows targets a hotfix may locate, by module and name. Each has a semantic
+/// check in `win_targets` that a located address must pass. Names follow the
+/// Linux pattern names where the function is the same.
+pub const WINDOWS_OVERRIDABLE: &[(&str, &str)] = &[
+    ("steamclient", "BuildDepotDependency"),
+    ("steamclient", "CCMConnection::RecvPkt"),
+    ("steamclient", "CConfigStore::WriteVdfFile"),
+    ("steamclient", "CFamilySharing::GetLockingAccount"),
+    ("steamclient", "CHTTPRequestJob::Start"),
+    ("steamclient", "CIPCServer::ProcessMessage"),
+    ("steamclient", "CNetPacket::Init"),
+    ("steamclient", "CPackageInfo::GetPackageInfo"),
+    ("steamclient", "CShaderCacheManager::GetShaderCacheDepot"),
+    ("steamclient", "CSteamEngine::RegisterInternalCallback"),
+    ("steamclient", "CSteamEngine::SetAPICallResult"),
+    ("steamclient", "CUser::CheckAppOwnership"),
+    ("steamclient", "CUser::GetSubscribedApps"),
+    ("steamclient", "CUser::MarkLicenseAsChanged"),
+    ("steamclient", "CUser::RemoveSiteLicenses"),
+    ("steamclient", "CUser::RunFrame"),
+    ("steamclient", "CUser::SpawnProcess"),
+    ("steamclient", "CUserInterface::Init"),
+    ("steamclient", "CUserInterface::~CUserInterface"),
+    ("steamclient", "CUtlVector<uint32>::GrowVector"),
+    (
+        "steamclient",
+        "CWebSocketConnection::BBuildAndAsyncSendFrame",
+    ),
+    ("steamclient", "LoadDepotDecryptionKey"),
+    ("steamui", "CSteamApp::IsVisibleInGamesList"),
+    (
+        "steamui",
+        "CSteamUIAppController::BuildCompleteAppOverviewChange",
+    ),
+    ("steamui", "CSteamUIAppController::FillInAppOverview"),
+    ("steamui", "CSteamUIAppController::GetAppByID"),
+    ("steamui", "CSteamUIAppController::RunFrame"),
+    ("steamui", "CUpdateManager::MarkAppChange"),
+    ("steamui", "google::protobuf::RepeatedField<uint32>::Add"),
+];
+
+/// Whether a hotfix may carry `name` for `module`. Windows targets are found
+/// without patterns, so a Windows hotfix may name any target that accepts a
+/// located address.
+fn is_registered(architecture: PatternArchitecture, name: &str, module: &str) -> bool {
+    match architecture {
+        PatternArchitecture::Win64 => WINDOWS_OVERRIDABLE
+            .iter()
+            .any(|&(target_module, target)| target_module == module && target == name),
+        PatternArchitecture::X86
+        | PatternArchitecture::X86_64
+        | PatternArchitecture::MacosArm64
+        | PatternArchitecture::LinuxArm64 => embedded_patterns(architecture)
+            .iter()
+            .any(|entry| entry.name == name && entry.module == module),
+    }
 }
 
 fn select_runtime_variants(
@@ -1102,6 +1166,67 @@ pattern = "AA ? CC"
             error.contains("steamrt applies only to a variant"),
             "{error}"
         );
+    }
+
+    const WIN64: PatternTarget = PatternTarget {
+        architecture: PatternArchitecture::Win64,
+        binary_family: SteamBinaryFamily::Ordinary,
+    };
+
+    #[test]
+    fn windows_hotfix_may_name_overridable_targets_only() {
+        let named = |name: &str| {
+            format!(
+                "[hotfix]\nformat = 1\narchitecture = \"win64\"\n\n\
+                 [steamclient.\"{name}\"]\npattern = \"48 8B ? 24\"\n"
+            )
+        };
+        let registry =
+            PatternRegistry::from_hotfix_text(&named("CUser::RemoveSiteLicenses"), WIN64).unwrap();
+        assert_eq!(
+            registry.override_names_for_module("steamclient"),
+            ["CUser::RemoveSiteLicenses"]
+        );
+        let error = PatternRegistry::from_hotfix_text(&named("CUser::BuildSpawnEnvBlock"), WIN64)
+            .err()
+            .unwrap();
+        assert!(error.contains("is not registered"), "{error}");
+    }
+
+    #[test]
+    fn windows_hotfix_is_not_served_to_linux_targets() {
+        let text = "[hotfix]\nformat = 1\narchitecture = \"win64\"\n\n\
+                    [steamclient.\"CUser::RemoveSiteLicenses\"]\npattern = \"48 8B ? 24\"\n";
+        for architecture in [PatternArchitecture::X86, PatternArchitecture::X86_64] {
+            let target = PatternTarget {
+                architecture,
+                binary_family: SteamBinaryFamily::Ordinary,
+            };
+            let error = PatternRegistry::from_hotfix_text(text, target)
+                .err()
+                .unwrap();
+            assert!(error.contains("hotfix target is win64"), "{error}");
+        }
+    }
+
+    #[test]
+    fn shipped_windows_file_is_a_win64_hotfix() {
+        let parsed = parse_hotfix(include_str!("../../../res/patterns/win64.toml")).unwrap();
+        assert_eq!(parsed.architecture, PatternArchitecture::Win64);
+        assert!(parsed.overrides.keys().all(|name| WINDOWS_OVERRIDABLE
+            .iter()
+            .any(|&(_, target)| target == name)));
+    }
+
+    #[test]
+    fn windows_overridable_targets_are_unique() {
+        let mut names: Vec<_> = WINDOWS_OVERRIDABLE.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), WINDOWS_OVERRIDABLE.len());
+        assert!(names
+            .iter()
+            .all(|(module, _)| matches!(*module, "steamclient" | "steamui")));
     }
 
     /// The default `patterns_url` serves these files as they are, so each must

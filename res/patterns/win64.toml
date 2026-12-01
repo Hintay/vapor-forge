@@ -1,0 +1,12 @@
+# Pattern overrides for 64-bit Windows steamclient64.dll and SteamUI.dll.
+#
+# Windows targets are located without patterns, from RTTI, IPC interface names,
+# profiling scope names and the calls between targets. An entry here replaces
+# the located address of the target it names, once the address passes that
+# target's semantic check on the running build. Only the targets listed in
+# vapor_forge_patterns::win_targets::OVERRIDABLE can be named.
+#
+# Served as the online hotfix by the default runtime.patterns_url.
+[hotfix]
+format = 1
+architecture = "win64"
