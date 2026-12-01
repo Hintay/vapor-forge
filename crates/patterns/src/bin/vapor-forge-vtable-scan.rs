@@ -127,6 +127,12 @@ fn print_pe(
         PeImage::from_file(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
     let vtables = rtti_vtables(&image);
     println!("{}: PE64 vtables={}", path.display(), vtables.len());
+    if vtables
+        .iter()
+        .any(|vtable| vtable.type_name == vapor_forge_patterns::win_targets::APP_CONTROLLER_TYPE)
+    {
+        return print_steamui(&image);
+    }
     let targets = vapor_forge_patterns::win_targets::resolve(&image)?;
     let show = |name: &str, value: Result<String, &String>| match value {
         Ok(text) => println!("  target {name:28} {text}"),
@@ -306,6 +312,37 @@ fn print_pe(
                 method.slot, method.name, method.wrapper_rva, method.func_hash
             );
         }
+    }
+    Ok(())
+}
+
+fn print_steamui(image: &vapor_forge_patterns::msvc_vtable::PeImage<'_>) -> Result<(), String> {
+    let targets = vapor_forge_patterns::win_targets::resolve_steamui(image)?;
+    let show = |name: &str, value: &Result<u32, String>| match value {
+        Ok(rva) => println!("  target {name:40} 0x{rva:x}"),
+        Err(error) => println!("  target {name:40} unresolved: {error}"),
+    };
+    show("CSteamUIAppController::RunFrame", &targets.run_frame);
+    show(
+        "CSteamUIAppController::FillInAppOverview",
+        &targets.fill_in_app_overview,
+    );
+    show("BuildCompleteAppOverviewChange", &targets.build_complete);
+    show("CSteamUIAppController::GetAppByID", &targets.get_app_by_id);
+    show("CUpdateManager::MarkAppChange", &targets.mark_app_change);
+    show(
+        "CSteamApp::IsVisibleInGamesList",
+        &targets.is_visible_in_games_list,
+    );
+    match &targets.repeated_field {
+        Ok(field) => println!(
+            "  target {:40} add=0x{:x} reserve=0x{:x}",
+            "RepeatedField<uint32>", field.add, field.reserve
+        ),
+        Err(error) => println!(
+            "  target {:40} unresolved: {error}",
+            "RepeatedField<uint32>"
+        ),
     }
     Ok(())
 }

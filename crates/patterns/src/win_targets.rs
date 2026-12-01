@@ -167,14 +167,18 @@ pub struct CurrentApp {
     pub helper: u32,
 }
 
-pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
+fn text_of<'a>(image: &PeImage<'a>) -> Result<Text<'a>, String> {
     let text = image.section(".text").copied().ok_or("no .text section")?;
-    let text = Text {
+    Ok(Text {
         base: text.rva,
         bytes: image
             .slice(text.rva, text.virtual_size as usize)
             .ok_or(".text is not readable")?,
-    };
+    })
+}
+
+pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
+    let text = text_of(image)?;
     let functions = image.function_index();
     let vtables = rtti_vtables(image);
     let context = Context {
@@ -245,6 +249,81 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         get_locking_account: context.get_locking_account(),
         check_app_ownership,
         build_depot_dependency,
+    })
+}
+
+pub const APP_CONTROLLER_TYPE: &str = ".?AVCSteamUIAppController@@";
+const STEAM_APP_TYPE: &str = ".?AVCSteamApp@@";
+pub const FILL_IN_APP_OVERVIEW_SCOPE: &str = "CSteamUIAppController::FillInAppOverview";
+pub const GET_APP_BY_ID_SCOPE: &str = "CSteamUIAppController::GetAppByID";
+pub const MARK_APP_CHANGE_SCOPE: &str = "CUpdateManager::MarkAppChange";
+pub const BUILD_COMPLETE_SCOPE: &str = "BuildCompleteAppOverviewChange";
+pub const IS_VISIBLE_IN_GAMES_LIST_SCOPE: &str = "CSteamApp::IsVisibleInGamesList";
+/// `CSteamApp` fields the hooks read and write.
+const STEAM_APP_APP_ID: u64 = 0x10;
+const STEAM_APP_OWNERSHIP_FLAGS: u64 = 0x1c;
+const STEAM_APP_PURCHASED_TIME: u64 = 0x2c;
+/// `CAppOverview_Change` members: has-bits, the `overview` repeated message
+/// field and the `full_update` flag. `removed_appid` lies between the last two.
+const CHANGE_HAS_BITS: u64 = 0x10;
+const CHANGE_OVERVIEW: u64 = 0x18;
+const CHANGE_FULL_UPDATE: u64 = 0x40;
+/// `RepeatedField<uint32>::Add` fits in this many bytes.
+const REPEATED_FIELD_ADD_WINDOW: usize = 0x70;
+
+/// Hook targets in Windows `SteamUI.dll` as RVAs, each with the reason it
+/// could not be resolved.
+#[derive(Debug)]
+pub struct SteamUiTargets {
+    /// `CSteamUIAppController::RunFrame`, run once per frame on the UI thread.
+    pub run_frame: Result<u32, String>,
+    pub fill_in_app_overview: Result<u32, String>,
+    pub build_complete: Result<u32, String>,
+    pub get_app_by_id: Result<u32, String>,
+    pub mark_app_change: Result<u32, String>,
+    pub is_visible_in_games_list: Result<u32, String>,
+    pub repeated_field: Result<RepeatedFieldU32, String>,
+}
+
+/// `google::protobuf::RepeatedField<uint32>` members as RVAs.
+#[derive(Clone, Copy, Debug)]
+pub struct RepeatedFieldU32 {
+    pub add: u32,
+    pub reserve: u32,
+}
+
+pub fn resolve_steamui(image: &PeImage<'_>) -> Result<SteamUiTargets, String> {
+    let text = text_of(image)?;
+    let functions = image.function_index();
+    let vtables = rtti_vtables(image);
+    let context = Context {
+        image,
+        text: &text,
+        functions: &functions,
+        vtables: &vtables,
+    };
+    let get_app_by_id = context.ui_get_app_by_id();
+    let build_complete = context.build_complete();
+    let fill_in_app_overview = build_complete
+        .as_ref()
+        .map_err(|_| "BuildCompleteAppOverviewChange is unresolved".to_owned())
+        .and_then(|&build_complete| context.fill_in_app_overview(build_complete));
+    let is_visible_in_games_list = fill_in_app_overview
+        .as_ref()
+        .map_err(|_| "FillInAppOverview is unresolved".to_owned())
+        .and_then(|&fill_in| context.is_visible_in_games_list(fill_in));
+    let run_frame = get_app_by_id
+        .as_ref()
+        .map_err(|_| "GetAppByID is unresolved".to_owned())
+        .and_then(|&get_app_by_id| context.app_controller_run_frame(get_app_by_id));
+    Ok(SteamUiTargets {
+        run_frame,
+        fill_in_app_overview,
+        build_complete,
+        get_app_by_id,
+        mark_app_change: context.mark_app_change(),
+        is_visible_in_games_list,
+        repeated_field: context.repeated_field_u32(),
     })
 }
 
@@ -1228,5 +1307,257 @@ impl Context<'_, '_> {
             [function] => Ok(function),
             _ => Err(format!("{} locking account lookups", matches.len())),
         }
+    }
+}
+
+impl Context<'_, '_> {
+    /// Self-named with every argument in `arguments` consumed.
+    fn self_named_reading(&self, scope: &str, arguments: &[u8]) -> Result<u32, String> {
+        let function = self.self_named(scope)?;
+        let trace = self
+            .text
+            .trace(function)
+            .ok_or_else(|| format!("{scope} is outside .text"))?;
+        if let Some(missing) = arguments
+            .iter()
+            .find(|argument| !trace.arguments_read.contains(argument))
+        {
+            return Err(format!("{scope} does not read argument {missing}"));
+        }
+        Ok(function)
+    }
+
+    fn ui_get_app_by_id(&self) -> Result<u32, String> {
+        self.self_named_reading(GET_APP_BY_ID_SCOPE, &[1, 2])
+    }
+
+    fn mark_app_change(&self) -> Result<u32, String> {
+        self.self_named_reading(MARK_APP_CHANGE_SCOPE, &[1, 2])
+    }
+
+    /// The change arrives as argument 1; the body marks its `overview` field
+    /// present and sets `full_update`, which places `removed_appid` where the
+    /// hook appends to it.
+    fn build_complete(&self) -> Result<u32, String> {
+        let function = self.self_named(BUILD_COMPLETE_SCOPE)?;
+        let body = self.body(function, 0x200);
+        let change = body
+            .iter()
+            .find(|instruction| {
+                instruction.mnemonic() == Mnemonic::Mov
+                    && instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Register
+                    && instruction.op1_register() == Register::RDX
+            })
+            .map(Instruction::op0_register)
+            .ok_or("BuildCompleteAppOverviewChange does not keep the change")?;
+        let on_change = |instruction: &&Instruction, displacement: u64| {
+            instruction.memory_base() == change
+                && instruction.memory_index() == Register::None
+                && instruction.memory_displacement64() == displacement
+        };
+        let has_bits = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Or
+                && on_change(&instruction, CHANGE_HAS_BITS)
+                && Self::has_immediate(instruction, 1)
+        });
+        let overview = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Lea && on_change(&instruction, CHANGE_OVERVIEW)
+        });
+        let full_update = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Memory
+                && on_change(&instruction, CHANGE_FULL_UPDATE)
+                && Self::has_immediate(instruction, 1)
+        });
+        if !(has_bits && overview && full_update) {
+            return Err("BuildCompleteAppOverviewChange change layout differs".to_owned());
+        }
+        Ok(function)
+    }
+
+    fn fill_in_app_overview(&self, build_complete: u32) -> Result<u32, String> {
+        let function = self.self_named_reading(FILL_IN_APP_OVERVIEW_SCOPE, &[1, 2])?;
+        if !self.callees(build_complete, 1).contains(&function) {
+            return Err(
+                "BuildCompleteAppOverviewChange does not call FillInAppOverview".to_owned(),
+            );
+        }
+        self.steam_app_layout()?;
+        Ok(function)
+    }
+
+    fn is_visible_in_games_list(&self, fill_in: u32) -> Result<u32, String> {
+        let function = self.self_named(IS_VISIBLE_IN_GAMES_LIST_SCOPE)?;
+        if !self.callees(fill_in, 1).contains(&function) {
+            return Err("FillInAppOverview does not call IsVisibleInGamesList".to_owned());
+        }
+        self.steam_app_layout()?;
+        Ok(function)
+    }
+
+    /// `CSteamApp`'s first virtual returns the AppID, and it has getters for
+    /// the ownership flags and the purchase time at the offsets the hooks use.
+    fn steam_app_layout(&self) -> Result<(), String> {
+        let vtable = self
+            .vtables
+            .iter()
+            .find(|vtable| vtable.type_name == STEAM_APP_TYPE && vtable.subobject_offset == 0)
+            .ok_or("CSteamApp vtable not found")?;
+        let getter_of = |function: u32| -> Option<u64> {
+            match self.text.decode(function, 0x10)[..] {
+                [load, ret, ..]
+                    if load.mnemonic() == Mnemonic::Mov
+                        && load.op0_register() == Register::EAX
+                        && load.op1_kind() == OpKind::Memory
+                        && load.memory_base() == Register::RCX
+                        && load.memory_index() == Register::None
+                        && ret.mnemonic() == Mnemonic::Ret =>
+                {
+                    Some(load.memory_displacement64())
+                }
+                _ => None,
+            }
+        };
+        if vtable.slots.first().and_then(|&slot| getter_of(slot)) != Some(STEAM_APP_APP_ID) {
+            return Err("CSteamApp does not keep the AppID where VF reads it".to_owned());
+        }
+        let getters: Vec<u64> = vtable
+            .slots
+            .iter()
+            .filter_map(|&slot| getter_of(slot))
+            .collect();
+        for (field, name) in [
+            (STEAM_APP_OWNERSHIP_FLAGS, "ownership flags"),
+            (STEAM_APP_PURCHASED_TIME, "purchase time"),
+        ] {
+            if !getters.contains(&field) {
+                return Err(format!("CSteamApp has no {name} getter at {field:#x}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The `CSteamUIAppController` virtual that looks up apps by ID; the
+    /// other primary virtuals never call `GetAppByID` directly.
+    fn app_controller_run_frame(&self, get_app_by_id: u32) -> Result<u32, String> {
+        let vtable = self
+            .vtables
+            .iter()
+            .find(|vtable| vtable.type_name == APP_CONTROLLER_TYPE && vtable.subobject_offset == 0)
+            .ok_or("CSteamUIAppController vtable not found")?;
+        let mut matches: Vec<u32> = vtable
+            .slots
+            .iter()
+            .map(|&slot| self.text.through_thunk(slot))
+            .filter(|&function| {
+                self.body(function, 0x2000).iter().any(|instruction| {
+                    instruction.flow_control() == FlowControl::Call
+                        && instruction.op0_kind() == OpKind::NearBranch64
+                        && instruction.near_branch_target() == u64::from(get_app_by_id)
+                })
+            })
+            .collect();
+        matches.dedup();
+        match matches[..] {
+            [function] => Ok(function),
+            _ => Err(format!(
+                "{} CSteamUIAppController virtuals call GetAppByID",
+                matches.len()
+            )),
+        }
+    }
+
+    /// The one 4-byte `RepeatedField::Add(const T&)`: it reads the size and
+    /// capacity at +0 and +4, grows through `Reserve(capacity + 1)` when full,
+    /// stores a dword at `size * 4` into the array at +8, and writes back the
+    /// incremented size.
+    fn repeated_field_u32(&self) -> Result<RepeatedFieldU32, String> {
+        let mut matches: Vec<RepeatedFieldU32> = self
+            .functions
+            .begins()
+            .filter_map(|function| self.repeated_field_add_shape(function))
+            .collect();
+        matches.dedup_by_key(|found| found.add);
+        match matches[..] {
+            [found] => Ok(found),
+            _ => Err(format!(
+                "{} RepeatedField<uint32>::Add candidates",
+                matches.len()
+            )),
+        }
+    }
+
+    fn repeated_field_add_shape(&self, function: u32) -> Option<RepeatedFieldU32> {
+        let body = self.body(function, REPEATED_FIELD_ADD_WINDOW);
+        let returns = body
+            .iter()
+            .any(|instruction| instruction.mnemonic() == Mnemonic::Ret);
+        if !returns {
+            return None;
+        }
+        let reads_value = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op1_kind() == OpKind::Memory
+                && instruction.memory_base() == Register::RDX
+                && instruction.memory_displacement64() == 0
+                && instruction.op0_register().size() == 4
+        });
+        let reads_capacity = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op1_kind() == OpKind::Memory
+                && instruction.memory_base() == Register::RCX
+                && instruction.memory_index() == Register::None
+                && instruction.memory_displacement64() == 4
+        });
+        let scales_by_four = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Lea
+                && instruction.memory_base() == Register::None
+                && instruction.memory_index_scale() == 4
+        });
+        let stores_dword = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_index() != Register::None
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register().size() == 4
+        });
+        let stores_size = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_index() == Register::None
+                && instruction.memory_displacement64() == 0
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register().size() == 4
+        });
+        if !(reads_value && reads_capacity && scales_by_four && stores_dword && stores_size) {
+            return None;
+        }
+        // `Reserve` receives the capacity plus one.
+        let mut grows_by_one = false;
+        let mut reserve = None;
+        for instruction in &body {
+            if instruction.mnemonic() == Mnemonic::Lea
+                && instruction.op0_register() == Register::EDX
+                && instruction.memory_index() == Register::None
+                && instruction.memory_displacement64() == 1
+            {
+                grows_by_one = true;
+            } else if instruction.flow_control() == FlowControl::Call {
+                if !grows_by_one || instruction.op0_kind() != OpKind::NearBranch64 {
+                    return None;
+                }
+                if reserve
+                    .replace(instruction.near_branch_target() as u32)
+                    .is_some()
+                {
+                    return None;
+                }
+            }
+        }
+        Some(RepeatedFieldU32 {
+            add: function,
+            reserve: reserve?,
+        })
     }
 }

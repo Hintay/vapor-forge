@@ -290,6 +290,11 @@ impl FunctionIndex {
         None
     }
 
+    /// Start of every `.pdata` entry, including chained ones.
+    pub fn begins(&self) -> impl Iterator<Item = u32> + '_ {
+        self.entries.iter().map(|entry| entry.begin)
+    }
+
     /// End of the `.pdata` entry starting at `begin`.
     pub fn end_of(&self, begin: u32) -> Option<u32> {
         self.entry_containing(begin)
