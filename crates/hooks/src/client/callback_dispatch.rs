@@ -37,7 +37,7 @@ pub(super) const REGISTRATIONS: &[CallbackRegistration] = &[
 pub(super) const API_RESULT_REGISTRATIONS: &[CallbackRegistration] = &[CallbackRegistration {
     id: USER_STATS_RECEIVED,
     name: "UserStatsReceived_t",
-    payload_size: 20,
+    payload_size: std::mem::size_of::<UserStatsReceived>(),
 }];
 
 #[inline]
@@ -193,8 +193,10 @@ impl SteamPayload for AppMinutesPlayedDataNotice {
     }
 }
 
-/// Steam's packed-4 `UserStatsReceived_t` result.
-#[repr(C, packed(4))]
+/// Steam's `UserStatsReceived_t` result. Steam packs callbacks to 4 bytes on
+/// Linux and to 8 bytes on Windows, which pads `result`.
+#[cfg_attr(not(windows), repr(C, packed(4)))]
+#[cfg_attr(windows, repr(C, packed(8)))]
 #[derive(Clone, Copy, Default)]
 pub(super) struct UserStatsReceived {
     pub(super) game_id: u64,
@@ -206,10 +208,15 @@ impl SteamPayload for UserStatsReceived {
     const CALLBACK_ID: i32 = USER_STATS_RECEIVED;
 
     fn decode(payload: &[u8]) -> Option<Self> {
-        (payload.len() == 20).then(|| Self {
+        let steam_id = std::mem::offset_of!(Self, steam_id);
+        (payload.len() == std::mem::size_of::<Self>()).then(|| Self {
             game_id: u64::from_le_bytes(payload[0..8].try_into().expect("length checked")),
             result: i32::from_le_bytes(payload[8..12].try_into().expect("length checked")),
-            steam_id: u64::from_le_bytes(payload[12..20].try_into().expect("length checked")),
+            steam_id: u64::from_le_bytes(
+                payload[steam_id..steam_id + 8]
+                    .try_into()
+                    .expect("length checked"),
+            ),
         })
     }
 }

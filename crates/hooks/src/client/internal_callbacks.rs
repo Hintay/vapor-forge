@@ -12,6 +12,7 @@ use vapor_forge_hook_engine::detour::Detour;
 use super::callback_dispatch::{
     self, AppMinutesPlayedDataNotice, CallbackEvent, APP_MINUTES_PLAYED_DATA_NOTICE,
 };
+#[cfg(not(windows))]
 use super::cxx_rtti::{CxxVtable, TypeInfo};
 
 const MAX_OBSERVED_USERS: usize = 16;
@@ -54,8 +55,10 @@ struct InternalCallbackVTable {
     validate: unsafe extern "C" fn(*mut InternalCallback, *mut c_void, *mut c_void),
 }
 
+#[cfg(not(windows))]
 static INTERNAL_CALLBACK_TYPE: TypeInfo = TypeInfo::new(c"N10VaporForge16InternalCallbackE");
 
+#[cfg(not(windows))]
 static INTERNAL_CALLBACK_VTABLE: CxxVtable<InternalCallbackVTable> = CxxVtable::new(
     &INTERNAL_CALLBACK_TYPE,
     InternalCallbackVTable {
@@ -63,6 +66,19 @@ static INTERNAL_CALLBACK_VTABLE: CxxVtable<InternalCallbackVTable> = CxxVtable::
         validate: validate_internal_callback,
     },
 );
+
+/// MSVC builds reach the type through the Complete Object Locator before the
+/// vtable instead.
+#[cfg(windows)]
+static INTERNAL_CALLBACK_VTABLE: super::cxx_rtti::msvc::Vtable<InternalCallbackVTable, 34> =
+    super::cxx_rtti::msvc::Vtable::new(
+        &INTERNAL_CALLBACK_VTABLE,
+        b".?AVInternalCallback@VaporForge@@\0",
+        InternalCallbackVTable {
+            run: run_internal_callback,
+            validate: validate_internal_callback,
+        },
+    );
 
 #[repr(C)]
 pub(crate) struct InternalCallback {

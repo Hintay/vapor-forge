@@ -19,7 +19,11 @@ const TIER0_SONAME: &CStr = c"libtier0_s.so";
 const TIER0_SONAME: &CStr = c"libtier0_s.dylib";
 #[cfg(windows)]
 const TIER0_SONAME: &CStr = c"tier0_s64.dll";
+#[cfg(not(windows))]
 const CREATE_SIMPLE_THREAD: &CStr = c"_ZN16SteamThreadTools18CreateSimpleThreadEPFjPvES0_Pjj";
+/// `void *CreateSimpleThread(unsigned (*)(void *), void *, unsigned *, unsigned)`.
+#[cfg(windows)]
+const CREATE_SIMPLE_THREAD: &CStr = c"?CreateSimpleThread@@YAPEAXP6AIPEAX@Z0PEAII@Z";
 const RELEASE_THREAD_HANDLE: &CStr = c"ReleaseThreadHandle";
 const THREAD_SET_DEBUG_NAME: &CStr = c"ThreadSetDebugName";
 const THREAD_NAME: &[u8] = b"vapor-user-stats\0";

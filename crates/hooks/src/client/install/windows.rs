@@ -21,6 +21,7 @@ const PORTED: &[Capability] = &[
     Capability::PackageInjection,
     Capability::TicketOverrides,
     Capability::SteamIdOverride,
+    Capability::CallbackEvents,
 ];
 
 /// The whole mapped image of steamclient64.dll.
@@ -314,6 +315,117 @@ pub(super) fn do_install() {
         )
     });
 
+    // Callback events: Steam's API-call results, internal callback
+    // registration, the user's owner object and the identity sources.
+    if let Ok(vtables) = &targets.proxy_vtables {
+        crate::vtable_scan::install_windows(&[
+            ("IClientUser", base + vtables.user as usize),
+            ("IClientUserStats", base + vtables.stats as usize),
+            ("IClientConfigStore", base + vtables.config_store as usize),
+        ]);
+    }
+    if let (Ok(get), Ok(set)) = (
+        &targets.config_store_get_uint64,
+        &targets.config_store_set_uint64,
+    ) {
+        crate::vtable_scan::set_windows_config_store_uint64(
+            base + *get as usize,
+            base + *set as usize,
+        );
+    }
+    let mut d_set_api_call_result = hook(
+        "CSteamEngine::SetAPICallResult",
+        &targets.set_api_call_result,
+    )
+    .and_then(|(name, address)| {
+        super::resolve_from_address(
+            &code,
+            name,
+            address,
+            super::super::callback_notify::hk_set_api_call_result
+                as super::super::callback_notify::SetApiCallResultFn,
+        )
+    });
+    let mut d_register_internal_callback = hook(
+        "CSteamEngine::RegisterInternalCallback",
+        &targets.register_internal_callback,
+    )
+    .and_then(|(name, address)| {
+        super::resolve_from_address(
+            &code,
+            name,
+            address,
+            super::super::internal_callbacks::hk_register_internal_callback
+                as super::super::internal_callbacks::RegisterInternalCallbackFn,
+        )
+    });
+    let mut d_get_steam_id = hook(
+        super::super::user::GET_STEAM_ID_NAME,
+        &targets.proxy_get_steam_id,
+    )
+    .and_then(|(name, address)| {
+        super::resolve_from_address(
+            &code,
+            name,
+            address,
+            super::super::user::hk_get_steam_id as super::super::user::GetSteamIdFn,
+        )
+    });
+    let mut d_set_client_id = hook(
+        super::super::client_id::SET_UINT64_NAME,
+        &targets.config_store_set_uint64,
+    )
+    .and_then(|(name, address)| {
+        super::resolve_from_address(
+            &code,
+            name,
+            address,
+            super::super::client_id::hk_set_uint64 as super::super::client_id::SetUint64Fn,
+        )
+    });
+    let mut d_user_interface_init = hook(
+        super::super::steam_context::USER_INTERFACE_INIT_NAME,
+        &targets.user_interface_init,
+    )
+    .and_then(|(name, address)| {
+        super::resolve_from_address(
+            &code,
+            name,
+            address,
+            super::super::steam_context::hk_user_interface_init
+                as super::super::steam_context::UserInterfaceInitFn,
+        )
+    });
+    let mut d_user_interface_destructor = hook(
+        super::super::steam_context::USER_INTERFACE_DESTRUCTOR_NAME,
+        &targets.user_interface_destructor,
+    )
+    .and_then(|(name, address)| {
+        super::resolve_from_address(
+            &code,
+            name,
+            address,
+            super::super::steam_context::hk_user_interface_destructor
+                as super::super::steam_context::UserInterfaceDestructorFn,
+        )
+    });
+    let callback_group_resolved = d_set_api_call_result.is_some()
+        && d_register_internal_callback.is_some()
+        && d_get_steam_id.is_some()
+        && d_set_client_id.is_some()
+        && d_user_interface_init.is_some()
+        && d_user_interface_destructor.is_some()
+        && targets.proxy_vtables.is_ok()
+        && targets.config_store_get_uint64.is_ok();
+    if !callback_group_resolved {
+        d_set_api_call_result = None;
+        d_register_internal_callback = None;
+        d_get_steam_id = None;
+        d_set_client_id = None;
+        d_user_interface_init = None;
+        d_user_interface_destructor = None;
+    }
+
     if d_get_pkg_info.is_none() || d_run_frame.is_none() {
         d_get_pkg_info = None;
         d_run_frame = None;
@@ -355,6 +467,21 @@ pub(super) fn do_install() {
         result(
             super::super::user::CUSER_GET_STEAM_ID_NAME,
             &d_cuser_get_steam_id,
+        ),
+        result("CSteamEngine::SetAPICallResult", &d_set_api_call_result),
+        result(
+            "CSteamEngine::RegisterInternalCallback",
+            &d_register_internal_callback,
+        ),
+        result(super::super::user::GET_STEAM_ID_NAME, &d_get_steam_id),
+        result(super::super::client_id::SET_UINT64_NAME, &d_set_client_id),
+        result(
+            super::super::steam_context::USER_INTERFACE_INIT_NAME,
+            &d_user_interface_init,
+        ),
+        result(
+            super::super::steam_context::USER_INTERFACE_DESTRUCTOR_NAME,
+            &d_user_interface_destructor,
         ),
     ];
 
@@ -428,11 +555,51 @@ pub(super) fn do_install() {
             std::ptr::addr_of_mut!(super::super::user::CUSER_GET_STEAM_ID_DETOUR),
             d_cuser_get_steam_id,
         );
+        results[13].installed = detour::store_and_finalize(
+            results[13].name,
+            std::ptr::addr_of_mut!(super::super::callback_notify::SET_API_CALL_RESULT_DETOUR),
+            d_set_api_call_result,
+        );
+        results[14].installed = detour::store_and_finalize(
+            results[14].name,
+            std::ptr::addr_of_mut!(
+                super::super::internal_callbacks::REGISTER_INTERNAL_CALLBACK_DETOUR
+            ),
+            d_register_internal_callback,
+        );
+        results[15].installed = detour::store_and_finalize(
+            results[15].name,
+            std::ptr::addr_of_mut!(super::super::user::GET_STEAM_ID_DETOUR),
+            d_get_steam_id,
+        );
+        results[16].installed = detour::store_and_finalize(
+            results[16].name,
+            std::ptr::addr_of_mut!(super::super::client_id::SET_UINT64_DETOUR),
+            d_set_client_id,
+        );
+        results[17].installed = detour::store_and_finalize(
+            results[17].name,
+            std::ptr::addr_of_mut!(super::super::steam_context::USER_INTERFACE_INIT_DETOUR),
+            d_user_interface_init,
+        );
+        results[18].installed = detour::store_and_finalize(
+            results[18].name,
+            std::ptr::addr_of_mut!(super::super::steam_context::USER_INTERFACE_DESTRUCTOR_DETOUR),
+            d_user_interface_destructor,
+        );
     }
     if results[7].installed {
         super::super::package::set_frame_hook_ready();
     }
 
+    super::super::callback_notify::set_hooks_ready(&[
+        (results[13].name, results[13].installed),
+        (results[14].name, results[14].installed),
+        (results[15].name, results[15].installed),
+        (results[16].name, results[16].installed),
+        (results[17].name, results[17].installed),
+        (results[18].name, results[18].installed),
+    ]);
     let cm_ready = crate::capability::set_from_requirements(
         Capability::CmInterception,
         &[
@@ -551,6 +718,28 @@ fn report_targets(targets: &WindowsTargets) {
     );
     report("GetEncryptedAppTicket", &targets.get_encrypted_app_ticket);
     report("CUser::GetSteamID", &targets.cuser_get_steam_id);
+    report(
+        "CSteamEngine::SetAPICallResult",
+        &targets.set_api_call_result,
+    );
+    report(
+        "CSteamEngine::RegisterInternalCallback",
+        &targets.register_internal_callback,
+    );
+    report("IClientUser::GetSteamID proxy", &targets.proxy_get_steam_id);
+    report(
+        "IClientConfigStore::GetUint64",
+        &targets.config_store_get_uint64,
+    );
+    report(
+        "IClientConfigStore::SetUint64",
+        &targets.config_store_set_uint64,
+    );
+    report("CUserInterface::Init", &targets.user_interface_init);
+    report(
+        "CUserInterface::~CUserInterface",
+        &targets.user_interface_destructor,
+    );
     match &targets.current_app {
         Ok(site) => info!(
             engine_slot = format_args!("0x{:x}", site.engine_slot),

@@ -25,8 +25,11 @@ pub(crate) struct CSteamId {
 
 #[cfg(target_pointer_width = "32")]
 pub(crate) type GetSteamIdFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> CSteamId;
-#[cfg(target_pointer_width = "64")]
+#[cfg(all(target_pointer_width = "64", not(windows)))]
 pub(crate) type GetSteamIdFn = unsafe extern "C" fn(*mut c_void, *const c_char) -> u64;
+/// The Windows proxy returns the `CSteamID` through a hidden pointer.
+#[cfg(windows)]
+pub(crate) type GetSteamIdFn = unsafe extern "C" fn(*mut c_void, *mut u64) -> *mut u64;
 
 #[cfg(target_pointer_width = "32")]
 pub(crate) type CUserGetSteamIdFn = unsafe extern "C" fn(*mut c_void) -> CSteamId;
@@ -70,7 +73,16 @@ fn call_get_steam_id(function: GetSteamIdFn, this: *mut c_void, username: *const
     unsafe { function(this, username) }.bits
 }
 
-#[cfg(target_pointer_width = "64")]
+#[cfg(windows)]
+fn call_get_steam_id(function: GetSteamIdFn, this: *mut c_void, _username: *const c_char) -> u64 {
+    let mut steam_id = 0u64;
+    // SAFETY: function is the located proxy GetSteamID, which writes the
+    // SteamID into the slot it is given.
+    unsafe { function(this, &mut steam_id) };
+    steam_id
+}
+
+#[cfg(all(target_pointer_width = "64", not(windows)))]
 fn call_get_steam_id(function: GetSteamIdFn, this: *mut c_void, username: *const c_char) -> u64 {
     // SAFETY: function is the validated 64-bit GetSteamID entry.
     unsafe { function(this, username) }
@@ -107,9 +119,19 @@ pub(crate) unsafe extern "C" fn hk_get_steam_id(
     }
 }
 
-#[cfg(target_pointer_width = "64")]
+#[cfg(all(target_pointer_width = "64", not(windows)))]
 pub(crate) unsafe extern "C" fn hk_get_steam_id(this: *mut c_void, username: *const c_char) -> u64 {
     hooked_steam_id(this, username)
+}
+
+#[cfg(windows)]
+pub(crate) unsafe extern "C" fn hk_get_steam_id(this: *mut c_void, out: *mut u64) -> *mut u64 {
+    let steam_id = hooked_steam_id(this, std::ptr::null());
+    if !out.is_null() {
+        // SAFETY: Steam's caller passes its own CSteamID return slot.
+        unsafe { out.write_unaligned(steam_id) };
+    }
+    out
 }
 
 #[cfg(target_pointer_width = "32")]

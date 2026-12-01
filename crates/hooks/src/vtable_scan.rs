@@ -34,6 +34,8 @@ struct ScanResult {
     interfaces: Vec<Interface>,
     by_name: HashMap<String, usize>,
     class_vtables: HashMap<String, Vec<ClassVtable>>,
+    // Windows fills the table from PE metadata and never reads code through it.
+    #[cfg_attr(windows, allow(dead_code))]
     segments: SegmentRanges,
 }
 
@@ -112,6 +114,61 @@ pub fn method_address(class: &str, slot: usize) -> Option<usize> {
         .map(|method| method.func_va)
 }
 
+/// Interfaces located in steamclient64.dll: name and IPC proxy vtable.
+#[cfg(windows)]
+pub fn install_windows(interfaces: &[(&str, usize)]) {
+    let interfaces: Vec<Interface> = interfaces
+        .iter()
+        .map(|&(name, vtable_va)| Interface {
+            name: name.to_owned(),
+            vtable_va,
+            candidate_count: 1,
+            methods: Vec::new(),
+        })
+        .collect();
+    let by_name = interfaces
+        .iter()
+        .enumerate()
+        .map(|(index, interface)| (interface.name.clone(), index))
+        .collect();
+    let _ = SCAN_RESULT.set(ScanResult {
+        interfaces,
+        by_name,
+        class_vtables: HashMap::new(),
+        segments: SegmentRanges {
+            text: Vec::new(),
+            rodata: Vec::new(),
+            strings: Vec::new(),
+        },
+    });
+}
+
+/// `IClientConfigStore` GetUint64 and SetUint64 proxy wrappers, validated by
+/// the Windows target resolver.
+#[cfg(windows)]
+static WINDOWS_CONFIG_STORE_UINT64: OnceLock<(usize, usize)> = OnceLock::new();
+
+#[cfg(windows)]
+pub fn set_windows_config_store_uint64(get: usize, set: usize) {
+    let _ = WINDOWS_CONFIG_STORE_UINT64.set((get, set));
+}
+
+#[cfg(windows)]
+pub fn config_store_uint64_method_address(
+    method_kind: vapor_forge_patterns::vtable_scan::ConfigStoreUint64Method,
+) -> Result<usize, String> {
+    use vapor_forge_patterns::vtable_scan::ConfigStoreUint64Method;
+    let (get, set) = WINDOWS_CONFIG_STORE_UINT64
+        .get()
+        .copied()
+        .ok_or_else(|| "IClientConfigStore uint64 methods were not located".to_owned())?;
+    Ok(match method_kind {
+        ConfigStoreUint64Method::Get => get,
+        ConfigStoreUint64Method::Set => set,
+    })
+}
+
+#[cfg(not(windows))]
 pub fn config_store_uint64_method_address(
     method_kind: vapor_forge_patterns::vtable_scan::ConfigStoreUint64Method,
 ) -> Result<usize, String> {

@@ -10,7 +10,6 @@ use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::original_detour;
 
 const OWNER_INTERFACE_SLOTS: usize = 32;
-const MAX_MAPS_LINE_LEN: usize = 4096;
 
 pub(crate) const USER_INTERFACE_INIT_NAME: &str = "CUserInterface::Init";
 pub(crate) const USER_INTERFACE_DESTRUCTOR_NAME: &str = "CUserInterface::~CUserInterface";
@@ -294,20 +293,15 @@ fn observe_owner(owner: *mut c_void, steam_user: i32) {
         warn!("steam-context: IClientConfigStore vtable unavailable");
         return;
     };
-    let Some(mappings) = readable_mappings() else {
-        warn!("steam-context: readable mappings unavailable");
-        return;
-    };
-    let Some((user_offset, user)) = find_owner_member(owner, user_vtable, &mappings) else {
+    let Some((user_offset, user)) = find_owner_member(owner, user_vtable) else {
         warn!("steam-context: owner does not contain one IClientUser member");
         return;
     };
-    let Some((stats_offset, stats)) = find_owner_member(owner, stats_vtable, &mappings) else {
+    let Some((stats_offset, stats)) = find_owner_member(owner, stats_vtable) else {
         warn!("steam-context: owner does not contain one IClientUserStats member");
         return;
     };
-    let Some((config_store_offset, config_store)) =
-        find_owner_member(owner, config_store_vtable, &mappings)
+    let Some((config_store_offset, config_store)) = find_owner_member(owner, config_store_vtable)
     else {
         warn!("steam-context: owner does not contain one IClientConfigStore member");
         return;
@@ -422,65 +416,24 @@ fn write_context(update: impl FnOnce(&mut ContextValues)) -> bool {
     true
 }
 
-#[derive(Clone, Copy)]
-struct ReadableMapping {
-    start: usize,
-    end: usize,
-}
-
-fn readable_mappings() -> Option<Vec<ReadableMapping>> {
-    let contents = vapor_forge_memory::read_self_maps().ok()?;
-    let mut mappings = Vec::new();
-    for line in contents.lines() {
-        if line.len() > MAX_MAPS_LINE_LEN {
-            continue;
-        }
-        let mut fields = line.split_whitespace();
-        let Some(range) = fields.next() else {
-            continue;
-        };
-        let Some(permissions) = fields.next() else {
-            continue;
-        };
-        if !permissions.starts_with('r') {
-            continue;
-        }
-        let Some((start, end)) = range.split_once('-') else {
-            continue;
-        };
-        let (Ok(start), Ok(end)) = (
-            usize::from_str_radix(start, 16),
-            usize::from_str_radix(end, 16),
-        ) else {
-            continue;
-        };
-        mappings.push(ReadableMapping { start, end });
-    }
-    Some(mappings)
-}
-
-fn find_owner_member(
-    owner: *mut c_void,
-    expected_vtable: usize,
-    mappings: &[ReadableMapping],
-) -> Option<(usize, *mut c_void)> {
+/// The one owner member, among its first pointer-sized slots, whose object
+/// has `expected_vtable`. Reads go through [`crate::platform::read_memory`], so an
+/// unmapped slot or member is skipped instead of faulting.
+fn find_owner_member(owner: *mut c_void, expected_vtable: usize) -> Option<(usize, *mut c_void)> {
     let owner = owner as usize;
     let word = std::mem::size_of::<usize>();
+    let read_word = |address: usize| {
+        let mut bytes = [0u8; std::mem::size_of::<usize>()];
+        (crate::platform::read_memory(address, &mut bytes) == bytes.len())
+            .then(|| usize::from_ne_bytes(bytes))
+    };
     let mut matched = None;
     for index in 0..OWNER_INTERFACE_SLOTS {
         let offset = index.checked_mul(word)?;
-        let slot = owner.checked_add(offset)?;
-        if !is_readable(slot, word, mappings) {
+        let Some(candidate) = read_word(owner.checked_add(offset)?) else {
             continue;
-        }
-        // SAFETY: this owner member slot is readable.
-        let candidate = unsafe { (slot as *const usize).read_unaligned() };
-        if candidate == 0 || !is_readable(candidate, word, mappings) {
-            continue;
-        }
-        // SAFETY: the candidate's first pointer-sized word is readable.
-        let vtable = unsafe { (candidate as *const usize).read_unaligned() };
-        if vtable != expected_vtable {
+        };
+        if candidate == 0 || read_word(candidate) != Some(expected_vtable) {
             continue;
         }
         if matched.is_some() {
@@ -489,13 +442,4 @@ fn find_owner_member(
         matched = Some((offset, candidate as *mut c_void));
     }
     matched
-}
-
-fn is_readable(address: usize, length: usize, mappings: &[ReadableMapping]) -> bool {
-    let Some(end) = address.checked_add(length) else {
-        return false;
-    };
-    mappings
-        .iter()
-        .any(|mapping| address >= mapping.start && end <= mapping.end)
 }
