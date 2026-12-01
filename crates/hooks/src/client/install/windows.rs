@@ -19,6 +19,7 @@ const PORTED: &[Capability] = &[
     Capability::Ownership,
     Capability::DepotInjection,
     Capability::PackageInjection,
+    Capability::TicketOverrides,
 ];
 
 /// The whole mapped image of steamclient64.dll.
@@ -230,6 +231,69 @@ pub(super) fn do_install() {
             super::super::user_frame::hk_user_run_frame as super::super::user_frame::UserRunFrameFn,
         )
     });
+    // Ticket overrides: CUser's IClientUser implementations, plus the ticket
+    // check behind IsUserSubscribedAppInTicket.
+    let mut d_ticket_ext = hook(
+        "IClientUser::GetAppOwnershipTicketExtendedData",
+        &targets.ticket_ext_data,
+    )
+    .and_then(|(name, address)| {
+        super::resolve_from_address(
+            &code,
+            name,
+            address,
+            super::super::ticket::hk_ticket_ext_data as super::super::ticket::TicketExtDataFn,
+        )
+    });
+    let mut d_update_ticket = hook(
+        "IClientUser::BUpdateAppOwnershipTicket",
+        &targets.update_ticket,
+    )
+    .and_then(|(name, address)| {
+        super::resolve_from_address(
+            &code,
+            name,
+            address,
+            super::super::ticket::hk_update_ticket as super::super::ticket::UpdateTicketFn,
+        )
+    });
+    let mut d_is_sub_ticket = hook(
+        "IClientUser::IsUserSubscribedAppInTicket",
+        &targets.is_subscribed_in_ticket,
+    )
+    .and_then(|(name, address)| {
+        super::resolve_from_address(
+            &code,
+            name,
+            address,
+            super::super::ticket::hk_is_subscribed_in_ticket
+                as super::super::ticket::IsSubscribedInTicketFn,
+        )
+    });
+    let mut d_get_enc = hook(
+        "IClientUser::GetEncryptedAppTicket",
+        &targets.get_encrypted_app_ticket,
+    )
+    .and_then(|(name, address)| {
+        super::resolve_from_address(
+            &code,
+            name,
+            address,
+            super::super::eticket::hk_get_encrypted_app_ticket
+                as super::super::eticket::GetEncryptedAppTicketFn,
+        )
+    });
+    if d_ticket_ext.is_none()
+        || d_update_ticket.is_none()
+        || d_is_sub_ticket.is_none()
+        || d_get_enc.is_none()
+    {
+        d_ticket_ext = None;
+        d_update_ticket = None;
+        d_is_sub_ticket = None;
+        d_get_enc = None;
+    }
+
     if d_get_pkg_info.is_none() || d_run_frame.is_none() {
         d_get_pkg_info = None;
         d_run_frame = None;
@@ -261,6 +325,13 @@ pub(super) fn do_install() {
         result("LoadDepotDecryptionKey", &d_depot_key),
         result(super::package_info::hook_name(), &d_get_pkg_info),
         result(super::super::user_frame::USER_RUN_FRAME_NAME, &d_run_frame),
+        result(
+            "IClientUser::GetAppOwnershipTicketExtendedData",
+            &d_ticket_ext,
+        ),
+        result("IClientUser::BUpdateAppOwnershipTicket", &d_update_ticket),
+        result("IClientUser::IsUserSubscribedAppInTicket", &d_is_sub_ticket),
+        result("IClientUser::GetEncryptedAppTicket", &d_get_enc),
     ];
 
     // SAFETY: each process-lifetime detour slot is written once here.
@@ -306,6 +377,29 @@ pub(super) fn do_install() {
             d_run_frame,
         );
     }
+    // SAFETY: each process-lifetime detour slot is written once here.
+    unsafe {
+        results[8].installed = detour::store_and_finalize(
+            results[8].name,
+            std::ptr::addr_of_mut!(super::super::ticket::TICKET_EXT_DATA_DETOUR),
+            d_ticket_ext,
+        );
+        results[9].installed = detour::store_and_finalize(
+            results[9].name,
+            std::ptr::addr_of_mut!(super::super::ticket::UPDATE_TICKET_DETOUR),
+            d_update_ticket,
+        );
+        results[10].installed = detour::store_and_finalize(
+            results[10].name,
+            std::ptr::addr_of_mut!(super::super::ticket::IS_SUBSCRIBED_IN_TICKET_DETOUR),
+            d_is_sub_ticket,
+        );
+        results[11].installed = detour::store_and_finalize(
+            results[11].name,
+            std::ptr::addr_of_mut!(super::super::eticket::GET_ENCRYPTED_DETOUR),
+            d_get_enc,
+        );
+    }
     if results[7].installed {
         super::super::package::set_frame_hook_ready();
     }
@@ -339,6 +433,16 @@ pub(super) fn do_install() {
                 "package callables",
                 super::super::package::all_functions_resolved(),
             ),
+        ],
+    );
+    crate::capability::set_from_requirements(
+        Capability::TicketOverrides,
+        &[
+            ("cm-interception", cm_ready),
+            (results[8].name, results[8].installed),
+            (results[9].name, results[9].installed),
+            (results[10].name, results[10].installed),
+            (results[11].name, results[11].installed),
         ],
     );
     crate::capability::set_from_requirements(
@@ -400,6 +504,16 @@ fn report_targets(targets: &WindowsTargets) {
     );
     report("CPackageInfo::GetPackageInfo", &targets.get_package_info);
     report("CUtlVector<u32>::GrowVector", &targets.grow_vector_u32);
+    report(
+        "GetAppOwnershipTicketExtendedData",
+        &targets.ticket_ext_data,
+    );
+    report("BUpdateAppOwnershipTicket", &targets.update_ticket);
+    report(
+        "IsUserSubscribedAppInTicket",
+        &targets.is_subscribed_in_ticket,
+    );
+    report("GetEncryptedAppTicket", &targets.get_encrypted_app_ticket);
     match &targets.cnet_packet_init {
         Ok((rva, fields)) => info!(
             rva = format_args!("0x{rva:x}"),
