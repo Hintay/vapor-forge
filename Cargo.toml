@@ -65,6 +65,7 @@ iced-x86 = { version = "1.21", default-features = false, features = ["std", "dec
 inotify = { version = "0.11", default-features = false }
 keyvalues-parser = "0.2.4"
 libc = "0.2"
+windows-sys = "0.61"
 mlua = { version = "0.10", features = ["luajit", "vendored", "send"] }
 memchr = "2"
 object = { version = "0.39.1", default-features = false, features = ["read", "std"] }

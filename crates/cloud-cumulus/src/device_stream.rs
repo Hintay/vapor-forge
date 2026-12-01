@@ -64,7 +64,7 @@ impl ConnectionCloser {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.stopped {
-            let _ = stream.shutdown(Shutdown::Both);
+            close_stream(stream);
         } else {
             state.streams.push(tracked);
         }
@@ -78,7 +78,7 @@ impl ConnectionCloser {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.stopped = true;
         for stream in state.streams.drain(..) {
-            let _ = stream.shutdown(Shutdown::Both);
+            close_stream(&stream);
         }
     }
 
@@ -87,6 +87,26 @@ impl ConnectionCloser {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .stopped
+    }
+}
+
+/// Shut `stream` down and wake any thread blocked reading or writing it.
+fn close_stream(stream: &TcpStream) {
+    let _ = stream.shutdown(Shutdown::Both);
+    // Winsock does not wake a blocked recv on shutdown; cancelling the
+    // socket's pending I/O does.
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        // SAFETY: the socket stays open for the call; cancelling I/O with no
+        // pending operation is harmless.
+        unsafe {
+            windows_sys::Win32::System::IO::CancelIoEx(
+                stream.as_raw_socket() as _,
+                std::ptr::null(),
+            )
+        };
     }
 }
 

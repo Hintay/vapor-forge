@@ -14,5 +14,8 @@ tracing.workspace = true
 ureq.workspace = true
 vapor-forge-cloud-core = { path = "../cloud-core" }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_IO"] }
+
 [dev-dependencies]
 sha2.workspace = true
