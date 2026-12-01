@@ -129,8 +129,46 @@ fn decode_lookup(
     code: &[u8],
     entry: usize,
 ) -> Option<(TreeLayout, usize)> {
-    let pointer_size = bitness as usize / 8;
     let instructions = decode_window(bitness, code_base, code, entry, LOOKUP_WINDOW)?;
+    let (tree, value_index) = tree_search(bitness, &instructions, Frame::Pointer)?;
+    let unknown_flag = instructions
+        .iter()
+        .skip(value_index + 1)
+        .find_map(|instruction| {
+            let offset = node_field(instruction, 1, Frame::Pointer)?;
+            matches!(instruction.mnemonic(), Mnemonic::Cmp | Mnemonic::Movzx).then_some(offset)
+        })?;
+    Some((tree, unknown_flag))
+}
+
+/// The tree layout of the search a lookup function at `entry` makes within
+/// `window` bytes, for builds whose lookup does not check the record.
+pub fn decode_tree(
+    bitness: u32,
+    code_base: usize,
+    code: &[u8],
+    entry: usize,
+    window: usize,
+) -> Option<TreeLayout> {
+    let instructions = decode_window(bitness, code_base, code, entry, window)?;
+    // MSVC x64 code keeps no frame pointer, so RBP holds ordinary values.
+    tree_search(bitness, &instructions, Frame::None).map(|(tree, _)| tree)
+}
+
+/// The tree layout, and the index of the record pointer load.
+/// Whether RBP addresses the stack frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Frame {
+    Pointer,
+    None,
+}
+
+fn tree_search(
+    bitness: u32,
+    instructions: &[Instruction],
+    frame: Frame,
+) -> Option<(TreeLayout, usize)> {
+    let pointer_size = bitness as usize / 8;
 
     // The root index is loaded from the cache and compared with -1.
     let root_check = instructions.iter().position(|instruction| {
@@ -142,13 +180,13 @@ fn decode_lookup(
     let root_load = (0..root_check)
         .rev()
         .find(|&index| writes_register(&instructions[index], compared))?;
-    let (cache_register, root) = field_load(&instructions[root_load], 4)?;
+    let (cache_register, root) = field_load(&instructions[root_load], 4, frame)?;
 
     let nodes_load = (root_load + 1..instructions.len()).find(|&index| {
-        field_load(&instructions[index], pointer_size)
+        field_load(&instructions[index], pointer_size, frame)
             .is_some_and(|(base, _)| base == cache_register)
     })?;
-    let (_, nodes) = field_load(&instructions[nodes_load], pointer_size)?;
+    let (_, nodes) = field_load(&instructions[nodes_load], pointer_size, frame)?;
     if nodes == root {
         return None;
     }
@@ -178,7 +216,7 @@ fn decode_lookup(
             }
             _ => {}
         }
-        if let Some(offset) = node_field(instruction, 4) {
+        if let Some(offset) = node_field(instruction, 4, frame) {
             if offset > TreeLayout::RIGHT {
                 key = Some(offset);
                 key_index = index;
@@ -193,7 +231,7 @@ fn decode_lookup(
     let has_child = |offset| {
         instructions
             .iter()
-            .any(|instruction| node_field(instruction, 4) == Some(offset))
+            .any(|instruction| node_field(instruction, 4, frame) == Some(offset))
     };
     if !has_child(TreeLayout::LEFT) || !has_child(TreeLayout::RIGHT) {
         return None;
@@ -204,19 +242,11 @@ fn decode_lookup(
         .enumerate()
         .skip(key_index + 1)
         .find_map(|(index, instruction)| {
-            let offset = node_field(instruction, pointer_size)?;
+            let offset = node_field(instruction, pointer_size, frame)?;
             (instruction.mnemonic() == Mnemonic::Mov
                 && offset >= key + 4
                 && offset + pointer_size <= stride)
                 .then_some((index, offset))
-        })?;
-
-    let unknown_flag = instructions
-        .iter()
-        .skip(value_index + 1)
-        .find_map(|instruction| {
-            let offset = node_field(instruction, 1)?;
-            matches!(instruction.mnemonic(), Mnemonic::Cmp | Mnemonic::Movzx).then_some(offset)
         })?;
 
     Some((
@@ -227,7 +257,7 @@ fn decode_lookup(
             key,
             value,
         },
-        unknown_flag,
+        value_index,
     ))
 }
 
@@ -276,7 +306,7 @@ fn engine_slot(lookback: &[Instruction]) -> Option<usize> {
 
 /// `(base, offset)` of `mov reg, [base + offset]` reading `width` bytes from
 /// a field of a register-held object.
-fn field_load(instruction: &Instruction, width: usize) -> Option<(Register, usize)> {
+fn field_load(instruction: &Instruction, width: usize, frame: Frame) -> Option<(Register, usize)> {
     if !matches!(instruction.mnemonic(), Mnemonic::Mov | Mnemonic::Movsxd)
         || instruction.op0_kind() != OpKind::Register
         || instruction.op1_kind() != OpKind::Memory
@@ -286,7 +316,7 @@ fn field_load(instruction: &Instruction, width: usize) -> Option<(Register, usiz
         return None;
     }
     let base = instruction.memory_base().full_register();
-    if !base.is_gpr() || is_stack(base) {
+    if !base.is_gpr() || is_frame(base, frame) {
         return None;
     }
     let offset = usize::try_from(instruction.memory_displacement64()).ok()?;
@@ -294,7 +324,7 @@ fn field_load(instruction: &Instruction, width: usize) -> Option<(Register, usiz
 }
 
 /// Offset of a `width`-byte memory operand on a register-held node or record.
-fn node_field(instruction: &Instruction, width: usize) -> Option<usize> {
+fn node_field(instruction: &Instruction, width: usize, frame: Frame) -> Option<usize> {
     if instruction.mnemonic() == Mnemonic::Lea
         || instruction.memory_size().size() != width
         || !(0..instruction.op_count())
@@ -303,7 +333,7 @@ fn node_field(instruction: &Instruction, width: usize) -> Option<usize> {
         return None;
     }
     let base = instruction.memory_base().full_register();
-    if !base.is_gpr() || is_stack(base) {
+    if !base.is_gpr() || is_frame(base, frame) {
         return None;
     }
     let offset = usize::try_from(instruction.memory_displacement64()).ok()?;
@@ -314,6 +344,10 @@ fn writes_register(instruction: &Instruction, register: Register) -> bool {
     instruction.op_count() > 0
         && instruction.op0_kind() == OpKind::Register
         && instruction.op0_register().full_register() == register
+}
+
+fn is_frame(register: Register, frame: Frame) -> bool {
+    register == Register::RSP || (frame == Frame::Pointer && register == Register::RBP)
 }
 
 fn is_stack(register: Register) -> bool {

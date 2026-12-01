@@ -5,6 +5,7 @@
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
+use crate::appinfo_cache::{self, AppInfoLookup};
 use crate::arg_flow::{self, Abi, Value};
 use crate::cnet_packet::{self, PacketApi, PacketFields};
 use crate::depot_key_loader::{self, KeyBufferCalls};
@@ -144,6 +145,10 @@ pub struct WindowsTargets {
     pub get_locking_account: Result<u32, String>,
     pub native_delivery: Result<NativeDelivery, String>,
     pub cloud_http: Result<CloudHttp, String>,
+    /// The app-info cache: `rebuild` and `get_app_info` are RVAs of
+    /// `MarkUnknownEntries` and `GetOrAddAppData`, and `engine_slot` is the
+    /// RVA of the engine pointer.
+    pub app_info: Result<AppInfoLookup, String>,
 }
 
 /// `CHTTPRequestJob::Start(client, handle, request, flag)` and the request,
@@ -167,6 +172,11 @@ pub struct CloudHttp {
     pub job_response: usize,
     pub response_status: usize,
 }
+
+const APP_DATA_LOOKUP_SCOPE: &str = "CAppInfoCache::GetOrAddAppData";
+const MARK_UNKNOWN_APPS_SCOPE: &str = "CPICSJobRequestProductInfoUpdate::MarkUnknownEntries";
+/// `GetOrAddAppData` searches the tree before it creates a missing record.
+const APP_DATA_LOOKUP_WINDOW: usize = 0x200;
 
 const HTTP_START_STRINGS: [&str; 2] = ["threaded work (proxy/dns)", "checking cache"];
 const HTTP_REQUEST_TYPE: &str = ".?AVCHTTPRequest@@";
@@ -252,6 +262,7 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
 
     let check_app_ownership = context.check_app_ownership();
     let cnet_packet_init = context.cnet_packet_init();
+    let check_user_licenses = context.self_named(USER_LICENSES_CHECK_SCOPE);
     let native_delivery = match &cnet_packet_init {
         Ok((init, _)) => context.native_delivery(*init),
         Err(_) => Err("CNetPacket::Init is unresolved".to_owned()),
@@ -267,7 +278,8 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         cnet_packet_init,
         load_depot_key: context.load_depot_key(),
         user_run_frame: context.user_run_frame(),
-        check_user_licenses: context.self_named(USER_LICENSES_CHECK_SCOPE),
+        app_info: context.app_info(),
+        check_user_licenses,
         mark_license_as_changed: context.mark_license_as_changed(),
         get_package_info: context.get_package_info(),
         grow_vector_u32: context.grow_vector_u32(),
@@ -2399,5 +2411,92 @@ impl Context<'_, '_> {
             _ => return Err("the response does not start its status at 500".to_owned()),
         };
         Ok((request, response, status))
+    }
+}
+
+impl Context<'_, '_> {
+    /// `MarkUnknownEntries` looks each unknown app up with
+    /// `GetOrAddAppData(engine + cache, app)` and sets a flag byte on the
+    /// record; the lookup's tree search gives the layout.
+    fn app_info(&self) -> Result<AppInfoLookup, String> {
+        let lookup = self.self_named(APP_DATA_LOOKUP_SCOPE)?;
+        let mark = self.self_named(MARK_UNKNOWN_APPS_SCOPE)?;
+        let tree = appinfo_cache::decode_tree(
+            64,
+            self.text.base as usize,
+            self.text.bytes,
+            lookup as usize,
+            APP_DATA_LOOKUP_WINDOW,
+        )
+        .ok_or("GetOrAddAppData has no tree search")?;
+        let body = self.body(mark, 0x400);
+        let mut engines: std::collections::HashMap<Register, u64> =
+            std::collections::HashMap::new();
+        let mut cache: Option<(u64, u64)> = None;
+        let mut found = None;
+        for (index, instruction) in body.iter().enumerate() {
+            if instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.is_ip_rel_memory_operand()
+            {
+                engines.insert(
+                    instruction.op0_register(),
+                    instruction.ip_rel_memory_address(),
+                );
+                continue;
+            }
+            if instruction.mnemonic() == Mnemonic::Lea
+                && instruction.op0_register() == Register::RCX
+                && instruction.memory_index() == Register::None
+            {
+                cache = engines
+                    .get(&instruction.memory_base())
+                    .map(|&slot| (slot, instruction.memory_displacement64()));
+                continue;
+            }
+            if instruction.flow_control() == FlowControl::Call
+                && instruction.op0_kind() == OpKind::NearBranch64
+                && instruction.near_branch_target() == u64::from(lookup)
+            {
+                let Some((slot, offset)) = cache else {
+                    continue;
+                };
+                let flag = body[index + 1..].iter().take(8).find_map(|store| {
+                    (store.mnemonic() == Mnemonic::Mov
+                        && store.op0_kind() == OpKind::Memory
+                        && store.memory_base() == Register::RAX
+                        && store.memory_index() == Register::None
+                        && store.memory_size().size() == 1
+                        && Self::has_immediate(store, 1))
+                    .then(|| store.memory_displacement64() as usize)
+                });
+                if let Some(flag) = flag {
+                    found = Some((slot, offset, flag));
+                    break;
+                }
+            }
+            if matches!(
+                instruction.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                for register in VOLATILE {
+                    engines.remove(&register);
+                }
+            }
+        }
+        let (engine_slot, cache_offset, unknown_flag) =
+            found.ok_or("MarkUnknownEntries does not flag a looked-up record")?;
+        // The flag is a field near the start of the app record.
+        if unknown_flag >= 0x100 {
+            return Err("the unknown flag is outside the record".to_owned());
+        }
+        Ok(AppInfoLookup {
+            rebuild: mark as usize,
+            get_app_info: lookup as usize,
+            cache_offset: cache_offset as usize,
+            engine_slot: Some(engine_slot as usize),
+            tree,
+            unknown_flag,
+        })
     }
 }

@@ -262,6 +262,13 @@ fn print_pe(
     show("GetShaderCacheDepot", rva(&targets.get_shader_cache_depot));
     show("GetLockingAccount", rva(&targets.get_locking_account));
     show(
+        "app-info lookup",
+        targets
+            .app_info
+            .as_ref()
+            .map(|lookup| format!("{lookup:x?}")),
+    );
+    show(
         "cloud HTTP",
         targets.cloud_http.as_ref().map(|http| format!("{http:x?}")),
     );
