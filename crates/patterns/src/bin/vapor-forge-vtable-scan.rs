@@ -18,7 +18,13 @@ fn run() -> Result<(), String> {
     for path in &args.paths {
         let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
         if bytes.starts_with(b"MZ") {
-            print_pe(path, &bytes, interfaces.as_deref())?;
+            if let Some(patterns) = &args.patterns {
+                print_patterns(path, &bytes, patterns)?;
+            } else if args.checks {
+                print_checks(path, &bytes)?;
+            } else {
+                print_pe(path, &bytes, interfaces.as_deref())?;
+            }
             continue;
         }
         let report = scan_file(path, interfaces.as_deref())?;
@@ -45,6 +51,10 @@ fn run() -> Result<(), String> {
 #[derive(Debug)]
 struct Args {
     json: bool,
+    /// For a Windows DLL, how many functions each target check accepts.
+    checks: bool,
+    /// A Windows hotfix file to locate the DLL's targets with.
+    patterns: Option<PathBuf>,
     all: bool,
     interfaces: Vec<String>,
     paths: Vec<PathBuf>,
@@ -53,6 +63,8 @@ struct Args {
 impl Args {
     fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut json = false;
+        let mut checks = false;
+        let mut patterns = None;
         let mut all = false;
         let mut interfaces = Vec::new();
         let mut paths = Vec::new();
@@ -61,6 +73,10 @@ impl Args {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--json" => json = true,
+                "--checks" => checks = true,
+                "--patterns" => {
+                    patterns = Some(PathBuf::from(next_value(&mut args, "--patterns")?))
+                }
                 "--all" => all = true,
                 "--interface" | "-i" => {
                     interfaces.push(next_value(&mut args, "--interface")?);
@@ -85,6 +101,8 @@ impl Args {
 
         Ok(Self {
             json,
+            checks,
+            patterns,
             all,
             interfaces,
             paths,
@@ -108,8 +126,108 @@ fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
 }
 
 fn usage() -> String {
-    "usage: vapor-forge-vtable-scan [--json] [--all | -i IFACE ...] STEAMCLIENT_SO|STEAMCLIENT64_DLL..."
+    "usage: vapor-forge-vtable-scan [--json] [--checks | --patterns WIN64_TOML] [--all | -i IFACE ...] STEAMCLIENT_SO|STEAMCLIENT64_DLL..."
         .to_owned()
+}
+
+/// Locate this DLL's targets with a Windows hotfix file, then resolve every
+/// target with those addresses in place.
+fn print_patterns(
+    path: &std::path::Path,
+    bytes: &[u8],
+    patterns: &std::path::Path,
+) -> Result<(), String> {
+    use vapor_forge_patterns::msvc_vtable::{rtti_vtables, PeImage};
+    use vapor_forge_patterns::registry::{
+        PatternArchitecture, PatternRegistry, PatternTarget, SteamBinaryFamily,
+    };
+    use vapor_forge_patterns::win_targets::{
+        locate_patterns, resolve, resolve_steamui, APP_CONTROLLER_TYPE,
+    };
+
+    let image =
+        PeImage::from_file(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    let module = if rtti_vtables(&image)
+        .iter()
+        .any(|vtable| vtable.type_name == APP_CONTROLLER_TYPE)
+    {
+        "steamui"
+    } else {
+        "steamclient"
+    };
+    let registry = PatternRegistry::with_hotfix(
+        patterns,
+        PatternTarget {
+            architecture: PatternArchitecture::Win64,
+            binary_family: SteamBinaryFamily::Ordinary,
+        },
+    )?;
+    let located = locate_patterns(&image, module, &registry)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    println!("{}: {module} hotfix {}", path.display(), patterns.display());
+    if located.is_empty() {
+        println!("  (no {module} entries)");
+        return Ok(());
+    }
+    for (name, rva) in located.iter() {
+        println!("  OK   {name:58} 0x{rva:x}");
+    }
+    let resolved = if module == "steamui" {
+        format!("{:?}", resolve_steamui(&image, &located)?)
+    } else {
+        format!("{:?}", resolve(&image, &located)?)
+    };
+    for (name, rva) in located.iter() {
+        if !resolved.contains(&format!("{rva}")) {
+            return Err(format!(
+                "{name}: 0x{rva:x} is not among the resolved targets"
+            ));
+        }
+    }
+    println!("  resolved with the hotfix addresses in place");
+    Ok(())
+}
+
+/// For each target a Windows hotfix may locate in this DLL, the functions its
+/// semantic check accepts; a specific check accepts exactly one.
+fn print_checks(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use vapor_forge_patterns::msvc_vtable::{rtti_vtables, PeImage};
+    use vapor_forge_patterns::registry::WINDOWS_OVERRIDABLE;
+    use vapor_forge_patterns::win_targets::{accepted_functions, APP_CONTROLLER_TYPE};
+
+    let image =
+        PeImage::from_file(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    let module = if rtti_vtables(&image)
+        .iter()
+        .any(|vtable| vtable.type_name == APP_CONTROLLER_TYPE)
+    {
+        "steamui"
+    } else {
+        "steamclient"
+    };
+    println!("{}: {module} checks", path.display());
+    for &(_, name) in WINDOWS_OVERRIDABLE
+        .iter()
+        .filter(|(target_module, _)| *target_module == module)
+    {
+        match accepted_functions(&image, name) {
+            Ok(accepted) => {
+                let status = if accepted.len() == 1 { "OK  " } else { "FAIL" };
+                let listed: Vec<String> = accepted
+                    .iter()
+                    .take(6)
+                    .map(|rva| format!("0x{rva:x}"))
+                    .collect();
+                println!(
+                    "  {status} {name:58} accepted={} {}",
+                    accepted.len(),
+                    listed.join(" ")
+                );
+            }
+            Err(error) => println!("  TODO {name:58} {error}"),
+        }
+    }
+    Ok(())
 }
 
 /// Text report for a Windows DLL: proxy slot names and every class that
@@ -133,7 +251,7 @@ fn print_pe(
     {
         return print_steamui(&image);
     }
-    let targets = vapor_forge_patterns::win_targets::resolve(&image)?;
+    let targets = vapor_forge_patterns::win_targets::resolve(&image, &Default::default())?;
     let show = |name: &str, value: Result<String, &String>| match value {
         Ok(text) => println!("  target {name:28} {text}"),
         Err(error) => println!("  target {name:28} unresolved: {error}"),
@@ -342,7 +460,7 @@ fn print_pe(
 }
 
 fn print_steamui(image: &vapor_forge_patterns::msvc_vtable::PeImage<'_>) -> Result<(), String> {
-    let targets = vapor_forge_patterns::win_targets::resolve_steamui(image)?;
+    let targets = vapor_forge_patterns::win_targets::resolve_steamui(image, &Default::default())?;
     let show = |name: &str, value: &Result<u32, String>| match value {
         Ok(rva) => println!("  target {name:40} 0x{rva:x}"),
         Err(error) => println!("  target {name:40} unresolved: {error}"),

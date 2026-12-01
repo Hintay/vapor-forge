@@ -8,11 +8,15 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKi
 use crate::appinfo_cache::{self, AppInfoLookup};
 use crate::arg_flow::{self, Abi, Value};
 use crate::cnet_packet::{self, PacketApi, PacketFields};
-use crate::depot_key_loader::{self, KeyBufferCalls};
+use crate::depot_key_loader::KeyBufferCalls;
 use crate::msvc_vtable::{
     implementation_vtable, interface_layout, rtti_vtables, FunctionIndex, PeImage, RttiVtable,
 };
+use crate::registry::PatternRegistry;
+use crate::scan::{self, PatternRef};
 use crate::work_item_site::{self, WorkItemSite};
+
+mod checks;
 
 /// A self-named function loads its scope name within this many bytes of entry.
 const SCOPE_NAME_WINDOW: u32 = 0x100;
@@ -267,7 +271,34 @@ fn text_of<'a>(image: &PeImage<'a>) -> Result<Text<'a>, String> {
     })
 }
 
-pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
+/// Addresses of named targets that validated hotfix patterns located, as
+/// RVAs. Each still has to pass the target's check before it is used.
+#[derive(Clone, Debug, Default)]
+pub struct Overrides {
+    rvas: std::collections::BTreeMap<String, u32>,
+}
+
+impl Overrides {
+    pub fn insert(&mut self, name: &str, rva: u32) {
+        self.rvas.insert(name.to_owned(), rva);
+    }
+
+    pub fn get(&self, name: &str) -> Option<u32> {
+        self.rvas.get(name).copied()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rvas.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.rvas.iter().map(|(name, &rva)| (name.as_str(), rva))
+    }
+}
+
+/// Check that each named RVA is the target it names, by the same semantic
+/// checks the resolver applies.
+pub fn check_targets(image: &PeImage<'_>, located: &Overrides) -> Result<(), String> {
     let text = text_of(image)?;
     let functions = image.function_index();
     let vtables = rtti_vtables(image);
@@ -276,47 +307,159 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         text: &text,
         functions: &functions,
         vtables: &vtables,
+        overrides: located,
+    };
+    for (name, rva) in located.iter() {
+        context
+            .check(name, rva)
+            .map_err(|error| format!("{name}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// Locate the targets a hotfix names for `module` ("steamclient" or
+/// "steamui") with their patterns. A pattern matching more than once is
+/// settled by the target's check, and every located address must pass it.
+pub fn locate_patterns(
+    image: &PeImage<'_>,
+    module: &str,
+    registry: &PatternRegistry,
+) -> Result<Overrides, String> {
+    let text = text_of(image)?;
+    let functions = image.function_index();
+    let vtables = rtti_vtables(image);
+    let none = Overrides::default();
+    let context = Context {
+        image,
+        text: &text,
+        functions: &functions,
+        vtables: &vtables,
+        overrides: &none,
+    };
+    let accept =
+        |_: &[u8], name: &str, offset: usize| context.check(name, text.rva(offset)).is_ok();
+    let mut located = Overrides::default();
+    for name in registry.override_names_for_module(module) {
+        let lookup = registry
+            .get(name)
+            .ok_or_else(|| format!("hotfix entry {name:?} disappeared"))?;
+        let group: Vec<PatternRef<'_>> = lookup
+            .variants()
+            .map(|variant| PatternRef::from_variant(name, variant))
+            .collect();
+        let result = scan::resolve_entry_group_with(
+            &scan::CodeView::raw(text.bytes, scan::CodeArch::X86_64),
+            &group,
+            Some(&accept),
+        )
+        .map_err(|error| format!("hotfix pattern {name:?}: {error}"))?;
+        let rva = text.rva(result.target_offset);
+        context
+            .check(name, rva)
+            .map_err(|error| format!("hotfix pattern {name:?}: {error}"))?;
+        located.insert(name, rva);
+    }
+    Ok(located)
+}
+
+pub fn resolve(image: &PeImage<'_>, overrides: &Overrides) -> Result<WindowsTargets, String> {
+    let text = text_of(image)?;
+    let functions = image.function_index();
+    let vtables = rtti_vtables(image);
+    let context = Context {
+        image,
+        text: &text,
+        functions: &functions,
+        vtables: &vtables,
+        overrides,
     };
 
-    let check_app_ownership = context.check_app_ownership();
-    let cnet_packet_init = context.cnet_packet_init();
-    let mark_license_as_changed = context.mark_license_as_changed();
-    let remove_site_licenses = match &mark_license_as_changed {
-        Ok(mark) => context.remove_site_licenses(*mark),
-        Err(_) => Err("MarkLicenseAsChanged is unresolved".to_owned()),
-    };
+    let check_app_ownership =
+        context.locate("CUser::CheckAppOwnership", || context.check_app_ownership());
+    let get_subscribed_apps =
+        context.locate("CUser::GetSubscribedApps", || context.get_subscribed_apps());
+    let cnet_packet_init = context
+        .locate("CNetPacket::Init", || {
+            context.cnet_packet_init().map(|(init, _)| init)
+        })
+        .and_then(|init| context.packet_fields(init).map(|fields| (init, fields)));
+    let mark_license_as_changed = context.locate("CUser::MarkLicenseAsChanged", || {
+        context.mark_license_as_changed()
+    });
+    let remove_site_licenses =
+        context.locate(
+            "CUser::RemoveSiteLicenses",
+            || match &mark_license_as_changed {
+                Ok(mark) => context.remove_site_licenses(*mark),
+                Err(_) => Err("MarkLicenseAsChanged is unresolved".to_owned()),
+            },
+        );
     let native_delivery = match &cnet_packet_init {
         Ok((init, _)) => context.native_delivery(*init),
         Err(_) => Err("CNetPacket::Init is unresolved".to_owned()),
     };
-    let build_depot_dependency = match &check_app_ownership {
-        Ok(ownership) => context.build_depot_dependency(*ownership),
-        Err(_) => Err("CheckAppOwnership is unresolved".to_owned()),
-    };
+    let build_depot_dependency =
+        context.locate("BuildDepotDependency", || match &check_app_ownership {
+            Ok(ownership) => context.build_depot_dependency(*ownership),
+            Err(_) => Err("CheckAppOwnership is unresolved".to_owned()),
+        });
+    let get_package_info =
+        context.locate(
+            "CPackageInfo::GetPackageInfo",
+            || match &get_subscribed_apps {
+                Ok(subscribed) => context.get_package_info(*subscribed),
+                Err(_) => Err("GetSubscribedApps is unresolved".to_owned()),
+            },
+        );
+    let load_depot_key = context
+        .locate("LoadDepotDecryptionKey", || {
+            context.load_depot_key().map(|(loader, _)| loader)
+        })
+        .and_then(|loader| {
+            context
+                .depot_key_calls(loader)
+                .map(|calls| (loader, calls))
+                .ok_or_else(|| "the depot key loader's buffer calls do not decode".to_owned())
+        });
+    let cloud_http = context
+        .locate("CHTTPRequestJob::Start", || context.http_start())
+        .and_then(|start| context.cloud_http(start));
     Ok(WindowsTargets {
-        get_subscribed_apps: context.get_subscribed_apps(),
-        recv_pkt: context.recv_pkt(),
-        send_frame: context.send_frame(),
+        get_subscribed_apps,
+        recv_pkt: context.locate("CCMConnection::RecvPkt", || context.recv_pkt()),
+        send_frame: context.locate("CWebSocketConnection::BBuildAndAsyncSendFrame", || {
+            context.self_named(SEND_FRAME_SCOPE)
+        }),
         cnet_packet_init,
-        load_depot_key: context.load_depot_key(),
-        user_run_frame: context.user_run_frame(),
+        load_depot_key,
+        user_run_frame: context.locate("CUser::RunFrame", || context.user_run_frame()),
         app_info: context.app_info(),
-        spawn_process: context.spawn_process(),
-        ipc_dispatch: context.ipc_dispatch(),
+        spawn_process: context.locate("CUser::SpawnProcess", || context.spawn_process()),
+        ipc_dispatch: context.locate("CIPCServer::ProcessMessage", || context.ipc_dispatch()),
         remove_site_licenses,
         mark_license_as_changed,
-        get_package_info: context.get_package_info(),
-        grow_vector_u32: context.grow_vector_u32(),
+        get_package_info,
+        grow_vector_u32: context.locate("CUtlVector<uint32>::GrowVector", || {
+            context.grow_vector_u32()
+        }),
         ticket_ext_data: context.ticket_ext_data(),
         update_ticket: context.user_method_reading("BUpdateAppOwnershipTicket", &[1, 2]),
         get_encrypted_app_ticket: context.user_method_reading("GetEncryptedAppTicket", &[1, 2, 3]),
         is_subscribed_in_ticket: context.is_subscribed_in_ticket(),
         cuser_get_steam_id: context.cuser_get_steam_id(),
         current_app: context.current_app(),
-        register_internal_callback: context.register_internal_callback(),
-        user_interface_init: context.user_interface_init(),
-        user_interface_destructor: context.user_interface_destructor(),
-        set_api_call_result: context.set_api_call_result(),
+        register_internal_callback: context
+            .locate("CSteamEngine::RegisterInternalCallback", || {
+                context.register_internal_callback()
+            }),
+        user_interface_init: context
+            .locate("CUserInterface::Init", || context.user_interface_init()),
+        user_interface_destructor: context.locate("CUserInterface::~CUserInterface", || {
+            context.user_interface_destructor()
+        }),
+        set_api_call_result: context.locate("CSteamEngine::SetAPICallResult", || {
+            context.set_api_call_result()
+        }),
         proxy_get_steam_id: context.proxy_method("IClientUser", "GetSteamID"),
         config_store_get_uint64: context.config_store_uint64("GetUint64", 3),
         config_store_set_uint64: context.config_store_uint64("SetUint64", 11),
@@ -348,11 +491,17 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
             &[],
         ),
         requires_legacy_cdkey: context.user_method_reading("RequiresLegacyCDKey", &[1, 2]),
-        remote_storage_file_write: context.remote_storage_file_write(),
-        get_shader_cache_depot: context.get_shader_cache_depot(),
-        get_locking_account: context.get_locking_account(),
+        remote_storage_file_write: context.locate("CConfigStore::WriteVdfFile", || {
+            context.remote_storage_file_write()
+        }),
+        get_shader_cache_depot: context.locate("CShaderCacheManager::GetShaderCacheDepot", || {
+            context.get_shader_cache_depot()
+        }),
+        get_locking_account: context.locate("CFamilySharing::GetLockingAccount", || {
+            context.get_locking_account()
+        }),
         native_delivery,
-        cloud_http: context.cloud_http(),
+        cloud_http,
         check_app_ownership,
         build_depot_dependency,
     })
@@ -425,7 +574,10 @@ pub struct RepeatedFieldU32 {
     pub reserve: u32,
 }
 
-pub fn resolve_steamui(image: &PeImage<'_>) -> Result<SteamUiTargets, String> {
+pub fn resolve_steamui(
+    image: &PeImage<'_>,
+    overrides: &Overrides,
+) -> Result<SteamUiTargets, String> {
     let text = text_of(image)?;
     let functions = image.function_index();
     let vtables = rtti_vtables(image);
@@ -434,31 +586,86 @@ pub fn resolve_steamui(image: &PeImage<'_>) -> Result<SteamUiTargets, String> {
         text: &text,
         functions: &functions,
         vtables: &vtables,
+        overrides,
     };
-    let get_app_by_id = context.ui_get_app_by_id();
-    let build_complete = context.build_complete();
-    let fill_in_app_overview = build_complete
-        .as_ref()
-        .map_err(|_| "BuildCompleteAppOverviewChange is unresolved".to_owned())
-        .and_then(|&build_complete| context.fill_in_app_overview(build_complete));
-    let is_visible_in_games_list = fill_in_app_overview
-        .as_ref()
-        .map_err(|_| "FillInAppOverview is unresolved".to_owned())
-        .and_then(|&fill_in| context.is_visible_in_games_list(fill_in));
-    let run_frame = get_app_by_id
-        .as_ref()
-        .map_err(|_| "GetAppByID is unresolved".to_owned())
-        .and_then(|&get_app_by_id| context.app_controller_run_frame(get_app_by_id));
+    let get_app_by_id = context.locate("CSteamUIAppController::GetAppByID", || {
+        context.ui_get_app_by_id()
+    });
+    let build_complete = context.locate(
+        "CSteamUIAppController::BuildCompleteAppOverviewChange",
+        || context.build_complete(),
+    );
+    let fill_in_app_overview = context
+        .locate("CSteamUIAppController::FillInAppOverview", || {
+            build_complete
+                .as_ref()
+                .map_err(|_| "BuildCompleteAppOverviewChange is unresolved".to_owned())
+                .and_then(|&build_complete| context.fill_in_app_overview(build_complete))
+        })
+        .and_then(|function| context.steam_app_layout().map(|()| function));
+    let is_visible_in_games_list = context
+        .locate("CSteamApp::IsVisibleInGamesList", || {
+            fill_in_app_overview
+                .as_ref()
+                .map_err(|_| "FillInAppOverview is unresolved".to_owned())
+                .and_then(|&fill_in| context.is_visible_in_games_list(fill_in))
+        })
+        .and_then(|function| context.steam_app_layout().map(|()| function));
+    let run_frame = context.locate("CSteamUIAppController::RunFrame", || {
+        get_app_by_id
+            .as_ref()
+            .map_err(|_| "GetAppByID is unresolved".to_owned())
+            .and_then(|&get_app_by_id| context.app_controller_run_frame(get_app_by_id))
+    });
+    let repeated_field = context
+        .locate("google::protobuf::RepeatedField<uint32>::Add", || {
+            context.repeated_field_u32().map(|field| field.add)
+        })
+        .and_then(|add| {
+            context
+                .repeated_field_add_shape(add)
+                .ok_or_else(|| "RepeatedField<uint32>::Add does not call Reserve".to_owned())
+        });
     Ok(SteamUiTargets {
         run_frame,
         fill_in_app_overview,
         build_complete,
         get_app_by_id,
-        mark_app_change: context.mark_app_change(),
+        mark_app_change: context.locate("CUpdateManager::MarkAppChange", || {
+            context.mark_app_change()
+        }),
         is_visible_in_games_list,
-        repeated_field: context.repeated_field_u32(),
+        repeated_field,
         html_window: context.html_window(),
     })
+}
+
+/// Functions of `image` the check of target `name` accepts. A tool measure of
+/// how specific a check is: each should accept exactly one function.
+pub fn accepted_functions(image: &PeImage<'_>, name: &str) -> Result<Vec<u32>, String> {
+    let text = text_of(image)?;
+    let functions = image.function_index();
+    let vtables = rtti_vtables(image);
+    let overrides = Overrides::default();
+    let context = Context {
+        image,
+        text: &text,
+        functions: &functions,
+        vtables: &vtables,
+        overrides: &overrides,
+    };
+    let mut accepted = Vec::new();
+    for function in functions.begins() {
+        if functions.function_containing(image, function) != Some(function) {
+            continue;
+        }
+        match context.check(name, function) {
+            Ok(()) => accepted.push(function),
+            Err(error) if error.ends_with("has no check") => return Err(error),
+            Err(_) => {}
+        }
+    }
+    Ok(accepted)
 }
 
 struct Context<'c, 'a> {
@@ -466,6 +673,33 @@ struct Context<'c, 'a> {
     text: &'c Text<'a>,
     functions: &'c FunctionIndex,
     vtables: &'c [RttiVtable],
+    overrides: &'c Overrides,
+}
+
+impl Context<'_, '_> {
+    /// The target `name`: the hotfix address when one is given, otherwise what
+    /// `find` locates. Either way it must pass the target's check.
+    fn locate(
+        &self,
+        name: &str,
+        find: impl FnOnce() -> Result<u32, String>,
+    ) -> Result<u32, String> {
+        let function = match self.overrides.get(name) {
+            Some(function) => function,
+            None => find()?,
+        };
+        self.check(name, function)?;
+        Ok(function)
+    }
+
+    fn packet_fields(&self, init: u32) -> Result<PacketFields, String> {
+        let offset = self
+            .text
+            .offset(init)
+            .ok_or("CNetPacket::Init is outside .text")?;
+        cnet_packet::decode_init_with(Abi::Win64, self.text.bytes, offset)
+            .map_err(|error| format!("CNetPacket::Init fields: {error}"))
+    }
 }
 
 impl Context<'_, '_> {
@@ -572,31 +806,6 @@ impl Context<'_, '_> {
         Ok(function)
     }
 
-    /// The frame builder refuses to send unless the connection is open
-    /// (state 2), checked right after the scope opens.
-    fn send_frame(&self) -> Result<u32, String> {
-        let function = self.self_named(SEND_FRAME_SCOPE)?;
-        let checks_open = self
-            .text
-            .decode(function, SCOPE_NAME_WINDOW as usize)
-            .iter()
-            .any(|instruction| {
-                instruction.mnemonic() == Mnemonic::Cmp
-                    && instruction.op0_kind() == OpKind::Memory
-                    && instruction.memory_displacement64() == 0x10
-                    && instruction.memory_size().size() == 4
-                    && matches!(
-                        instruction.op1_kind(),
-                        OpKind::Immediate8to32 | OpKind::Immediate32
-                    )
-                    && instruction.immediate(1) == 2
-            });
-        if !checks_open {
-            return Err("BBuildAndAsyncSendFrame does not check the open state".to_owned());
-        }
-        Ok(function)
-    }
-
     fn build_depot_dependency(&self, check_app_ownership: u32) -> Result<u32, String> {
         let function = self.self_named(BUILD_DEPOT_DEPENDENCY_SCOPE)?;
         let calls_ownership = self
@@ -652,22 +861,7 @@ impl Context<'_, '_> {
         let mut decoded = self
             .functions_loading(DEPOT_KEY_FORMAT)
             .into_iter()
-            .filter_map(|function| {
-                let calls = depot_key_loader::decode_with(
-                    Abi::Win64,
-                    self.text.base as usize,
-                    self.text.bytes,
-                    function as usize,
-                )
-                .ok()?;
-                let trace = self.text.trace(function)?;
-                let reserves_argument = trace.calls.iter().any(|call| {
-                    call.target.map(|target| self.text.rva(target))
-                        == Some(calls.ensure_capacity as u32)
-                        && call.args[0] == Some(Value::Arg(2))
-                });
-                reserves_argument.then_some((function, calls))
-            });
+            .filter_map(|function| Some((function, self.depot_key_calls(function)?)));
         match (decoded.next(), decoded.next()) {
             (Some(found), None) => Ok(found),
             (None, _) => Err("no depot key loader candidate decodes".to_owned()),
@@ -777,15 +971,7 @@ impl Context<'_, '_> {
             if found.contains(&function) {
                 continue;
             }
-            let body = self.body(function, 0x200);
-            let site_license_filter = body.iter().any(|instruction| {
-                instruction.mnemonic() == Mnemonic::Cmp
-                    && instruction.op0_kind() == OpKind::Memory
-                    && instruction.memory_displacement64() == 0x14
-                    && instruction.memory_index() != Register::None
-                    && Self::has_immediate(instruction, 0x50)
-            });
-            if site_license_filter && Self::rebuilds_and_notifies(&body) {
+            if self.is_remove_site_licenses(function) {
                 found.push(function);
             }
         }
@@ -822,8 +1008,7 @@ impl Context<'_, '_> {
         })
     }
 
-    fn get_package_info(&self) -> Result<u32, String> {
-        let subscribed = self.get_subscribed_apps()?;
+    fn get_package_info(&self, subscribed: u32) -> Result<u32, String> {
         let mut targets: Vec<u32> = self
             .body(subscribed, 0x600)
             .iter()
@@ -841,37 +1026,6 @@ impl Context<'_, '_> {
         }
     }
 
-    fn is_package_lookup(&self, function: u32) -> bool {
-        let body = self.body(function, 0x100);
-        let field = |instruction: &Instruction, displacement: u64, size: usize| {
-            instruction.mnemonic() == Mnemonic::Mov
-                && instruction.op1_kind() == OpKind::Memory
-                && instruction.memory_base() == Register::RCX
-                && instruction.memory_displacement64() == displacement
-                && instruction.memory_size().size() == size
-        };
-        let tree_root = body.iter().any(|instruction| field(instruction, 0x20, 4));
-        let tree_nodes = body.iter().any(|instruction| field(instruction, 0x38, 8));
-        let node_stride = body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Shl
-                && instruction.op1_kind() == OpKind::Immediate8
-                && instruction.immediate8() == 5
-        });
-        let key_compare = body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Cmp
-                && instruction.op1_kind() == OpKind::Memory
-                && instruction.memory_displacement64() == 0x10
-        });
-        let allocation = body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Mov
-                && instruction.op0_kind() == OpKind::Register
-                && instruction.op0_register() == Register::ECX
-                && matches!(instruction.op1_kind(), OpKind::Immediate32)
-                && instruction.immediate(1) == PACKAGE_INFO_ALLOCATION
-        });
-        tree_root && tree_nodes && node_stride && key_compare && allocation
-    }
-
     /// The 4-byte element instance of `CUtlVector::GrowVector`: asserts a
     /// positive count, sizes the allocation for 4-byte elements and adds the
     /// count to the vector size at +0x10.
@@ -879,45 +1033,7 @@ impl Context<'_, '_> {
         let mut matches = self
             .functions_loading(UTL_MEMORY_GROW_ASSERT)
             .into_iter()
-            .filter(|&function| {
-                let body = self.body(function, 0x200);
-                let element_size = body.iter().any(|instruction| {
-                    instruction.mnemonic() == Mnemonic::Mov
-                        && instruction.op0_kind() == OpKind::Register
-                        && instruction.op0_register() == Register::R9D
-                        && matches!(instruction.op1_kind(), OpKind::Immediate32)
-                        && instruction.immediate(1) == 4
-                });
-                // The vector argument is kept in the register rcx is copied to.
-                let vector = body.iter().take(12).find_map(|instruction| {
-                    (instruction.mnemonic() == Mnemonic::Mov
-                        && instruction.op0_kind() == OpKind::Register
-                        && instruction.op1_kind() == OpKind::Register
-                        && instruction.op1_register() == Register::RCX
-                        && instruction.op0_register().size() == 8)
-                        .then(|| instruction.op0_register())
-                });
-                let adds_count = vector.is_some_and(|vector| {
-                    body.iter().any(|instruction| {
-                        instruction.mnemonic() == Mnemonic::Add
-                            && instruction.op0_kind() == OpKind::Memory
-                            && instruction.memory_base() == vector
-                            && instruction.memory_displacement64() == 0x10
-                            && instruction.memory_size().size() == 4
-                            && instruction.op1_kind() == OpKind::Register
-                    })
-                });
-                // Inserting variants also move elements; growing makes one direct
-                // call, to the allocation size calculation.
-                let direct_calls = body
-                    .iter()
-                    .filter(|instruction| {
-                        instruction.flow_control() == FlowControl::Call
-                            && instruction.op0_kind() == OpKind::NearBranch64
-                    })
-                    .count();
-                element_size && adds_count && direct_calls == 1
-            });
+            .filter(|&function| self.is_grow_vector_u32(function));
         match (matches.next(), matches.next()) {
             (Some(function), None) => Ok(function),
             (None, _) => Err("no 4-byte GrowVector instance".to_owned()),
@@ -1216,17 +1332,7 @@ impl Context<'_, '_> {
             [function] => function,
             _ => return Err(format!("{} common proxy constructor callers", common.len())),
         };
-        let stores = |displacement: u64, source: Register| {
-            self.text.decode(function, 0x40).iter().any(|instruction| {
-                instruction.mnemonic() == Mnemonic::Mov
-                    && instruction.op0_kind() == OpKind::Memory
-                    && instruction.memory_base() == Register::RCX
-                    && instruction.memory_displacement64() == displacement
-                    && instruction.op1_kind() == OpKind::Register
-                    && instruction.op1_register() == source
-            })
-        };
-        if !(stores(4, Register::EDX) && stores(8, Register::R8D)) {
+        if !self.is_user_interface_init(function) {
             return Err("CUserInterface::Init does not store the user and pipe".to_owned());
         }
         Ok(function)
@@ -1414,13 +1520,6 @@ impl Context<'_, '_> {
     fn remote_storage_file_write(&self) -> Result<u32, String> {
         let (function, _) =
             self.implementation("CUserRemoteStorage", "IClientRemoteStorage", "FileWrite")?;
-        let limited = self.body(function, 0x100).iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Cmp
-                && Self::has_immediate(instruction, FILE_WRITE_LIMIT)
-        });
-        if !limited {
-            return Err("FileWrite does not check the size limit".to_owned());
-        }
         Ok(function)
     }
 
@@ -1546,37 +1645,7 @@ impl Context<'_, '_> {
     /// hook appends to it.
     fn build_complete(&self) -> Result<u32, String> {
         let function = self.self_named(BUILD_COMPLETE_SCOPE)?;
-        let body = self.body(function, 0x200);
-        let change = body
-            .iter()
-            .find(|instruction| {
-                instruction.mnemonic() == Mnemonic::Mov
-                    && instruction.op0_kind() == OpKind::Register
-                    && instruction.op1_kind() == OpKind::Register
-                    && instruction.op1_register() == Register::RDX
-            })
-            .map(Instruction::op0_register)
-            .ok_or("BuildCompleteAppOverviewChange does not keep the change")?;
-        let on_change = |instruction: &&Instruction, displacement: u64| {
-            instruction.memory_base() == change
-                && instruction.memory_index() == Register::None
-                && instruction.memory_displacement64() == displacement
-        };
-        let has_bits = body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Or
-                && on_change(&instruction, CHANGE_HAS_BITS)
-                && Self::has_immediate(instruction, 1)
-        });
-        let overview = body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Lea && on_change(&instruction, CHANGE_OVERVIEW)
-        });
-        let full_update = body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Mov
-                && instruction.op0_kind() == OpKind::Memory
-                && on_change(&instruction, CHANGE_FULL_UPDATE)
-                && Self::has_immediate(instruction, 1)
-        });
-        if !(has_bits && overview && full_update) {
+        if !self.is_build_complete(function) {
             return Err("BuildCompleteAppOverviewChange change layout differs".to_owned());
         }
         Ok(function)
@@ -1589,7 +1658,6 @@ impl Context<'_, '_> {
                 "BuildCompleteAppOverviewChange does not call FillInAppOverview".to_owned(),
             );
         }
-        self.steam_app_layout()?;
         Ok(function)
     }
 
@@ -1598,7 +1666,6 @@ impl Context<'_, '_> {
         if !self.callees(fill_in, 1).contains(&function) {
             return Err("FillInAppOverview does not call IsVisibleInGamesList".to_owned());
         }
-        self.steam_app_layout()?;
         Ok(function)
     }
 
@@ -2122,8 +2189,7 @@ fn written_registers(
 }
 
 impl Context<'_, '_> {
-    fn cloud_http(&self) -> Result<CloudHttp, String> {
-        let start = self.http_start()?;
+    fn cloud_http(&self, start: u32) -> Result<CloudHttp, String> {
         let (host, path, base) = self.http_request_strings()?;
         let body_data = self.http_request_body(base, path)?;
         let (job_request, job_response, response_status) = self.http_handle()?;

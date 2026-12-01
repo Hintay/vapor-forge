@@ -295,6 +295,19 @@ impl FunctionIndex {
         self.entries.iter().map(|entry| entry.begin)
     }
 
+    /// End of the code of the function starting at `begin`: its entry and the
+    /// chained entries that directly follow it.
+    pub fn extent(&self, image: &PeImage<'_>, begin: u32) -> Option<u32> {
+        let mut end = self.end_of(begin)?;
+        while let Some(next) = self.end_of(end) {
+            if self.function_containing(image, end) != Some(begin) {
+                break;
+            }
+            end = next;
+        }
+        Some(end)
+    }
+
     /// End of the `.pdata` entry starting at `begin`.
     pub fn end_of(&self, begin: u32) -> Option<u32> {
         self.entry_containing(begin)

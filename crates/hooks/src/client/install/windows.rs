@@ -70,7 +70,7 @@ pub(super) fn do_install() {
     };
     let _ = CODE_RANGE.set((code.base, code.base + code.bytes.len()));
 
-    let targets = match win_targets::resolve(&image) {
+    let targets = match win_targets::resolve(&image, &Default::default()) {
         Ok(targets) => targets,
         Err(error) => {
             error!(%error, "hook-install: steamclient64.dll targets did not resolve");

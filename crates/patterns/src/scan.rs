@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::elf::ElfImage;
 use crate::macho::{is_macho, MachCpu, MachOImage};
-use crate::registry::{FollowMode, PatternDef, RuntimePatternEntry};
+use crate::registry::{FollowMode, PatternDef, PatternVariantLookup, RuntimePatternEntry};
 use crate::{
     arm64, find_entry_pushes, find_prologue_upwards, follow_last_call_before_ret,
     follow_relative_call, Pattern,
@@ -165,6 +165,25 @@ impl<'a> From<&'a PatternDef> for PatternRef<'a> {
             pic_entry: entry.pic_entry,
             steamrt_variant: entry.steamrt_variant,
             module: entry.module,
+        }
+    }
+}
+
+impl<'a> PatternRef<'a> {
+    /// One variant of a registry lookup under `name`.
+    pub fn from_variant(name: &'a str, variant: PatternVariantLookup<'a>) -> Self {
+        match variant {
+            PatternVariantLookup::Embedded(entry) => Self::from(entry),
+            PatternVariantLookup::Runtime(entry) => Self {
+                name,
+                pattern: &entry.pattern,
+                follow: entry.follow,
+                prologue: entry.prologue.as_deref(),
+                callee_pattern: entry.callee_pattern.as_deref(),
+                pic_entry: entry.pic_entry,
+                steamrt_variant: entry.steamrt_variant,
+                module: &entry.module,
+            },
         }
     }
 }
