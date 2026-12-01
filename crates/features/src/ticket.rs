@@ -276,6 +276,24 @@ pub fn reset_delegate_window(app_id: AppId) {
     clear_delegate_steamid(app_id);
 }
 
+/// Reset delegate windows and identities for apps no longer running.
+pub fn reset_stopped_delegate_windows(now_playing: &[AppId]) {
+    if let Some(counts) = DELEGATE_COUNTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        counts.retain(|app_id, _| now_playing.contains(app_id));
+    }
+    if let Some(ids) = DELEGATE_STEAMIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        ids.retain(|app_id, _| now_playing.contains(app_id));
+    }
+}
+
 /// Set the SteamID that GetSteamID reports to `app_id` while its delegate
 /// window is active.
 pub fn set_delegate_steamid(app_id: AppId, steamid: u64) {
@@ -590,5 +608,30 @@ mod tests {
         // `IsAuthorizedPipe` returning false past the window).
         assert!(!in_delegate_window(app));
         assert_eq!(delegate_steamid(app), 0);
+    }
+
+    #[test]
+    fn reset_stopped_delegate_windows_clears_only_stopped_apps() {
+        let _guard = DELEGATE_TEST_LOCK.lock().unwrap();
+        let active = AppId(100_009);
+        let stopped = AppId(100_010);
+        reset_delegate_window(active);
+        reset_delegate_window(stopped);
+
+        assert!(in_delegate_window(active));
+        assert!(in_delegate_window(stopped));
+        assert!(in_delegate_window(stopped));
+        set_delegate_steamid(active, 76561198000000011);
+        set_delegate_steamid(stopped, 76561198000000012);
+
+        reset_stopped_delegate_windows(&[active]);
+
+        assert_eq!(delegate_steamid(active), 76561198000000011);
+        assert_eq!(delegate_steamid(stopped), 0);
+        assert!(in_delegate_window(active));
+        assert!(!in_delegate_window(active));
+        assert!(in_delegate_window(stopped));
+        assert!(in_delegate_window(stopped));
+        assert!(!in_delegate_window(stopped));
     }
 }

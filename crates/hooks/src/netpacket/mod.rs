@@ -1,5 +1,6 @@
 //! Steam packet interception split into a safe router and raw packet boundary.
 
+mod avatar_emsg;
 mod boundary;
 mod router;
 mod stats_proxy;

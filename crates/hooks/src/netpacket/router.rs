@@ -34,6 +34,7 @@ use vapor_forge_steam_protocol::{
 
 use vapor_forge_config::AppId;
 
+use super::avatar_emsg;
 use super::stats_proxy;
 
 // ---------------------------------------------------------------------------
@@ -252,6 +253,10 @@ pub(super) enum RecvFrameDecision {
     Pass,
     Drop,
     Rewrite(Vec<u8>),
+    /// Rewrite and leave the replacement in the packet after dispatch. Steam
+    /// may hold a packet and read it after RecvPkt returns; restoring the
+    /// original bytes would hand it the unmapped message.
+    RewriteKept(Vec<u8>),
 }
 
 /// Inspect an outgoing frame and decide whether to pass, drop, or rewrite it.
@@ -277,6 +282,16 @@ pub fn decide_send_frame(data: &[u8]) -> SendFrameDecision {
     }
     if emsg == EMSG_CLIENT_LOG_ON {
         record_login_device(body_bytes);
+    }
+    if let Some((header, body)) = rewrite_avatar_send(emsg, header_bytes, body_bytes) {
+        let replacement = vapor_forge_steam_protocol::assemble_raw(emsg_raw, &header, &body);
+        crate::packet_capture::capture(
+            PacketDirection::Send,
+            data,
+            PacketChange::Rewritten,
+            Some(replacement.len()),
+        );
+        return SendFrameDecision::Rewrite(replacement);
     }
     // ServiceMethod (EMsg 151): manifest request codes and achievement stats
     if emsg == EMSG_SERVICE_METHOD_CALL_FROM_CLIENT {
@@ -871,25 +886,15 @@ fn track_games_played(body_bytes: &[u8], runtime: &crate::client::install::Runti
         vapor_forge_features::app_avatar::get_avatar(app_id, &runtime.avatar_map).is_some()
     });
 
-    reset_stopped_delegate_windows(&app_ids, &runtime.config);
+    reset_stopped_delegate_windows(&app_ids);
     crate::client::user::forget_stopped_overrides(&app_ids);
+    vapor_forge_features::app_avatar::forget_stopped_lobby_routes(&app_ids);
 }
 
-/// Reset the ticket-delegate window for any controlled app that has stopped
-/// being played (no longer present in the current GamesPlayed list), so a
-/// future relaunch of that app gets a fresh delegate window.
-fn reset_stopped_delegate_windows(
-    now_playing: &[AppId],
-    config: &vapor_forge_config::RuntimeConfig,
-) {
-    for app in config.apps.inject() {
-        if app.ticket != vapor_forge_config::TicketMode::Delegate {
-            continue;
-        }
-        if !now_playing.contains(&app.id) {
-            vapor_forge_features::ticket::reset_delegate_window(app.id);
-        }
-    }
+/// Reset delegate windows and session tokens for apps that have stopped
+/// playing (no longer present in the current GamesPlayed list).
+fn reset_stopped_delegate_windows(now_playing: &[AppId]) {
+    vapor_forge_features::ticket::reset_stopped_delegate_windows(now_playing);
 
     // Revoke IPC session tokens for games that have exited.
     if let Some(server) = crate::client::install::IPC_SERVER.get() {
@@ -1004,6 +1009,40 @@ fn handle_manifest_send(
 }
 
 /// Process an incoming frame before Steam handles the real packet.
+/// Move an outgoing message of an avatared app to its avatar AppId. Returns
+/// the header and body to send.
+fn rewrite_avatar_send(emsg: u32, header: &[u8], body: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    use vapor_forge_features::app_avatar;
+    let runtime = crate::client::install::runtime_snapshot();
+    let map = &runtime.avatar_map;
+    if avatar_emsg::is_lobby(emsg) {
+        let rewrite = app_avatar::rewrite_lobby_send(header, body, map)?;
+        return Some((rewrite.header, rewrite.body));
+    }
+    let body = if avatar_emsg::is_cert_request(emsg) {
+        app_avatar::rewrite_cert_request(body, map)?
+    } else if avatar_emsg::is_p2p_signal(emsg) {
+        app_avatar::rewrite_p2p_send(body, map)?
+    } else {
+        return None;
+    };
+    Some((header.to_vec(), body))
+}
+
+/// Move an incoming lobby message or P2P signal from the avatar AppId back to
+/// the real AppId. Returns the header and body to deliver.
+fn rewrite_avatar_recv(emsg: u32, header: &[u8], body: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    use vapor_forge_features::app_avatar;
+    if avatar_emsg::is_lobby(emsg) {
+        let rewrite = app_avatar::rewrite_lobby_recv(header, body)?;
+        return Some((rewrite.header, rewrite.body));
+    }
+    if avatar_emsg::is_p2p_signal(emsg) {
+        return Some((header.to_vec(), app_avatar::rewrite_p2p_recv(body)?));
+    }
+    None
+}
+
 pub(super) fn process_recv_frame(buf: &[u8]) -> RecvFrameDecision {
     let Some((emsg_raw, hdr_bytes, body_bytes)) = vapor_forge_steam_protocol::unpack_raw(buf)
     else {
@@ -1017,6 +1056,18 @@ pub(super) fn process_recv_frame(buf: &[u8]) -> RecvFrameDecision {
     };
     let emsg = emsg_raw & !K_MSG_HDR_PROTO_FLAG;
     let mut change = PacketChange::Unchanged;
+    if emsg_raw & K_MSG_HDR_PROTO_FLAG != 0 {
+        if let Some((header, body)) = rewrite_avatar_recv(emsg, hdr_bytes, body_bytes) {
+            let rewritten = vapor_forge_steam_protocol::assemble_raw(emsg_raw, &header, &body);
+            crate::packet_capture::capture(
+                PacketDirection::Recv,
+                buf,
+                PacketChange::Rewritten,
+                Some(rewritten.len()),
+            );
+            return RecvFrameDecision::RewriteKept(rewritten);
+        }
+    }
 
     // License list (780): the account's real packages, sent at logon and on
     // every purchase, gift or refund. Ownership is re-derived from it.

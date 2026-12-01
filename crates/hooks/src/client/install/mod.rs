@@ -215,6 +215,7 @@ const ARM64_PORTED: &[&str] = &[
     "CUser::SpawnProcess",
     "CUser::BuildSpawnEnvBlock",
     "SetEnvString",
+    "CSteamEngine::GetAppID",
 ];
 
 /// Whether `name` may be resolved and hooked on this architecture.
@@ -1019,6 +1020,14 @@ fn do_install() {
         super::family_lock::GET_LOCKING_ACCOUNT_NAME,
         super::family_lock::hk_get_locking_account as super::family_lock::GetLockingAccountFn,
     );
+    let d_get_app_id = super::app_id::resolve_address(&code).and_then(|address| {
+        resolve_from_address(
+            &code,
+            super::app_id::GET_APP_ID_NAME,
+            address,
+            super::app_id::hk_get_app_id as super::app_id::GetAppIdFn,
+        )
+    });
     let mut d_send_frame = resolve_from_registry(
         &registry,
         &code,
@@ -1264,6 +1273,7 @@ fn do_install() {
             super::family_lock::GET_LOCKING_ACCOUNT_NAME,
             d_get_locking_account
         ),
+        hr!(super::app_id::GET_APP_ID_NAME, d_get_app_id),
     ];
 
     macro_rules! finalize {
@@ -1466,6 +1476,12 @@ fn do_install() {
         super::family_lock::GET_LOCKING_ACCOUNT_NAME,
         std::ptr::addr_of_mut!(super::family_lock::GET_LOCKING_ACCOUNT_DETOUR),
         d_get_locking_account
+    );
+    finalize!(
+        30,
+        super::app_id::GET_APP_ID_NAME,
+        std::ptr::addr_of_mut!(super::app_id::GET_APP_ID_DETOUR),
+        d_get_app_id
     );
     super::callback_notify::set_hooks_ready(&[
         (hook_results[0].name, hook_results[0].installed),

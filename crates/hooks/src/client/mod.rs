@@ -2,6 +2,7 @@ pub mod install;
 pub mod package;
 
 pub(crate) mod achievement;
+pub(crate) mod app_id;
 pub(crate) mod callback_dispatch;
 pub(crate) mod callback_notify;
 pub(crate) mod client_id;
