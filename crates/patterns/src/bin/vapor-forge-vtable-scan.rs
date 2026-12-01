@@ -16,6 +16,11 @@ fn run() -> Result<(), String> {
     let mut reports = Vec::new();
 
     for path in &args.paths {
+        let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        if bytes.starts_with(b"MZ") {
+            print_pe(path, &bytes, interfaces.as_deref())?;
+            continue;
+        }
         let report = scan_file(path, interfaces.as_deref())?;
         if report
             .interfaces
@@ -103,7 +108,113 @@ fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
 }
 
 fn usage() -> String {
-    "usage: vapor-forge-vtable-scan [--json] [--all | -i IFACE ...] STEAMCLIENT_SO...".to_owned()
+    "usage: vapor-forge-vtable-scan [--json] [--all | -i IFACE ...] STEAMCLIENT_SO|STEAMCLIENT64_DLL..."
+        .to_owned()
+}
+
+/// Text report for a Windows DLL: proxy slot names and every class that
+/// implements each interface, with the implementation function per slot.
+fn print_pe(
+    path: &std::path::Path,
+    bytes: &[u8],
+    interfaces: Option<&[String]>,
+) -> Result<(), String> {
+    use vapor_forge_patterns::msvc_vtable::{
+        base_class_offset, interface_layout, rtti_vtables, PeImage,
+    };
+
+    let image =
+        PeImage::from_file(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    let vtables = rtti_vtables(&image);
+    println!("{}: PE64 vtables={}", path.display(), vtables.len());
+    let targets = vapor_forge_patterns::win_targets::resolve(&image)?;
+    let show = |name: &str, value: Result<String, &String>| match value {
+        Ok(text) => println!("  target {name:28} {text}"),
+        Err(error) => println!("  target {name:28} unresolved: {error}"),
+    };
+    fn rva(value: &Result<u32, String>) -> Result<String, &String> {
+        value.as_ref().map(|rva| format!("0x{rva:x}"))
+    }
+    show(
+        "CUser::CheckAppOwnership",
+        rva(&targets.check_app_ownership),
+    );
+    show(
+        "CUser::GetSubscribedApps",
+        rva(&targets.get_subscribed_apps),
+    );
+    show("CCMConnection::RecvPkt", rva(&targets.recv_pkt));
+    show("BBuildAndAsyncSendFrame", rva(&targets.send_frame));
+    show(
+        "CNetPacket::Init",
+        targets
+            .cnet_packet_init
+            .as_ref()
+            .map(|(rva, fields)| format!("0x{rva:x} {fields:?}")),
+    );
+    show("BuildDepotDependency", rva(&targets.build_depot_dependency));
+    show(
+        "LoadDepotDecryptionKey",
+        targets.load_depot_key.as_ref().map(|(rva, calls)| {
+            format!(
+                "0x{rva:x} ensure_capacity=0x{:x} seek_put=0x{:x}",
+                calls.ensure_capacity, calls.seek_put
+            )
+        }),
+    );
+    let names: Vec<String> = match interfaces {
+        Some(names) => names.to_vec(),
+        None => vtables
+            .iter()
+            .filter_map(|vtable| {
+                vtable
+                    .type_name
+                    .strip_prefix(".?AV")
+                    .and_then(|name| name.strip_suffix("Map@@"))
+                    .filter(|name| name.starts_with("IClient"))
+                    .map(str::to_owned)
+            })
+            .collect(),
+    };
+    for name in names {
+        let Some(layout) = interface_layout(&image, &vtables, &name) else {
+            println!("  {name} not found");
+            continue;
+        };
+        let interface_type = format!(".?AV{name}@@");
+        let implementers: Vec<_> = vtables
+            .iter()
+            .filter(|vtable| {
+                !vtable.type_name.ends_with("Map@@")
+                    && !vtable.type_name.starts_with(".?AV?$InterfaceMapBase@")
+                    && base_class_offset(&image, vtable.hierarchy_rva, &interface_type)
+                        == Some(vtable.subobject_offset)
+            })
+            .collect();
+        println!(
+            "  {} proxy=0x{:x} slots={} named={} implementers={}",
+            layout.name,
+            layout.proxy_vtable_rva,
+            layout.slot_count,
+            layout.methods.len(),
+            implementers
+                .iter()
+                .map(|vtable| format!("{}@0x{:x}", vtable.type_name, vtable.vtable_rva))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let implementation = (implementers.len() == 1).then(|| implementers[0]);
+        for method in &layout.methods {
+            let function = implementation
+                .and_then(|vtable| vtable.slots.get(method.slot))
+                .map_or_else(String::new, |rva| format!(" impl=0x{rva:x}"));
+            println!(
+                "    {:3} {:36} wrapper=0x{:x} hash=0x{:08x}{function}",
+                method.slot, method.name, method.wrapper_rva, method.func_hash
+            );
+        }
+    }
+    Ok(())
 }
 
 fn print_text(reports: &[vapor_forge_patterns::vtable_scan::VtableScanReport]) {

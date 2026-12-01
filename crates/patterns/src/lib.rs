@@ -26,10 +26,14 @@ pub mod env_writer;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod http;
 pub mod macho;
+#[cfg(any(feature = "runtime-semantic", feature = "tools"))]
+pub mod msvc_vtable;
 pub mod semantic;
 #[cfg(feature = "runtime-semantic")]
 pub mod validators;
 pub mod vtable_scan;
+#[cfg(any(feature = "runtime-semantic", feature = "tools"))]
+pub mod win_targets;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod work_item_site;
 

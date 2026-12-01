@@ -62,8 +62,17 @@ pub struct PacketApi {
 
 /// Read the field offsets from `CNetPacket::Init` at `offset` in `code`.
 pub fn decode_init(bitness: u32, code: &[u8], offset: usize) -> Result<PacketFields, &'static str> {
-    let pointer_size = bitness as usize / 8;
-    let trace = arg_flow::trace(bitness, code, offset, INIT_WINDOW);
+    decode_init_with(arg_flow::Abi::unix(bitness), code, offset)
+}
+
+/// [`decode_init`] for code following `abi`.
+pub fn decode_init_with(
+    abi: arg_flow::Abi,
+    code: &[u8],
+    offset: usize,
+) -> Result<PacketFields, &'static str> {
+    let pointer_size = abi.bitness() as usize / 8;
+    let trace = arg_flow::trace_with(abi, code, offset, INIT_WINDOW);
     let field = |argument: u8, width: usize, label: &'static str| {
         let mut offsets: Vec<(i64, usize)> = trace
             .stores

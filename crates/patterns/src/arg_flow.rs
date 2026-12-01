@@ -41,6 +41,58 @@ const CALLER_SAVED_64: [Register; 9] = [
     Register::R11,
 ];
 const CALLER_SAVED_32: [Register; 3] = [Register::RAX, Register::RCX, Register::RDX];
+/// Microsoft x64 integer argument registers, in order.
+const WIN64_ARGUMENTS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+const CALLER_SAVED_WIN64: [Register; 7] = [
+    Register::RAX,
+    Register::RCX,
+    Register::RDX,
+    Register::R8,
+    Register::R9,
+    Register::R10,
+    Register::R11,
+];
+/// Win64 stack arguments start past the return address and the 32-byte
+/// register home area.
+const WIN64_STACK_ARGUMENTS: i64 = 0x28;
+
+/// The calling convention of the traced code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Abi {
+    /// i686 cdecl/thiscall-as-cdecl: every argument on the stack.
+    Cdecl32,
+    /// System V AMD64.
+    SysV64,
+    /// Microsoft x64.
+    Win64,
+}
+
+impl Abi {
+    /// The Unix convention for `bitness`.
+    pub const fn unix(bitness: u32) -> Self {
+        if bitness == 64 {
+            Self::SysV64
+        } else {
+            Self::Cdecl32
+        }
+    }
+
+    pub const fn bitness(self) -> u32 {
+        match self {
+            Self::Cdecl32 => 32,
+            Self::SysV64 | Self::Win64 => 64,
+        }
+    }
+
+    /// Register carrying argument `position`, when it is passed in one.
+    pub fn argument_register(self, position: usize) -> Option<Register> {
+        match self {
+            Self::Cdecl32 => None,
+            Self::SysV64 => SYSV_ARGUMENTS.get(position).copied(),
+            Self::Win64 => WIN64_ARGUMENTS.get(position).copied(),
+        }
+    }
+}
 /// Call arguments recorded per call site.
 pub const CALL_ARGUMENTS: usize = 4;
 
@@ -117,6 +169,12 @@ impl Trace {
 /// Instruction addresses in the result are offsets into `code`, so the caller
 /// can compare them with other resolved offsets directly.
 pub fn trace(bitness: u32, code: &[u8], offset: usize, limit: usize) -> Trace {
+    trace_with(Abi::unix(bitness), code, offset, limit)
+}
+
+/// [`trace`] for code following `abi`.
+pub fn trace_with(abi: Abi, code: &[u8], offset: usize, limit: usize) -> Trace {
+    let bitness = abi.bitness();
     let mut trace = Trace::default();
     let Some(window) = code.get(offset..) else {
         return trace;
@@ -125,7 +183,7 @@ pub fn trace(bitness: u32, code: &[u8], offset: usize, limit: usize) -> Trace {
     let mut decoder = Decoder::with_ip(bitness, window, offset as u64, DecoderOptions::NONE);
     let mut factory = InstructionInfoFactory::new();
     let mut instruction = Instruction::default();
-    let mut state = State::entry(bitness);
+    let mut state = State::entry(abi);
 
     while decoder.can_decode() {
         decoder.decode_out(&mut instruction);
@@ -157,6 +215,7 @@ enum Location {
 }
 
 struct State {
+    abi: Abi,
     bitness: u32,
     registers: HashMap<Register, Value>,
     stack: HashMap<i64, Value>,
@@ -168,19 +227,33 @@ struct State {
 }
 
 impl State {
-    fn entry(bitness: u32) -> Self {
+    fn entry(abi: Abi) -> Self {
         let mut registers = HashMap::new();
         let mut stack = HashMap::new();
         for position in 0..TRACKED_ARGUMENTS {
-            if bitness == 64 {
-                registers.insert(SYSV_ARGUMENTS[position as usize], Value::Arg(position));
-            } else {
-                // cdecl: the return address sits at entry esp, arguments above it.
-                stack.insert(4 + 4 * i64::from(position), Value::Arg(position));
+            match abi {
+                Abi::SysV64 => {
+                    registers.insert(SYSV_ARGUMENTS[position as usize], Value::Arg(position));
+                }
+                Abi::Win64 => match WIN64_ARGUMENTS.get(position as usize) {
+                    Some(&register) => {
+                        registers.insert(register, Value::Arg(position));
+                    }
+                    None => {
+                        let slot = WIN64_STACK_ARGUMENTS
+                            + 8 * (i64::from(position) - WIN64_ARGUMENTS.len() as i64);
+                        stack.insert(slot, Value::Arg(position));
+                    }
+                },
+                Abi::Cdecl32 => {
+                    // cdecl: the return address sits at entry esp, arguments above it.
+                    stack.insert(4 + 4 * i64::from(position), Value::Arg(position));
+                }
             }
         }
         Self {
-            bitness,
+            abi,
+            bitness: abi.bitness(),
             registers,
             stack,
             sp: Some(0),
@@ -200,11 +273,11 @@ impl State {
         .then(|| instruction.near_branch_target() as usize);
         let mut args = [None; CALL_ARGUMENTS];
         for (position, arg) in args.iter_mut().enumerate() {
-            *arg = if self.bitness == 64 {
-                self.registers.get(&SYSV_ARGUMENTS[position]).copied()
-            } else {
-                self.sp
-                    .and_then(|sp| self.stack.get(&(sp + 4 * position as i64)).copied())
+            *arg = match self.abi.argument_register(position) {
+                Some(register) => self.registers.get(&register).copied(),
+                None => self
+                    .sp
+                    .and_then(|sp| self.stack.get(&(sp + 4 * position as i64)).copied()),
             };
         }
         trace.calls.push(Call {
@@ -212,10 +285,10 @@ impl State {
             target,
             args,
         });
-        let clobbered: &[Register] = if self.bitness == 64 {
-            &CALLER_SAVED_64
-        } else {
-            &CALLER_SAVED_32
+        let clobbered: &[Register] = match self.abi {
+            Abi::SysV64 => &CALLER_SAVED_64,
+            Abi::Win64 => &CALLER_SAVED_WIN64,
+            Abi::Cdecl32 => &CALLER_SAVED_32,
         };
         for register in clobbered {
             self.registers.remove(register);

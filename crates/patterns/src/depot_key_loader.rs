@@ -33,6 +33,22 @@ pub fn decode(
     code: &[u8],
     entry: usize,
 ) -> Result<KeyBufferCalls, &'static str> {
+    decode_with(crate::arg_flow::Abi::unix(bitness), code_base, code, entry)
+}
+
+/// [`decode`] for code following `abi`.
+pub fn decode_with(
+    abi: crate::arg_flow::Abi,
+    code_base: usize,
+    code: &[u8],
+    entry: usize,
+) -> Result<KeyBufferCalls, &'static str> {
+    let bitness = abi.bitness();
+    // The helpers take the buffer first and the capacity or position second;
+    // 32-bit code pushes the second argument instead.
+    let second = abi
+        .argument_register(1)
+        .map(|register| register.full_register32());
     let offset = entry
         .checked_sub(code_base)
         .ok_or("loader precedes the code region")?;
@@ -48,8 +64,8 @@ pub fn decode(
         if instruction.is_invalid() {
             break;
         }
-        capacity_argument |= passes_immediate(&instruction, KEY_CAPACITY as u64);
-        zero_argument |= passes_zero(&instruction);
+        capacity_argument |= passes_immediate(&instruction, second, KEY_CAPACITY as u64);
+        zero_argument |= passes_zero(&instruction, second);
         match instruction.flow_control() {
             FlowControl::Call => {
                 let target = instruction.near_branch_target() as usize;
@@ -92,8 +108,8 @@ pub fn decode(
     })
 }
 
-/// `mov esi, imm` (the second SysV argument) or `push imm` (an i686 argument).
-fn passes_immediate(instruction: &Instruction, value: u64) -> bool {
+/// `mov <second argument>, imm` or `push imm` (an i686 argument).
+fn passes_immediate(instruction: &Instruction, second: Option<Register>, value: u64) -> bool {
     let immediate = |operand| {
         matches!(
             instruction.op_kind(operand),
@@ -103,7 +119,7 @@ fn passes_immediate(instruction: &Instruction, value: u64) -> bool {
     match instruction.mnemonic() {
         Mnemonic::Mov => {
             instruction.op0_kind() == OpKind::Register
-                && instruction.op0_register() == Register::ESI
+                && Some(instruction.op0_register()) == second
                 && immediate(1)
         }
         Mnemonic::Push => immediate(0),
@@ -111,17 +127,16 @@ fn passes_immediate(instruction: &Instruction, value: u64) -> bool {
     }
 }
 
-/// `xor esi, esi` or `push 0`.
-fn passes_zero(instruction: &Instruction) -> bool {
+/// `xor <second argument>, <second argument>` or `push 0`.
+fn passes_zero(instruction: &Instruction, second: Option<Register>) -> bool {
     match instruction.mnemonic() {
         Mnemonic::Xor => {
             instruction.op0_kind() == OpKind::Register
                 && instruction.op1_kind() == OpKind::Register
-                && instruction.op0_register() == Register::ESI
-                && instruction.op1_register() == Register::ESI
+                && Some(instruction.op0_register()) == second
+                && Some(instruction.op1_register()) == second
         }
-        Mnemonic::Mov => passes_immediate(instruction, 0),
-        Mnemonic::Push => passes_immediate(instruction, 0),
+        Mnemonic::Mov | Mnemonic::Push => passes_immediate(instruction, second, 0),
         _ => false,
     }
 }
