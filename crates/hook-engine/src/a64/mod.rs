@@ -1,4 +1,4 @@
-//! AArch64 macOS detour backend.
+//! AArch64 detour backend.
 //!
 //! The first instruction of the target becomes a `B` to a thunk placed within
 //! ±128 MiB; the thunk jumps to the replacement. The trampoline returned as
@@ -6,7 +6,7 @@
 //! `target + 4`.
 
 pub(crate) mod relocate;
-mod vm;
+pub(crate) mod vm;
 
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -215,7 +215,7 @@ mod tests {
                 libc::mprotect(base, page, libc::PROT_READ | libc::PROT_EXEC),
                 0
             );
-            crate::mach::sys_icache_invalidate(base, page);
+            super::vm::invalidate_icache(base as u64, page as u64);
         }
         base as usize
     }

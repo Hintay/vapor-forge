@@ -8,13 +8,15 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 mod a64;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod detour;
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 #[path = "detour_a64.rs"]
 pub mod detour;
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+mod linux_vm;
 #[cfg(target_os = "macos")]
 mod mach;
 pub mod original;

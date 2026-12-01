@@ -1,4 +1,4 @@
-//! Detour installation on AArch64 macOS.
+//! Detour installation on AArch64 (macOS and Linux).
 //!
 //! Mirrors the x86 module's API so hook installers stay backend-neutral.
 
