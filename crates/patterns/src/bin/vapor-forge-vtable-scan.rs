@@ -178,7 +178,11 @@ fn print_patterns(
         format!("{:?}", resolve(&image, &located)?)
     };
     for (name, rva) in located.iter() {
-        if !resolved.contains(&format!("{rva}")) {
+        let rva_text = rva.to_string();
+        let listed = resolved
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|number| number == rva_text);
+        if !listed {
             return Err(format!(
                 "{name}: 0x{rva:x} is not among the resolved targets"
             ));
@@ -224,7 +228,7 @@ fn print_checks(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
                     listed.join(" ")
                 );
             }
-            Err(error) => println!("  TODO {name:58} {error}"),
+            Err(error) => println!("  FAIL {name:58} {error}"),
         }
     }
     Ok(())
