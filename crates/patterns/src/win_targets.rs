@@ -114,7 +114,32 @@ pub struct WindowsTargets {
     /// The engine global and the helper returning the AppID of the pipe whose
     /// IPC call is being served.
     pub current_app: Result<CurrentApp, String>,
+    pub register_internal_callback: Result<u32, String>,
+    pub user_interface_init: Result<u32, String>,
+    pub user_interface_destructor: Result<u32, String>,
+    pub set_api_call_result: Result<u32, String>,
+    /// IPC proxy wrappers: `IClientUser::GetSteamID` and the config store's
+    /// `GetUint64`/`SetUint64`.
+    pub proxy_get_steam_id: Result<u32, String>,
+    pub config_store_get_uint64: Result<u32, String>,
+    pub config_store_set_uint64: Result<u32, String>,
+    /// Proxy vtables of `IClientUser`, `IClientUserStats` and
+    /// `IClientConfigStore`, the members `CUserInterface` owns.
+    pub proxy_vtables: Result<ProxyVtables, String>,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProxyVtables {
+    pub user: u32,
+    pub stats: u32,
+    pub config_store: u32,
+}
+
+const REGISTER_CALLBACK_ASSERT: &str = "callback->m_pRegisteredWithMgr == nullptr";
+const REFCOUNT_ASSERT: &str = "m_cRefCount == 0";
+const USER_INTERFACE_SOURCE: &str = "\\userinterface.cpp";
+/// `SteamAPICallCompleted_t`, posted when an API call's result is set.
+const API_CALL_COMPLETED: u64 = 703;
 
 /// `helper(*engine_slot)` returns the calling pipe's AppID in its low 24 bits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,6 +187,14 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         is_subscribed_in_ticket: context.is_subscribed_in_ticket(),
         cuser_get_steam_id: context.cuser_get_steam_id(),
         current_app: context.current_app(),
+        register_internal_callback: context.register_internal_callback(),
+        user_interface_init: context.user_interface_init(),
+        user_interface_destructor: context.user_interface_destructor(),
+        set_api_call_result: context.set_api_call_result(),
+        proxy_get_steam_id: context.proxy_method("IClientUser", "GetSteamID"),
+        config_store_get_uint64: context.config_store_uint64("GetUint64", 3),
+        config_store_set_uint64: context.config_store_uint64("SetUint64", 11),
+        proxy_vtables: context.proxy_vtables(),
         check_app_ownership,
         build_depot_dependency,
     })
@@ -763,5 +796,247 @@ impl Context<'_, '_> {
             Some(_) if sites.len() >= 2 => Err("the AppID lookups disagree".to_owned()),
             _ => Err("no repeated current-pipe AppID lookup".to_owned()),
         }
+    }
+
+    /// The registration function asserts the handler is not registered yet.
+    /// Another function shares the assertion; registration is the one Steam
+    /// calls from every internal callback's construction.
+    fn register_internal_callback(&self) -> Result<u32, String> {
+        let mut counted: Vec<(usize, u32)> = self
+            .functions_loading(REGISTER_CALLBACK_ASSERT)
+            .into_iter()
+            .map(|function| (self.call_sites(function).len(), function))
+            .collect();
+        counted.sort_unstable_by(|a, b| b.cmp(a));
+        match counted[..] {
+            [(most, function), ref rest @ ..]
+                if most >= 16 && rest.iter().all(|(count, _)| count * 4 < most) =>
+            {
+                Ok(function)
+            }
+            _ => Err(format!(
+                "{} internal callback registration candidates",
+                counted.len()
+            )),
+        }
+    }
+
+    fn proxy_vtable(&self, interface: &str) -> Result<u32, String> {
+        interface_layout(self.image, self.vtables, interface)
+            .map(|layout| layout.proxy_vtable_rva)
+            .ok_or_else(|| format!("{interface} proxy vtable not found"))
+    }
+
+    fn proxy_vtables(&self) -> Result<ProxyVtables, String> {
+        Ok(ProxyVtables {
+            user: self.proxy_vtable("IClientUser")?,
+            stats: self.proxy_vtable("IClientUserStats")?,
+            config_store: self.proxy_vtable("IClientConfigStore")?,
+        })
+    }
+
+    /// The constructor of `interface`'s proxy: the one function storing its
+    /// vtable.
+    fn proxy_constructor(&self, interface: &str) -> Result<u32, String> {
+        let vtable = self.proxy_vtable(interface)?;
+        let mut functions: Vec<u32> = self
+            .image
+            .lea_references(&[vtable])
+            .into_iter()
+            .filter_map(|reference| self.functions.function_containing(self.image, reference))
+            .collect();
+        functions.sort_unstable();
+        functions.dedup();
+        match functions[..] {
+            [function] => Ok(function),
+            _ => Err(format!(
+                "{} {interface} proxy constructors",
+                functions.len()
+            )),
+        }
+    }
+
+    /// `CUserInterface::Init(owner, user, pipe)` constructs the user, stats and
+    /// config store proxies and stores the user and pipe at +4 and +8.
+    fn user_interface_init(&self) -> Result<u32, String> {
+        let constructors = [
+            self.proxy_constructor("IClientUser")?,
+            self.proxy_constructor("IClientUserStats")?,
+            self.proxy_constructor("IClientConfigStore")?,
+        ];
+        let callers = |constructor: u32| {
+            let mut callers: Vec<u32> = self
+                .call_sites(constructor)
+                .into_iter()
+                .filter_map(|site| self.functions.function_containing(self.image, site))
+                .collect();
+            callers.sort_unstable();
+            callers.dedup();
+            callers
+        };
+        let mut common = callers(constructors[0]);
+        for &constructor in &constructors[1..] {
+            let others = callers(constructor);
+            common.retain(|caller| others.contains(caller));
+        }
+        let function = match common[..] {
+            [function] => function,
+            _ => return Err(format!("{} common proxy constructor callers", common.len())),
+        };
+        let stores = |displacement: u64, source: Register| {
+            self.text.decode(function, 0x40).iter().any(|instruction| {
+                instruction.mnemonic() == Mnemonic::Mov
+                    && instruction.op0_kind() == OpKind::Memory
+                    && instruction.memory_base() == Register::RCX
+                    && instruction.memory_displacement64() == displacement
+                    && instruction.op1_kind() == OpKind::Register
+                    && instruction.op1_register() == source
+            })
+        };
+        if !(stores(4, Register::EDX) && stores(8, Register::R8D)) {
+            return Err("CUserInterface::Init does not store the user and pipe".to_owned());
+        }
+        Ok(function)
+    }
+
+    /// Direct call sites of `target` in `.text`.
+    fn call_sites(&self, target: u32) -> Vec<u32> {
+        let code = self.text.bytes;
+        (0..code.len().saturating_sub(5))
+            .filter(|&at| code[at] == 0xe8)
+            .filter(|&at| {
+                let relative =
+                    i32::from_le_bytes([code[at + 1], code[at + 2], code[at + 3], code[at + 4]]);
+                i64::from(self.text.rva(at)) + 5 + i64::from(relative) == i64::from(target)
+            })
+            .map(|at| self.text.rva(at))
+            .collect()
+    }
+
+    /// The destructor asserts the owner's refcount is zero, in
+    /// userinterface.cpp.
+    fn user_interface_destructor(&self) -> Result<u32, String> {
+        let source: Vec<u32> = self.image.string_rvas_ending(USER_INTERFACE_SOURCE);
+        let in_source: Vec<u32> = self
+            .image
+            .lea_references(&source)
+            .into_iter()
+            .filter_map(|reference| self.functions.function_containing(self.image, reference))
+            .collect();
+        let mut matches: Vec<u32> = self
+            .functions_loading(REFCOUNT_ASSERT)
+            .into_iter()
+            .filter(|function| in_source.contains(function))
+            .collect();
+        matches.dedup();
+        match matches[..] {
+            [function] => Ok(function),
+            _ => Err(format!("{} CUserInterface destructors", matches.len())),
+        }
+    }
+
+    /// `CSteamEngine::SetAPICallResult` looks the call up through the same
+    /// helper as `IClientUtils::SetAPICallResultWithoutPostingCallback`, on the
+    /// same engine member, and posts `SteamAPICallCompleted_t`.
+    fn set_api_call_result(&self) -> Result<u32, String> {
+        const METHOD: &str = "SetAPICallResultWithoutPostingCallback";
+        let (without_posting, subobject) =
+            self.implementation("CSteamEngine", "IClientUtils", METHOD)?;
+        let body = self.body(without_posting, 0x100);
+        let (lookup, member) = body
+            .iter()
+            .enumerate()
+            .find_map(|(index, call)| {
+                if call.flow_control() != FlowControl::Call
+                    || call.op0_kind() != OpKind::NearBranch64
+                {
+                    return None;
+                }
+                let member = body[..index].iter().rev().take(8).find_map(|previous| {
+                    (previous.mnemonic() == Mnemonic::Add
+                        && previous.op0_kind() == OpKind::Register
+                        && previous.op0_register() == Register::RCX
+                        && matches!(
+                            previous.op1_kind(),
+                            OpKind::Immediate32to64 | OpKind::Immediate8to64
+                        ))
+                    .then(|| previous.immediate(1))
+                })?;
+                Some((call.near_branch_target() as u32, member))
+            })
+            .ok_or_else(|| format!("{METHOD} does not look the call up"))?;
+        let engine_member = member + u64::from(subobject);
+        let mut matches: Vec<u32> = self
+            .call_sites(lookup)
+            .into_iter()
+            .filter_map(|site| self.functions.function_containing(self.image, site))
+            .filter(|&function| function != without_posting)
+            .filter(|&function| {
+                let body = self.body(function, 0x800);
+                let same_member = body.iter().any(|instruction| {
+                    instruction.mnemonic() == Mnemonic::Add
+                        && instruction.op0_register() == Register::RCX
+                        && instruction.immediate(1) == engine_member
+                });
+                let posts_completion = body.iter().any(|instruction| {
+                    (0..instruction.op_count()).any(|operand| {
+                        matches!(
+                            instruction.op_kind(operand),
+                            OpKind::Immediate32 | OpKind::Immediate8to32 | OpKind::Immediate32to64
+                        ) && instruction.immediate(operand) == API_CALL_COMPLETED
+                    })
+                });
+                same_member && posts_completion
+            })
+            .collect();
+        matches.sort_unstable();
+        matches.dedup();
+        match matches[..] {
+            [function] => Ok(function),
+            _ => Err(format!("{} SetAPICallResult candidates", matches.len())),
+        }
+    }
+
+    /// The proxy wrapper serializing `interface::method`.
+    fn proxy_method(&self, interface: &str, method: &str) -> Result<u32, String> {
+        let layout = interface_layout(self.image, self.vtables, interface)
+            .ok_or_else(|| format!("{interface} proxy vtable not found"))?;
+        let mut wrappers = layout.methods.iter().filter(|entry| entry.name == method);
+        match (wrappers.next(), wrappers.next()) {
+            (Some(entry), None) => Ok(entry.wrapper_rva),
+            _ => Err(format!("{interface}::{method} is not one proxy slot")),
+        }
+    }
+
+    /// `GetUint64(store, key, default)` / `SetUint64(store, key, value)`: the
+    /// slot VF expects, with the store, key and value read as arguments 1–3.
+    fn config_store_uint64(&self, method: &str, slot: usize) -> Result<u32, String> {
+        let layout = interface_layout(self.image, self.vtables, "IClientConfigStore")
+            .ok_or("IClientConfigStore proxy vtable not found")?;
+        let entry = match layout
+            .methods
+            .iter()
+            .filter(|entry| entry.name == method)
+            .collect::<Vec<_>>()[..]
+        {
+            [entry] => entry,
+            _ => return Err(format!("IClientConfigStore::{method} is not one slot")),
+        };
+        if entry.slot != slot {
+            return Err(format!(
+                "IClientConfigStore::{method} is slot {}, expected {slot}",
+                entry.slot
+            ));
+        }
+        let trace = self
+            .text
+            .trace(entry.wrapper_rva)
+            .ok_or_else(|| format!("IClientConfigStore::{method} is outside .text"))?;
+        if !(1..=3).all(|argument| trace.arguments_read.contains(&argument)) {
+            return Err(format!(
+                "IClientConfigStore::{method} does not take store, key and value"
+            ));
+        }
+        Ok(entry.wrapper_rva)
     }
 }

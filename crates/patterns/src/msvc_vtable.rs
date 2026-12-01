@@ -206,6 +206,29 @@ impl<'a> PeImage<'a> {
         out
     }
 
+    /// RVAs of NUL-terminated strings ending in `suffix`.
+    pub fn string_rvas_ending(&self, suffix: &str) -> Vec<u32> {
+        let mut needle = suffix.as_bytes().to_vec();
+        needle.push(0);
+        let mut out = Vec::new();
+        for section in &self.sections {
+            let Some(bytes) = self.slice(section.rva, section.virtual_size as usize) else {
+                continue;
+            };
+            let mut start = 0;
+            while let Some(found) = memchr::memmem::find(&bytes[start..], &needle) {
+                let at = start + found;
+                let begin = bytes[..at]
+                    .iter()
+                    .rposition(|&byte| byte == 0)
+                    .map_or(0, |nul| nul + 1);
+                out.push(section.rva + begin as u32);
+                start = at + 1;
+            }
+        }
+        out
+    }
+
     /// Addresses of RIP-relative `lea` instructions in `.text` whose operand is
     /// one of `targets`.
     pub fn lea_references(&self, targets: &[u32]) -> Vec<u32> {

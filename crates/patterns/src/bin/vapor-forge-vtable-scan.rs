@@ -182,6 +182,40 @@ fn print_pe(
     );
     show("CUser::GetSteamID", rva(&targets.cuser_get_steam_id));
     show(
+        "RegisterInternalCallback",
+        rva(&targets.register_internal_callback),
+    );
+    show("CUserInterface::Init", rva(&targets.user_interface_init));
+    show(
+        "CUserInterface::~CUserInterface",
+        rva(&targets.user_interface_destructor),
+    );
+    show(
+        "CSteamEngine::SetAPICallResult",
+        rva(&targets.set_api_call_result),
+    );
+    show(
+        "IClientUser::GetSteamID proxy",
+        rva(&targets.proxy_get_steam_id),
+    );
+    show(
+        "IClientConfigStore::GetUint64",
+        rva(&targets.config_store_get_uint64),
+    );
+    show(
+        "IClientConfigStore::SetUint64",
+        rva(&targets.config_store_set_uint64),
+    );
+    show(
+        "proxy vtables",
+        targets.proxy_vtables.as_ref().map(|v| {
+            format!(
+                "user=0x{:x} stats=0x{:x} config=0x{:x}",
+                v.user, v.stats, v.config_store
+            )
+        }),
+    );
+    show(
         "current pipe AppID",
         targets
             .current_app
