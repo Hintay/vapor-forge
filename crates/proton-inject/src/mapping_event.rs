@@ -60,7 +60,10 @@ pub unsafe fn object_flags(map: *mut c_void) -> u32 {
     if basename == b"libc.so.6" {
         return LA_FLG_BINDTO;
     }
-    if name.is_empty() || contains_ascii_case_insensitive(name, b"wine") || basename == b"ntdll.so"
+    if name.is_empty()
+        || contains_ascii_case_insensitive(name, b"wine")
+        || contains_ascii_case_insensitive(name, b"linuwux")
+        || basename == b"ntdll.so"
     {
         return LA_FLG_BINDFROM;
     }
