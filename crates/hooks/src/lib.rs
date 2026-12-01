@@ -1,6 +1,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+#[cfg(all(windows, not(target_arch = "x86_64")))]
+compile_error!("the Windows runtime targets x86_64 Steam only");
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod account_downlink_worker;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
