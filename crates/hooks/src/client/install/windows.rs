@@ -18,6 +18,7 @@ const PORTED: &[Capability] = &[
     Capability::CmInterception,
     Capability::Ownership,
     Capability::DepotInjection,
+    Capability::PackageInjection,
 ];
 
 /// The whole mapped image of steamclient64.dll.
@@ -188,6 +189,52 @@ pub(super) fn do_install() {
         )
     });
 
+    // Package injection: the callables it makes and the two hooks it needs.
+    let package_functions = match (
+        &targets.mark_license_as_changed,
+        &targets.check_user_licenses,
+        &targets.grow_vector_u32,
+        &targets.get_package_info,
+    ) {
+        (Ok(mark), Ok(check), Ok(grow), Ok(get)) => {
+            // SAFETY: each address is the located function of this module, and
+            // no hook using them is enabled yet.
+            unsafe {
+                super::super::package::set_windows_functions(
+                    super::super::package::WindowsPackageFunctions {
+                        mark_license_as_changed: base + *mark as usize,
+                        check_user_licenses: base + *check as usize,
+                        grow_vector_u32: base + *grow as usize,
+                        get_package_info: base + *get as usize,
+                    },
+                )
+            };
+            true
+        }
+        _ => false,
+    };
+    let mut d_get_pkg_info = if package_functions {
+        super::package_info::create_detour()
+    } else {
+        None
+    };
+    let mut d_run_frame = hook(
+        super::super::user_frame::USER_RUN_FRAME_NAME,
+        &targets.user_run_frame,
+    )
+    .and_then(|(name, address)| {
+        super::resolve_from_address(
+            &code,
+            name,
+            address,
+            super::super::user_frame::hk_user_run_frame as super::super::user_frame::UserRunFrameFn,
+        )
+    });
+    if d_get_pkg_info.is_none() || d_run_frame.is_none() {
+        d_get_pkg_info = None;
+        d_run_frame = None;
+    }
+
     // Groups are installed whole or not at all, as on Linux.
     if d_send_frame.is_none() || d_recv_pkt.is_none() {
         d_send_frame = None;
@@ -212,6 +259,8 @@ pub(super) fn do_install() {
         result("CUser::GetSubscribedApps", &d_subscribed),
         result("BuildDepotDependency", &d_build_depot),
         result("LoadDepotDecryptionKey", &d_depot_key),
+        result(super::package_info::hook_name(), &d_get_pkg_info),
+        result(super::super::user_frame::USER_RUN_FRAME_NAME, &d_run_frame),
     ];
 
     // SAFETY: each process-lifetime detour slot is written once here.
@@ -246,6 +295,19 @@ pub(super) fn do_install() {
             std::ptr::addr_of_mut!(super::super::depot::DEPOT_KEY_DETOUR),
             d_depot_key,
         );
+        results[6].installed = detour::store_and_finalize(
+            results[6].name,
+            std::ptr::addr_of_mut!(super::package_info::GET_PKG_INFO_DETOUR),
+            d_get_pkg_info,
+        );
+        results[7].installed = detour::store_and_finalize(
+            results[7].name,
+            std::ptr::addr_of_mut!(super::super::user_frame::USER_RUN_FRAME_DETOUR),
+            d_run_frame,
+        );
+    }
+    if results[7].installed {
+        super::super::package::set_frame_hook_ready();
     }
 
     let cm_ready = crate::capability::set_from_requirements(
@@ -259,12 +321,24 @@ pub(super) fn do_install() {
             ),
         ],
     );
-    crate::capability::set_from_requirements(
+    let ownership_ready = crate::capability::set_from_requirements(
         Capability::Ownership,
         &[
             ("cm-interception", cm_ready),
             (results[2].name, results[2].installed),
             (results[3].name, results[3].installed),
+        ],
+    );
+    crate::capability::set_from_requirements(
+        Capability::PackageInjection,
+        &[
+            ("ownership", ownership_ready),
+            (results[6].name, results[6].installed),
+            (results[7].name, results[7].installed),
+            (
+                "package callables",
+                super::super::package::all_functions_resolved(),
+            ),
         ],
     );
     crate::capability::set_from_requirements(
@@ -315,6 +389,17 @@ fn report_targets(targets: &WindowsTargets) {
         &targets.send_frame,
     );
     report("BuildDepotDependency", &targets.build_depot_dependency);
+    report("CUser::RunFrame", &targets.user_run_frame);
+    report(
+        "CUser::BCheckUserLicensesUpdate",
+        &targets.check_user_licenses,
+    );
+    report(
+        "CUser::MarkLicenseAsChanged",
+        &targets.mark_license_as_changed,
+    );
+    report("CPackageInfo::GetPackageInfo", &targets.get_package_info);
+    report("CUtlVector<u32>::GrowVector", &targets.grow_vector_u32);
     match &targets.cnet_packet_init {
         Ok((rva, fields)) => info!(
             rva = format_args!("0x{rva:x}"),

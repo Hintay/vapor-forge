@@ -540,6 +540,69 @@ pub unsafe fn resolve_functions(code: &CodeRegion, registry: &PatternRegistry) {
     resolve_appinfo_lookup(code);
 }
 
+/// `CUtlVector<uint32>::GrowVector`, which Windows builds provide instead of a
+/// callable `CUtlMemory::Grow`.
+#[cfg(windows)]
+static GROW_VECTOR: AtomicUsize = AtomicUsize::new(0);
+
+/// `CUtlMemory::Grow` built on `GrowVector`: the memory is the vector's first
+/// field, and the element count GrowVector adds is taken back.
+///
+/// # Safety
+/// `memory` must be the `CUtlMemory` at the start of a live `CUtlVector<u32>`.
+#[cfg(windows)]
+unsafe extern "C" fn grow_memory_through_vector(memory: *mut c_void, count: i32) {
+    type GrowVectorFn = unsafe extern "C" fn(*mut c_void, i32);
+    // SAFETY: set once before the callable is published and never changed.
+    let grow =
+        unsafe { std::mem::transmute::<usize, GrowVectorFn>(GROW_VECTOR.load(Ordering::Acquire)) };
+    // SAFETY: `memory` is a live vector, which GrowVector receives as `this`.
+    unsafe { grow(memory, count) };
+    let size = std::mem::offset_of!(vapor_forge_steam_native_abi::CUtlVector<u32>, m_size);
+    // SAFETY: the vector's element count lives at this offset of the object.
+    unsafe {
+        let size = memory.cast::<u8>().add(size).cast::<i32>();
+        size.write(size.read() - count);
+    }
+}
+
+/// Addresses of the package callables located in steamclient64.dll.
+#[cfg(windows)]
+pub(crate) struct WindowsPackageFunctions {
+    pub(crate) mark_license_as_changed: usize,
+    pub(crate) check_user_licenses: usize,
+    pub(crate) grow_vector_u32: usize,
+    pub(crate) get_package_info: usize,
+}
+
+/// # Safety
+/// Every address must be the named function of the loaded steamclient64.dll,
+/// and this must run before any hook that uses them is enabled.
+#[cfg(windows)]
+pub(crate) unsafe fn set_windows_functions(functions: WindowsPackageFunctions) {
+    GROW_VECTOR.store(functions.grow_vector_u32, Ordering::Release);
+    // SAFETY: the caller guarantees each address has the slot's ABI.
+    unsafe {
+        std::ptr::addr_of_mut!(FN_MARK_LICENSE).write(Some(std::mem::transmute::<
+            usize,
+            MarkLicenseAsChangedFn,
+        >(
+            functions.mark_license_as_changed
+        )));
+        std::ptr::addr_of_mut!(FN_REMOVE_SITE_LICENSES).write(Some(std::mem::transmute::<
+            usize,
+            RemoveSiteLicensesFn,
+        >(
+            functions.check_user_licenses,
+        )));
+        std::ptr::addr_of_mut!(FN_GROW).write(Some(grow_memory_through_vector as CUtlMemoryGrowFn));
+        std::ptr::addr_of_mut!(FN_GET_PKG_INFO)
+            .write(Some(std::mem::transmute::<usize, GetPackageInfoArchFn>(
+                functions.get_package_info,
+            )));
+    }
+}
+
 fn resolve_appinfo_lookup(code: &CodeRegion) {
     // SAFETY: written above during install and read-only afterward.
     let Some(remove) = (unsafe { *std::ptr::addr_of!(FN_REMOVE_SITE_LICENSES) }) else {
@@ -728,7 +791,7 @@ pub fn all_functions_resolved() -> bool {
         let common = (*std::ptr::addr_of!(FN_MARK_LICENSE)).is_some()
             && (*std::ptr::addr_of!(FN_REMOVE_SITE_LICENSES)).is_some()
             && (*std::ptr::addr_of!(FN_GROW)).is_some()
-            && ENGINE_WORK_ITEM_SITE.get().is_some();
+            && engine_thread_ready();
 
         common && (*std::ptr::addr_of!(FN_GET_PKG_INFO)).is_some()
     }
@@ -1009,7 +1072,7 @@ fn try_post_update() {
         || CUSER_PTR.load(Ordering::Acquire) == 0
         || CUSER_GENERATION.load(Ordering::Acquire) != generation
         || PKG0_PTR.load(Ordering::Acquire) == 0
-        || ENGINE_WORK_ITEM_SITE.get().is_none()
+        || !engine_thread_ready()
     {
         return;
     }
@@ -1061,21 +1124,7 @@ fn run_update_work_item(generation: u64) {
         complete_update_work_item(generation);
         return;
     }
-    let Some(captured) = super::steam_context::capture() else {
-        warn!(
-            generation,
-            "package: update work item has no current Steam context"
-        );
-        complete_update_work_item(generation);
-        return;
-    };
-    if captured.identity_generation != generation {
-        warn!(generation, "package: update work item context changed");
-        complete_update_work_item(generation);
-        return;
-    }
-
-    let result = super::steam_context::checked_call(captured, || {
+    let result = in_steam_context(generation, || {
         let _cuser_guard = CUSER_GUARD
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1145,6 +1194,41 @@ fn complete_update_work_item(generation: u64) {
 
 type WorkItemInvoker = unsafe extern "C" fn(*const c_void);
 
+/// Run `call` against the Steam context `generation` belongs to.
+#[cfg(unix)]
+fn in_steam_context<T>(generation: u64, call: impl FnOnce() -> T) -> Result<T, &'static str> {
+    let captured = super::steam_context::capture().ok_or("no current Steam context")?;
+    if captured.identity_generation != generation {
+        return Err("Steam context changed");
+    }
+    super::steam_context::checked_call(captured, call)
+}
+
+/// On Windows work runs inside `CUser::RunFrame` of the captured CUser (see
+/// [`run_frame_work`]), so that CUser is alive for the whole call, and each
+/// work item re-checks the identity and CUser generations. The Linux and macOS
+/// engine queue gives no such receiver, which is why they check the captured
+/// interface context. Package work does not use those interfaces, and the
+/// context is only captured once Steam calls `CUserInterface::Init` after
+/// logon, so requiring it here would only delay the first injection.
+#[cfg(windows)]
+fn in_steam_context<T>(_generation: u64, call: impl FnOnce() -> T) -> Result<T, &'static str> {
+    Ok(call())
+}
+
+/// Whether work can be handed to Steam's engine thread.
+fn engine_thread_ready() -> bool {
+    #[cfg(unix)]
+    {
+        ENGINE_WORK_ITEM_SITE.get().is_some()
+    }
+    #[cfg(windows)]
+    {
+        FRAME_HOOK_READY.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(unix)]
 fn post_engine_work_item(generation: u64, invoker: WorkItemInvoker) -> bool {
     let Some(site) = ENGINE_WORK_ITEM_SITE.get().copied() else {
         return false;
@@ -1154,15 +1238,46 @@ fn post_engine_work_item(generation: u64, invoker: WorkItemInvoker) -> bool {
     unsafe { post_engine_work_item_unchecked(site, generation, invoker) }
 }
 
-/// Steam's engine queue lock is a pthread mutex on Linux and macOS; the Windows
-/// lock has not been decoded, so the queue is not used there.
+/// Work waiting for the next `CUser::RunFrame` on Steam's engine thread.
 #[cfg(windows)]
-unsafe fn post_engine_work_item_unchecked(
-    _site: EngineWorkItemSite,
-    _generation: u64,
-    _invoker: WorkItemInvoker,
-) -> bool {
-    false
+static FRAME_WORK: Mutex<Vec<(u64, WorkItemInvoker)>> = Mutex::new(Vec::new());
+#[cfg(windows)]
+static FRAME_HOOK_READY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn set_frame_hook_ready() {
+    FRAME_HOOK_READY.store(true, Ordering::Release);
+}
+
+#[cfg(windows)]
+fn post_engine_work_item(generation: u64, invoker: WorkItemInvoker) -> bool {
+    if !FRAME_HOOK_READY.load(Ordering::Acquire) {
+        return false;
+    }
+    FRAME_WORK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((generation, invoker));
+    true
+}
+
+/// Run queued package work from `CUser::RunFrame` of `cuser`, before the frame
+/// itself. Work queued for another CUser waits.
+#[cfg(windows)]
+pub(crate) fn run_frame_work(cuser: *mut c_void) {
+    if cuser as usize != CUSER_PTR.load(Ordering::Acquire) {
+        return;
+    }
+    let work = std::mem::take(
+        &mut *FRAME_WORK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    for (generation, invoker) in work {
+        // SAFETY: the invoker reads the generation from the storage pointer,
+        // the same contract the Linux engine queue item provides.
+        unsafe { invoker((&generation as *const u64).cast()) };
+    }
 }
 
 #[cfg(unix)]
@@ -1451,13 +1566,7 @@ fn run_reclassify_work_item(generation: u64) {
     if generation != vapor_forge_features::identity::generation() {
         return;
     }
-    let Some(captured) = super::steam_context::capture() else {
-        return;
-    };
-    if captured.identity_generation != generation {
-        return;
-    }
-    let _ = super::steam_context::checked_call(captured, || {
+    let _ = in_steam_context(generation, || {
         let _cuser_guard = CUSER_GUARD
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());

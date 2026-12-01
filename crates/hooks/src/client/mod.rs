@@ -25,6 +25,8 @@ pub(crate) mod steam_context;
 pub(crate) mod steam_session;
 pub(crate) mod ticket;
 pub(crate) mod user;
+#[cfg(windows)]
+pub(crate) mod user_frame;
 pub(crate) mod user_stats;
 
 #[cfg(test)]
