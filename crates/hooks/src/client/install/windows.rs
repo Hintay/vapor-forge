@@ -7,30 +7,11 @@ use vapor_forge_hook_engine::detour::{self, PendingDetour};
 use vapor_forge_patterns::msvc_vtable::PeImage;
 use vapor_forge_patterns::win_targets::{self, WindowsTargets};
 
-use super::{CodeRegion, CODE_RANGE, STEAMCLIENT_CAPABILITIES};
+use super::{CodeRegion, CODE_RANGE};
 use crate::capability::Capability;
 use crate::hook_report::{log_hook_details, store_results, HookResult};
 
 const MODULE: &str = "steamclient64.dll";
-
-/// Capabilities whose hooks are located on Windows.
-const PORTED: &[Capability] = &[
-    Capability::CmInterception,
-    Capability::NativeResponseDelivery,
-    Capability::Ownership,
-    Capability::DepotInjection,
-    Capability::PackageInjection,
-    Capability::TicketOverrides,
-    Capability::SteamIdOverride,
-    Capability::CallbackEvents,
-    Capability::DlcOverrides,
-    Capability::CloudControl,
-    Capability::LegacyCdKeyControl,
-    Capability::ShaderCacheControl,
-    Capability::FamilyLockBypass,
-    Capability::CloudHttp,
-    Capability::LaunchEnvironment,
-];
 
 /// The whole mapped image of steamclient64.dll.
 fn mapped_steamclient() -> Option<(usize, &'static [u8])> {
@@ -680,12 +661,6 @@ pub(super) fn do_install() {
             (results[5].name, results[5].installed),
         ],
     );
-    for &capability in STEAMCLIENT_CAPABILITIES {
-        if !PORTED.contains(&capability) {
-            crate::capability::set(capability, false, "not located on Windows yet");
-        }
-    }
-
     results.extend(install_feature_hooks(&code, base, &targets, cm_ready));
 
     store_results(MODULE, &results);
