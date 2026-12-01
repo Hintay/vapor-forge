@@ -168,6 +168,19 @@ fn print_pe(
     );
     show("CUtlVector<u32>::GrowVector", rva(&targets.grow_vector_u32));
     show(
+        "GetAppOwnershipTicketExtendedData",
+        rva(&targets.ticket_ext_data),
+    );
+    show("BUpdateAppOwnershipTicket", rva(&targets.update_ticket));
+    show(
+        "GetEncryptedAppTicket",
+        rva(&targets.get_encrypted_app_ticket),
+    );
+    show(
+        "IsUserSubscribedAppInTicket",
+        rva(&targets.is_subscribed_in_ticket),
+    );
+    show(
         "LoadDepotDecryptionKey",
         targets.load_depot_key.as_ref().map(|(rva, calls)| {
             format!(

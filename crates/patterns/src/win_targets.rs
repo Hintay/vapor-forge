@@ -100,6 +100,14 @@ pub struct WindowsTargets {
     pub get_package_info: Result<u32, String>,
     /// `CUtlVector<uint32>::GrowVector`: grows the memory and the element count.
     pub grow_vector_u32: Result<u32, String>,
+    /// `CUser`'s `IClientUser` implementations of the ticket methods; each
+    /// receives the `IClientUser` subobject as `this`.
+    pub ticket_ext_data: Result<u32, String>,
+    pub update_ticket: Result<u32, String>,
+    pub get_encrypted_app_ticket: Result<u32, String>,
+    /// The ticket check behind `IClientUser::IsUserSubscribedAppInTicket`,
+    /// which takes the GameID the adapter builds for the calling pipe.
+    pub is_subscribed_in_ticket: Result<u32, String>,
 }
 
 pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
@@ -135,6 +143,10 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         mark_license_as_changed: context.mark_license_as_changed(),
         get_package_info: context.get_package_info(),
         grow_vector_u32: context.grow_vector_u32(),
+        ticket_ext_data: context.ticket_ext_data(),
+        update_ticket: context.user_method_reading("BUpdateAppOwnershipTicket", &[1, 2]),
+        get_encrypted_app_ticket: context.user_method_reading("GetEncryptedAppTicket", &[1, 2, 3]),
+        is_subscribed_in_ticket: context.is_subscribed_in_ticket(),
         check_app_ownership,
         build_depot_dependency,
     })
@@ -544,6 +556,107 @@ impl Context<'_, '_> {
             (Some(function), None) => Ok(function),
             (None, _) => Err("no 4-byte GrowVector instance".to_owned()),
             (Some(_), Some(_)) => Err("several 4-byte GrowVector instances".to_owned()),
+        }
+    }
+
+    /// `CUser`'s implementation of `IClientUser::method`, required to read the
+    /// given arguments.
+    fn user_method_reading(&self, method: &str, arguments: &[u8]) -> Result<u32, String> {
+        let (function, _) = self.implementation("CUser", "IClientUser", method)?;
+        let trace = self
+            .text
+            .trace(function)
+            .ok_or_else(|| format!("{method} is outside .text"))?;
+        if !arguments
+            .iter()
+            .all(|argument| trace.arguments_read.contains(argument))
+        {
+            return Err(format!("{method} does not take its arguments"));
+        }
+        Ok(function)
+    }
+
+    /// The ticket reader moves `this` back to the `CUser` object first.
+    fn ticket_ext_data(&self) -> Result<u32, String> {
+        const METHOD: &str = "GetAppOwnershipTicketExtendedData";
+        let (function, subobject) = self.implementation("CUser", "IClientUser", METHOD)?;
+        if !self.adjusts_this(function, subobject) {
+            return Err(format!("{METHOD} does not adjust this to CUser"));
+        }
+        // The AppID goes on to the ticket lookup in its register; the buffer
+        // and its size are read here.
+        self.user_method_reading(METHOD, &[2, 3])
+    }
+
+    /// `this` moved back from the `IClientUser` subobject to `CUser`, by
+    /// `add rcx, -offset` or `lea rcx, [reg - offset]`.
+    fn adjusts_this(&self, function: u32, subobject: u32) -> bool {
+        let negated = -i64::from(subobject);
+        self.text.decode(function, 0x100).iter().any(|instruction| {
+            let add = instruction.mnemonic() == Mnemonic::Add
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register() == Register::RCX
+                && matches!(
+                    instruction.op1_kind(),
+                    OpKind::Immediate32to64 | OpKind::Immediate8to64
+                )
+                && instruction.immediate(1) as i64 == negated;
+            let lea = instruction.mnemonic() == Mnemonic::Lea
+                && instruction.op0_register() == Register::RCX
+                && instruction.memory_displacement64() as i64 == negated;
+            add || lea
+        })
+    }
+
+    /// The adapter adds the GameID of the calling pipe and passes the SteamID
+    /// and AppID on to the ticket check, with `this` moved back to `CUser`.
+    fn is_subscribed_in_ticket(&self) -> Result<u32, String> {
+        const METHOD: &str = "IsUserSubscribedAppInTicket";
+        let (adapter, subobject) = self.implementation("CUser", "IClientUser", METHOD)?;
+        if !self.adjusts_this(adapter, subobject) {
+            return Err(format!("{METHOD} does not adjust this to CUser"));
+        }
+        // The prologue keeps the SteamID and AppID in callee-saved registers;
+        // the forwarding call restores them into rdx and r9.
+        let body = self.body(adapter, 0x200);
+        let kept = |source: Register| {
+            body.iter().take(16).find_map(|instruction| {
+                (instruction.mnemonic() == Mnemonic::Mov
+                    && instruction.op0_kind() == OpKind::Register
+                    && instruction.op1_kind() == OpKind::Register
+                    && instruction.op1_register() == source)
+                    .then(|| instruction.op0_register().full_register())
+            })
+        };
+        let (Some(steam_id), Some(app_id)) = (kept(Register::RDX), kept(Register::R8D)) else {
+            return Err(format!("{METHOD} does not keep its arguments"));
+        };
+        let restores = |window: &[Instruction], destination: Register, source: Register| {
+            window.iter().any(|instruction| {
+                instruction.mnemonic() == Mnemonic::Mov
+                    && instruction.op0_kind() == OpKind::Register
+                    && instruction.op0_register().full_register() == destination
+                    && instruction.op1_kind() == OpKind::Register
+                    && instruction.op1_register().full_register() == source
+            })
+        };
+        let mut targets: Vec<u32> = body
+            .iter()
+            .enumerate()
+            .filter(|(_, instruction)| {
+                instruction.flow_control() == FlowControl::Call
+                    && instruction.op0_kind() == OpKind::NearBranch64
+            })
+            .filter(|(index, _)| {
+                let window = &body[index.saturating_sub(8)..*index];
+                restores(window, Register::RDX, steam_id) && restores(window, Register::R9, app_id)
+            })
+            .map(|(_, instruction)| instruction.near_branch_target() as u32)
+            .collect();
+        targets.dedup();
+        match targets[..] {
+            [target] => Ok(target),
+            _ => Err(format!("{METHOD} forwards to {} functions", targets.len())),
         }
     }
 }
