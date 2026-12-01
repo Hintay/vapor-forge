@@ -167,6 +167,12 @@ pub unsafe fn swap_vtable_slot(
     Some(original)
 }
 
+#[cfg(target_os = "macos")]
+fn mapping_protection(address: usize, len: usize) -> Option<i32> {
+    crate::mach::region_protection(address, len)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn mapping_protection(address: usize, len: usize) -> Option<i32> {
     let end = address.checked_add(len)?;
     let maps = std::fs::read_to_string("/proc/self/maps").ok()?;

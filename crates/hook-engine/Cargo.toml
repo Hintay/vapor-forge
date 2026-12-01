@@ -6,8 +6,10 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-iced-x86.workspace = true
 libc.workspace = true
-retour.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
+iced-x86.workspace = true
+retour.workspace = true
