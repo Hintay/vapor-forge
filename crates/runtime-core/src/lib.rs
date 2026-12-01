@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod paths;
+
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::collections::{HashMap, HashSet};
 

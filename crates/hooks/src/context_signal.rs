@@ -9,7 +9,7 @@
 //! stream was running is never missed.
 
 use std::sync::{Condvar, Mutex};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -53,7 +53,7 @@ impl ContextChangeSignal {
     }
 
     /// Wait for a context change, or until a transport retry delay expires.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn wait_timeout_after(&self, previous: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut revision = self

@@ -33,6 +33,7 @@ const PKG_STATUS_AVAILABLE: u32 = 0;
 
 const MAX_MAPS_ENTRIES: usize = 4096;
 
+#[cfg(unix)]
 static WORK_ITEM_NAME: &[u8] = b"VaporPackageUpdate\0";
 
 // ---------------------------------------------------------------------------
@@ -1153,6 +1154,18 @@ fn post_engine_work_item(generation: u64, invoker: WorkItemInvoker) -> bool {
     unsafe { post_engine_work_item_unchecked(site, generation, invoker) }
 }
 
+/// Steam's engine queue lock is a pthread mutex on Linux and macOS; the Windows
+/// lock has not been decoded, so the queue is not used there.
+#[cfg(windows)]
+unsafe fn post_engine_work_item_unchecked(
+    _site: EngineWorkItemSite,
+    _generation: u64,
+    _invoker: WorkItemInvoker,
+) -> bool {
+    false
+}
+
+#[cfg(unix)]
 unsafe fn post_engine_work_item_unchecked(
     site: EngineWorkItemSite,
     generation: u64,
@@ -1194,6 +1207,7 @@ unsafe fn post_engine_work_item_unchecked(
     inserted
 }
 
+#[cfg(unix)]
 unsafe fn append_engine_work_item(
     site: EngineWorkItemSite,
     engine: *mut u8,
@@ -1261,7 +1275,7 @@ unsafe fn append_engine_work_item(
 ///
 /// # Safety
 /// `callable` must address the item's four writable callable words.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 unsafe fn write_queued_callable(callable: *mut u8, generation: u64, invoker: WorkItemInvoker) {
     let pointer_size = std::mem::size_of::<usize>();
     // SAFETY: the caller provides the item's callable words.
@@ -1475,7 +1489,7 @@ fn warn_once_unvalidated_cache() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 unsafe extern "C" fn package_update_manager(
     _destination: *mut c_void,
     _source: *const c_void,
@@ -1538,10 +1552,13 @@ pub(crate) unsafe fn capture_validated_pkg0(pkg_ptr: *mut u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use vapor_forge_steam_native_abi::{CUtlMemory, CUtlVector};
 
+    #[cfg(unix)]
     unsafe extern "C" fn no_queue_growth(_queue: *mut c_void, _count: i32) {}
 
+    #[cfg(unix)]
     fn queue_site(allocate: unsafe extern "C" fn(usize) -> *mut u8) -> EngineWorkItemSite {
         EngineWorkItemSite {
             engine_slot: 0,
@@ -1553,6 +1570,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn queue_item_uses_native_allocator_and_preserves_callable_storage() {
         static REQUESTED_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -1592,7 +1610,7 @@ mod tests {
                 item.cast::<usize>().read(),
                 WORK_ITEM_NAME.as_ptr() as usize
             );
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             {
                 assert_eq!(
                     item.add(pointer_size).cast::<u64>().read_unaligned(),
@@ -1627,6 +1645,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejected_queue_never_allocates_a_native_item() {
         static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);

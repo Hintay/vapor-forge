@@ -5,14 +5,22 @@
 // signals, and DLL injection results.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+#[cfg(unix)]
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tracing::{debug, info, warn};
-use vapor_forge_game_bridge::{self as proto, Message};
+#[cfg(unix)]
+use tracing::info;
+use tracing::{debug, warn};
+use vapor_forge_game_bridge as proto;
+#[cfg(unix)]
+use vapor_forge_game_bridge::Message;
 
 struct TokenEntry {
     app_id: u32,
@@ -25,14 +33,24 @@ struct TokenEntry {
 pub struct IpcServer {
     socket_path: String,
     tokens: Arc<Mutex<HashMap<[u8; proto::TOKEN_LEN], TokenEntry>>>,
+    #[cfg_attr(windows, allow(dead_code))]
     active_connections: Arc<AtomicUsize>,
 }
 
 const TOKEN_STARTUP_GRACE: Duration = Duration::from_secs(5 * 60);
 const MAX_SESSION_TOKENS: usize = 1024;
+#[cfg(unix)]
 const MAX_IPC_CONNECTIONS: usize = 128;
 
 impl IpcServer {
+    /// The helpers this server answers run inside Proton, so there is none to
+    /// serve on Windows.
+    #[cfg(windows)]
+    pub fn start() -> Option<Arc<Self>> {
+        None
+    }
+
+    #[cfg(unix)]
     pub fn start() -> Option<Arc<Self>> {
         let socket_path = proto::default_socket_path()?;
 
@@ -146,6 +164,7 @@ impl IpcServer {
         &self.socket_path
     }
 
+    #[cfg(unix)]
     fn accept_loop(&self, listener: UnixListener) {
         for stream in listener.incoming() {
             match stream {
@@ -192,10 +211,12 @@ fn update_session_tokens(
     });
 }
 
+#[cfg(unix)]
 struct ConnectionPermit {
     active: Arc<AtomicUsize>,
 }
 
+#[cfg(unix)]
 impl ConnectionPermit {
     fn acquire(active: Arc<AtomicUsize>) -> Option<Self> {
         active
@@ -207,6 +228,7 @@ impl ConnectionPermit {
     }
 }
 
+#[cfg(unix)]
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
         self.active.fetch_sub(1, Ordering::AcqRel);
@@ -219,6 +241,7 @@ impl Drop for IpcServer {
     }
 }
 
+#[cfg(unix)]
 fn handle_connection(
     mut stream: UnixStream,
     tokens: Arc<Mutex<HashMap<[u8; proto::TOKEN_LEN], TokenEntry>>>,
@@ -346,6 +369,7 @@ fn handle_connection(
 }
 
 /// Called when a vapor-forge-proton-inject helper detects Denuvo in a game process.
+#[cfg(unix)]
 fn on_denuvo_detected(app_id: u32) {
     let cfg = crate::client::install::config();
     if !cfg.ticket.auto_delegate {
@@ -404,6 +428,7 @@ mod tests {
         assert!(tokens.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn connection_permits_enforce_and_release_the_limit() {
         let active = Arc::new(AtomicUsize::new(MAX_IPC_CONNECTIONS - 1));

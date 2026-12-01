@@ -89,8 +89,7 @@ static PACKAGE_STATE: once_cell::sync::Lazy<vapor_forge_features::package::Packa
 
 pub(crate) static TICKET_CACHE: once_cell::sync::Lazy<vapor_forge_features::ticket::TicketCache> =
     once_cell::sync::Lazy::new(|| {
-        let cache_dir = std::env::var_os("HOME")
-            .map(|h| std::path::PathBuf::from(h).join(".config/vapor-forge/cache"));
+        let cache_dir = vapor_forge_core::paths::config_dir().map(|dir| dir.join("cache"));
         vapor_forge_features::ticket::TicketCache::new(cache_dir)
     });
 
@@ -212,37 +211,37 @@ pub(crate) fn package_state() -> &'static vapor_forge_features::package::Package
 
 /// Build the ordered list of Lua script directories:
 /// 1. {Steam}/config/lua/: Steam directory
-/// 2. ~/.config/vapor-forge/scripts/: user config directory
+/// 2. {vapor-forge config dir}/scripts/: user config directory
 /// 3. config.toml [scripting] paths: user-specified extra dirs (highest priority)
 pub(crate) fn build_script_dirs(config: &RuntimeConfig) -> Vec<String> {
     let steam_root = steam_install_root();
     if let Some(root) = &steam_root {
         debug!(path = %root.display(), "scripting: resolved Steam root");
     }
-    let home = std::env::var_os("HOME");
-    build_script_dirs_for(config, steam_root.as_deref(), home.as_deref())
+    let user_config_dir = vapor_forge_core::paths::config_dir();
+    build_script_dirs_for(config, steam_root.as_deref(), user_config_dir.as_deref())
 }
 
 fn build_script_dirs_for(
     config: &RuntimeConfig,
     steam_root: Option<&Path>,
-    home: Option<&std::ffi::OsStr>,
+    user_config_dir: Option<&Path>,
 ) -> Vec<String> {
     let mut dirs = Vec::new();
 
     // 1. Steam root config/lua
     if let Some(root) = steam_root {
-        dirs.push(root.join("config/lua").to_string_lossy().into_owned());
-    }
-
-    // 2. User config directory
-    if let Some(home) = home {
         dirs.push(
-            PathBuf::from(home)
-                .join(".config/vapor-forge/scripts")
+            root.join("config")
+                .join("lua")
                 .to_string_lossy()
                 .into_owned(),
         );
+    }
+
+    // 2. User config directory
+    if let Some(dir) = user_config_dir {
+        dirs.push(dir.join("scripts").to_string_lossy().into_owned());
     }
 
     // 3. Extra dirs from config. Highest priority; later dirs override earlier.
@@ -255,6 +254,17 @@ fn build_script_dirs_for(
     dirs
 }
 
+/// The Steam install directory: the directory holding `steam.exe`.
+#[cfg(windows)]
+pub(crate) fn steam_install_root() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    if !exe.file_name()?.eq_ignore_ascii_case("steam.exe") {
+        return None;
+    }
+    exe.parent().map(Path::to_path_buf)
+}
+
+#[cfg(not(windows))]
 pub(crate) fn steam_install_root() -> Option<PathBuf> {
     let current_exe = std::env::current_exe().ok();
     let compat_root = std::env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH").map(PathBuf::from);
@@ -266,6 +276,7 @@ pub(crate) fn steam_install_root() -> Option<PathBuf> {
     )
 }
 
+#[cfg(not(windows))]
 fn resolve_steam_install_root(
     current_exe: Option<&Path>,
     compat_root: Option<&Path>,
@@ -287,6 +298,7 @@ fn resolve_steam_install_root(
         })
 }
 
+#[cfg(not(windows))]
 fn steam_root_from_executable(executable: &Path) -> Option<PathBuf> {
     if executable.file_name()? != "steam" {
         return None;
@@ -308,6 +320,7 @@ fn steam_root_from_executable(executable: &Path) -> Option<PathBuf> {
     runtime_dir.parent().map(Path::to_path_buf)
 }
 
+#[cfg(not(windows))]
 fn canonical_steam_root(candidate: &Path) -> Option<PathBuf> {
     let root = candidate.canonicalize().ok()?;
     // The arm64 client may ship without the 32-bit runtime directory.
@@ -356,23 +369,22 @@ pub(crate) fn merge_script_apps(
     config
 }
 
-fn config_path_for_home(home: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
-    home.map(|home| {
-        std::path::Path::new(home)
-            .join(".config/vapor-forge")
-            .join(CONFIG_FILENAME)
-    })
+/// `config.toml` under `base`, the directory [`vapor_forge_core::paths::config_base`]
+/// resolves (the home directory on Unix, `%APPDATA%` on Windows).
+fn config_path_in(base: Option<&Path>) -> Option<std::path::PathBuf> {
+    base.map(|base| vapor_forge_core::paths::config_dir_in(base).join(CONFIG_FILENAME))
 }
 
 fn load_config() -> Result<(RuntimeConfig, std::path::PathBuf), String> {
-    load_config_for_home(std::env::var_os("HOME").as_deref())
+    load_config_in(vapor_forge_core::paths::config_base().as_deref())
 }
 
-fn load_config_for_home(
-    home: Option<&std::ffi::OsStr>,
-) -> Result<(RuntimeConfig, std::path::PathBuf), String> {
-    let Some(path) = config_path_for_home(home) else {
-        return Err("HOME is unavailable; configuration path cannot be resolved".to_owned());
+fn load_config_in(base: Option<&Path>) -> Result<(RuntimeConfig, std::path::PathBuf), String> {
+    let Some(path) = config_path_in(base) else {
+        return Err(
+            "the user configuration directory is unavailable; configuration path cannot be resolved"
+                .to_owned(),
+        );
     };
     if path.exists() {
         let config =
@@ -420,6 +432,7 @@ mod tests {
         ))
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn steam_root_is_inferred_from_the_running_steam_executable() {
         let executable = Path::new("/home/user/.steam/debian-installation/ubuntu12_32/steam");
@@ -434,6 +447,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn steam_root_falls_back_to_the_home_symlink() {
         let base = temp_dir("steam-root");
@@ -451,29 +465,29 @@ mod tests {
     }
 
     #[test]
-    fn runtime_config_path_is_canonical_for_the_home_directory() {
+    fn runtime_config_path_is_canonical_for_the_config_base() {
+        let base = Path::new("base");
         assert_eq!(
-            config_path_for_home(Some(std::ffi::OsStr::new("/home/user"))),
-            Some(PathBuf::from("/home/user/.config/vapor-forge/config.toml"))
+            config_path_in(Some(base)),
+            Some(vapor_forge_core::paths::config_dir_in(base).join("config.toml"))
         );
-        assert_eq!(config_path_for_home(None), None);
+        assert_eq!(config_path_in(None), None);
     }
 
     #[test]
-    fn missing_home_rejects_runtime_initialization() {
-        let error = load_config_for_home(None).unwrap_err();
-        assert!(error.contains("HOME is unavailable"));
+    fn missing_config_base_rejects_runtime_initialization() {
+        let error = load_config_in(None).unwrap_err();
+        assert!(error.contains("configuration directory is unavailable"));
     }
 
     #[test]
     fn invalid_existing_config_is_terminal() {
         let base = temp_dir("invalid-config");
-        let home = base.join("home");
-        let path = config_path_for_home(Some(home.as_os_str())).unwrap();
+        let path = config_path_in(Some(&base)).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "unknown_field = true\n").unwrap();
 
-        let error = load_config_for_home(Some(home.as_os_str())).unwrap_err();
+        let error = load_config_in(Some(&base)).unwrap_err();
 
         assert!(error.contains("unknown field"));
         fs::remove_dir_all(base).unwrap();
@@ -482,9 +496,8 @@ mod tests {
     #[test]
     fn absent_config_creates_and_loads_the_default_template() {
         let base = temp_dir("default-config");
-        let home = base.join("home");
 
-        let (config, path) = load_config_for_home(Some(home.as_os_str())).unwrap();
+        let (config, path) = load_config_in(Some(&base)).unwrap();
 
         assert!(path.is_file());
         assert!(config.apps.inject().is_empty());
@@ -499,22 +512,21 @@ mod tests {
     fn script_directories_exclude_undocumented_steam_paths() {
         let mut config = RuntimeConfig::default();
         config.scripting.paths.push("/explicit/scripts".into());
+        let steam = Path::new("steam");
+        let user = Path::new("user-config");
 
-        let dirs = build_script_dirs_for(
-            &config,
-            Some(Path::new("/steam")),
-            Some(std::ffi::OsStr::new("/home/user")),
-        );
+        let dirs = build_script_dirs_for(&config, Some(steam), Some(user));
 
-        assert_eq!(
-            dirs,
-            [
-                "/steam/config/lua",
-                "/home/user/.config/vapor-forge/scripts",
-                "/explicit/scripts",
-            ]
-        );
-        assert!(!dirs.iter().any(|path| path.ends_with("config/scripts")));
+        let expected = [
+            steam.join("config").join("lua"),
+            user.join("scripts"),
+            PathBuf::from("/explicit/scripts"),
+        ]
+        .map(|path| path.to_string_lossy().into_owned());
+        assert_eq!(dirs, expected);
+        assert!(!dirs
+            .iter()
+            .any(|path| Path::new(path).ends_with("config/scripts")));
     }
 
     #[test]

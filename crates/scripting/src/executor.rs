@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use tracing::{debug, info, warn};
 use vapor_forge_core::ScriptState;
 
@@ -122,12 +120,5 @@ pub fn execute_scripts_report_with_options(
 }
 
 fn expand_dir(dir: &str) -> std::path::PathBuf {
-    let path = Path::new(dir);
-    if !dir.starts_with('~') {
-        return path.to_path_buf();
-    }
-
-    std::env::var_os("HOME")
-        .map(|home| Path::new(&home).join(dir.trim_start_matches("~/")))
-        .unwrap_or_else(|| path.to_path_buf())
+    vapor_forge_core::paths::expand_home(dir)
 }

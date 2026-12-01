@@ -254,6 +254,7 @@ f7d85000-f7d90000 r--p 00000000 08:01 44 /tmp/steamclient.so\n";
         assert!(matches!(error, MemoryError::ElfUnsupportedTargetPath(_)));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn summarizes_target_named_elf_file_from_disk() {
         let source = std::env::current_exe().expect("test executable path should be available");

@@ -32,7 +32,7 @@ fn level_to_u8(level: &tracing::Level) -> u8 {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal tracing subscriber that writes to stderr via libc::write.
+// Minimal tracing subscriber that writes to stderr (a log file on Windows).
 // Safe for LD_AUDIT context (no complex allocations in the hot path).
 // ---------------------------------------------------------------------------
 
@@ -86,12 +86,7 @@ impl Subscriber for StderrSubscriber {
         event.record(&mut Visitor(&mut buf));
         buf.push('\n');
 
-        // Write to stderr via libc::write (safe for LD_AUDIT context)
-        // SAFETY: libc::write is called with a valid pointer and byte length from
-        // an immutable Rust slice. fd=2 is stderr; failures are intentionally ignored.
-        unsafe {
-            libc::write(2, buf.as_ptr() as *const _, buf.len());
-        }
+        write_stderr(buf.as_bytes());
     }
 
     fn enter(&self, _: &span::Id) {}
@@ -177,6 +172,7 @@ pub unsafe fn log_cstr(prefix: &str, value: *const c_char) {
     write_stderr(NEWLINE);
 }
 
+#[cfg(unix)]
 fn write_stderr(bytes: &[u8]) {
     if bytes.is_empty() {
         return;
@@ -186,6 +182,43 @@ fn write_stderr(bytes: &[u8]) {
     // immutable Rust slice. fd=2 is stderr; failures are intentionally ignored.
     unsafe {
         let _ = libc::write(2, bytes.as_ptr().cast(), bytes.len());
+    }
+}
+
+/// Steam on Windows has no console, so output goes to a log file:
+/// `VAPOR_FORGE_LOG` when set, else `%LOCALAPPDATA%\vapor-forge\vapor-forge.log`.
+#[cfg(windows)]
+fn write_stderr(bytes: &[u8]) {
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+
+    static LOG: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    if bytes.is_empty() {
+        return;
+    }
+    let log = LOG.get_or_init(|| {
+        let path = std::env::var_os("VAPOR_FORGE_LOG")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("LOCALAPPDATA").map(|dir| {
+                    std::path::PathBuf::from(dir)
+                        .join("vapor-forge")
+                        .join("vapor-forge.log")
+                })
+            })?;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(Mutex::new)
+    });
+    if let Some(file) = log {
+        let mut file = file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = file.write_all(bytes);
     }
 }
 

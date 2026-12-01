@@ -69,8 +69,7 @@ const MAX_QUEUED_INJECTIONS: usize = 64;
 const MAX_MAPS_ENTRIES: usize = 4096;
 
 fn current_pthread() -> usize {
-    // SAFETY: pthread_self has no preconditions and only reads the current tid.
-    unsafe { libc::pthread_self() as usize }
+    crate::platform::current_thread()
 }
 
 pub(crate) fn resolve_native_packet_functions(registry: &PatternRegistry, code: &CodeRegion) {

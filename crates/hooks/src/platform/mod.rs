@@ -10,9 +10,13 @@ use linux as imp;
 mod macos;
 #[cfg(target_os = "macos")]
 use macos as imp;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use self::windows as imp;
 
 use std::ffi::{c_void, CStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU32;
 
 /// Copy memory of this process at `address` into `out`, returning how many
@@ -42,6 +46,42 @@ pub(crate) fn wake_one(word: &'static AtomicU32) {
     imp::wake_one(word);
 }
 
+/// An identifier for the calling thread, stable for its lifetime.
+pub(crate) fn current_thread() -> usize {
+    #[cfg(unix)]
+    {
+        // SAFETY: pthread_self has no preconditions and only reads the current tid.
+        unsafe { libc::pthread_self() as usize }
+    }
+    #[cfg(windows)]
+    {
+        imp::current_thread()
+    }
+}
+
+/// Directory holding the vapor-forge module itself.
+pub(crate) fn own_library_dir() -> Option<PathBuf> {
+    let address = own_library_dir as *const () as *const c_void;
+    #[cfg(unix)]
+    {
+        // SAFETY: Dl_info is a plain C output structure initialized before dladdr.
+        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+        // SAFETY: address names code in this module and info is writable.
+        if unsafe { libc::dladdr(address, &mut info) } == 0 || info.dli_fname.is_null() {
+            return None;
+        }
+        // SAFETY: successful dladdr returned a non-null loader-owned C string.
+        let path = unsafe { CStr::from_ptr(info.dli_fname) };
+        Path::new(path.to_str().ok()?)
+            .parent()
+            .map(Path::to_path_buf)
+    }
+    #[cfg(windows)]
+    {
+        imp::own_library_dir(address)
+    }
+}
+
 /// A reference to a library that is already loaded; never loads one.
 pub(crate) struct LoadedModule(*mut c_void);
 
@@ -52,11 +92,19 @@ impl LoadedModule {
     }
 
     pub(crate) fn symbol(&self, name: &CStr) -> *mut c_void {
-        // SAFETY: self owns a live module reference and name is NUL-terminated.
-        unsafe { libc::dlsym(self.0, name.as_ptr()) }
+        #[cfg(unix)]
+        {
+            // SAFETY: self owns a live module reference and name is NUL-terminated.
+            unsafe { libc::dlsym(self.0, name.as_ptr()) }
+        }
+        #[cfg(windows)]
+        {
+            imp::symbol(self.0, name)
+        }
     }
 }
 
+#[cfg(unix)]
 impl Drop for LoadedModule {
     fn drop(&mut self) {
         // SAFETY: self.0 is a handle returned by the platform's dlopen.
@@ -102,5 +150,72 @@ impl DirWatcher {
     /// Return whatever is queued without blocking.
     pub(crate) fn drain(&mut self) -> std::io::Result<Vec<DirEvent>> {
         self.0.drain()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn read_memory_copies_from_this_process() {
+        let source = [1u8, 2, 3, 4];
+        let mut destination = [0u8; 4];
+        let read = super::read_memory(source.as_ptr() as usize, &mut destination);
+        assert_eq!(read, 4);
+        assert_eq!(destination, source);
+    }
+
+    #[test]
+    fn read_memory_rejects_null() {
+        let mut destination = [0u8; 4];
+        assert_eq!(super::read_memory(0, &mut destination), 0);
+    }
+
+    #[test]
+    fn wait_returns_when_the_word_changed() {
+        static WORD: AtomicU32 = AtomicU32::new(1);
+        WORD.store(2, Ordering::Release);
+        super::wait_on(&WORD, 1);
+        super::wake_one(&WORD);
+    }
+
+    #[test]
+    fn dir_watcher_reports_created_and_removed_files() {
+        let dir = std::env::temp_dir().join(format!("vf-dirwatch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut watcher = super::DirWatcher::new().unwrap();
+        let watch = watcher.add(&dir).unwrap();
+
+        let file = dir.join("a.lua");
+        std::fs::write(&file, b"x").unwrap();
+        let created = wait_for(&mut watcher, |event| !event.removed);
+        assert_eq!(created.watch, watch);
+        assert_eq!(created.name, "a.lua");
+
+        std::fs::remove_file(&file).unwrap();
+        let removed = wait_for(&mut watcher, |event| event.removed);
+        assert_eq!(removed.name, "a.lua");
+
+        watcher.remove(watch);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn wait_for(
+        watcher: &mut super::DirWatcher,
+        matches: impl Fn(&super::DirEvent) -> bool,
+    ) -> super::DirEvent {
+        loop {
+            let events = watcher.wait().unwrap();
+            if let Some(event) = events.into_iter().find(|event| matches(event)) {
+                return event;
+            }
+        }
+    }
+
+    #[test]
+    fn own_library_dir_exists() {
+        let dir = super::own_library_dir().expect("module directory");
+        assert!(dir.is_dir());
     }
 }

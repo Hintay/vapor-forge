@@ -322,24 +322,16 @@ pub fn pattern_cache_path(target: PatternTarget, module: &str) -> Option<PathBuf
     if !matches!(module, "steamclient" | "steamui") {
         return None;
     }
-    let home = std::env::var("HOME").ok()?;
-    Some(
-        std::path::Path::new(&home)
-            .join(".config/vapor-forge")
-            .join(active_pattern_file_name(target, module)),
-    )
+    vapor_forge_core::paths::config_dir()
+        .map(|dir| dir.join(active_pattern_file_name(target, module)))
 }
 
 pub fn pattern_candidate_path(target: PatternTarget, expanded_url: &str) -> Option<PathBuf> {
     if !expanded_url.starts_with("https://") {
         return None;
     }
-    let home = std::env::var("HOME").ok()?;
-    Some(
-        std::path::Path::new(&home)
-            .join(".config/vapor-forge")
-            .join(candidate_pattern_file_name(target, expanded_url)),
-    )
+    vapor_forge_core::paths::config_dir()
+        .map(|dir| dir.join(candidate_pattern_file_name(target, expanded_url)))
 }
 
 pub fn validate_and_promote_candidate(
@@ -584,6 +576,9 @@ fn publish_atomically(path: &std::path::Path, content: &[u8]) -> Result<(), Stri
             .map_err(|error| format!("temporary file sync failed: {error}"))?;
         std::fs::rename(&temporary, path)
             .map_err(|error| format!("cache publish failed: {error}"))?;
+        // NTFS journals the rename itself; Windows cannot open a directory
+        // as a file to flush it.
+        #[cfg(unix)]
         std::fs::File::open(parent)
             .and_then(|directory| directory.sync_all())
             .map_err(|error| format!("cache directory sync failed: {error}"))?;

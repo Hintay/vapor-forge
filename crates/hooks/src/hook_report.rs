@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use tracing::{debug, info};
 
 pub(crate) struct HookResult {
@@ -58,7 +58,7 @@ pub(crate) fn with_stored_results<R>(f: impl FnOnce(&[ModuleResults]) -> R) -> R
     f(&guard)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn clear_stored_results() {
     STORED_RESULTS
         .lock()
@@ -84,7 +84,7 @@ fn module_build_id(module_name: &str, _path: &str) -> Option<String> {
     Some(uuid.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn log_drift_summary(module_name: &str, hook_results: &[HookResult]) {
     let entries = match vapor_forge_memory::find_proc_self_maps_targets(
         crate::client::install::MAX_TARGET_MAPPINGS,
@@ -124,7 +124,7 @@ pub(crate) fn log_drift_summary(module_name: &str, hook_results: &[HookResult]) 
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn log_hook_details(module_name: &str, hook_results: &[HookResult]) {
     for r in hook_results {
         debug!(

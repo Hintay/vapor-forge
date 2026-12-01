@@ -1,0 +1,351 @@
+//! Windows implementations of [`super`].
+
+use core::ffi::{c_void, CStr};
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU32;
+
+use windows_sys::Win32::Foundation::HMODULE;
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleA, GetModuleHandleExW, GetProcAddress,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, WaitOnAddress, WakeByAddressSingle, INFINITE,
+};
+
+pub(super) fn read_memory(address: usize, destination: &mut [u8]) -> usize {
+    let mut read = 0usize;
+    // SAFETY: destination is writable for its full length; ReadProcessMemory
+    // validates the source range and reports failure instead of faulting.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const c_void,
+            destination.as_mut_ptr().cast(),
+            destination.len(),
+            &mut read,
+        )
+    };
+    if ok == 0 {
+        0
+    } else {
+        read
+    }
+}
+
+pub(super) fn wait_on(word: &'static AtomicU32, observed: u32) {
+    // SAFETY: both pointers are valid for 4 bytes for the duration of the call.
+    unsafe {
+        WaitOnAddress(
+            word.as_ptr().cast::<c_void>(),
+            (&observed as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>(),
+            INFINITE,
+        );
+    }
+}
+
+pub(super) fn wake_one(word: &'static AtomicU32) {
+    // SAFETY: waking an address with no waiter is allowed.
+    unsafe { WakeByAddressSingle(word.as_ptr().cast::<c_void>()) };
+}
+
+pub(super) fn current_thread() -> usize {
+    // SAFETY: GetCurrentThreadId has no preconditions.
+    unsafe { GetCurrentThreadId() as usize }
+}
+
+pub(super) fn own_library_dir(address: *const c_void) -> Option<PathBuf> {
+    let mut module: HMODULE = std::ptr::null_mut();
+    // SAFETY: address names code in this module; the handle is not referenced.
+    let found = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            address.cast(),
+            &mut module,
+        )
+    };
+    if found == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: buffer is writable for the length passed.
+    let len = unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) };
+    if len == 0 || len as usize >= buffer.len() {
+        return None;
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len as usize]));
+    path.parent().map(Path::to_path_buf)
+}
+
+/// Handle of an already-loaded module. `GetModuleHandleA` takes no reference,
+/// so there is nothing to release.
+pub(super) fn open_loaded(name: &CStr) -> *mut c_void {
+    // SAFETY: name is NUL-terminated; GetModuleHandleA never loads a module.
+    unsafe { GetModuleHandleA(name.as_ptr().cast()) }
+}
+
+pub(super) fn symbol(module: *mut c_void, name: &CStr) -> *mut c_void {
+    // SAFETY: module is a loaded module and name is NUL-terminated.
+    unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+        .map_or(std::ptr::null_mut(), |symbol| symbol as *mut c_void)
+}
+
+/// One worker thread per directory waits on an overlapped
+/// `ReadDirectoryChangesW` and forwards entries through a channel.
+/// [`DirWatcher::add`] returns only after the first read is armed, so changes
+/// made right after it returns are never missed.
+pub(super) struct DirWatcher {
+    sender: std::sync::mpsc::Sender<super::DirEvent>,
+    receiver: std::sync::mpsc::Receiver<super::DirEvent>,
+    watches: std::collections::HashMap<super::WatchId, DirWatch>,
+    paths: std::collections::HashMap<PathBuf, super::WatchId>,
+    next_id: super::WatchId,
+}
+
+struct DirWatch {
+    /// Directory handle, as an integer so it can cross into the worker thread.
+    handle: usize,
+    path: PathBuf,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// State one pending read needs; it stays at a fixed heap address while the
+/// kernel owns it.
+struct PendingRead {
+    overlapped: windows_sys::Win32::System::IO::OVERLAPPED,
+    /// DWORD-aligned, as `ReadDirectoryChangesW` requires.
+    buffer: [u32; 16 * 1024],
+}
+
+const NOTIFY_FILTER: u32 = windows_sys::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE_FILE_NAME
+    | windows_sys::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE_DIR_NAME
+    | windows_sys::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE_LAST_WRITE
+    | windows_sys::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE_SIZE;
+
+impl DirWatcher {
+    pub(super) fn new() -> std::io::Result<Self> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        Ok(Self {
+            sender,
+            receiver,
+            watches: std::collections::HashMap::new(),
+            paths: std::collections::HashMap::new(),
+            next_id: 1,
+        })
+    }
+
+    pub(super) fn add(&mut self, dir: &Path) -> std::io::Result<super::WatchId> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+
+        if let Some(&id) = self.paths.get(dir) {
+            return Ok(id);
+        }
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: wide is NUL-terminated; the returned handle is owned below.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_LIST_DIRECTORY | GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let raw = handle as usize;
+        let id = self.next_id;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let sender = self.sender.clone();
+        let (armed_tx, armed_rx) = std::sync::mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new()
+            .name("vf-dir-watch".into())
+            .spawn(move || watch_directory(raw, id, sender, worker_stop, armed_tx));
+        if let Err(error) = spawned {
+            // SAFETY: no read was issued, so nothing else refers to the handle.
+            unsafe { CloseHandle(handle) };
+            return Err(error);
+        }
+        // The worker closes the handle itself when arming fails.
+        armed_rx
+            .recv()
+            .map_err(|_| std::io::Error::other("directory watcher thread exited"))??;
+        self.next_id += 1;
+        self.watches.insert(
+            id,
+            DirWatch {
+                handle: raw,
+                path: dir.to_path_buf(),
+                stop,
+            },
+        );
+        self.paths.insert(dir.to_path_buf(), id);
+        Ok(id)
+    }
+
+    pub(super) fn remove(&mut self, watch: super::WatchId) {
+        use windows_sys::Win32::System::IO::CancelIoEx;
+        let Some(entry) = self.watches.remove(&watch) else {
+            return;
+        };
+        self.paths.remove(&entry.path);
+        entry.stop.store(true, std::sync::atomic::Ordering::Release);
+        // SAFETY: the handle stays open until the worker closes it; cancelling
+        // its pending read only makes that read complete.
+        unsafe { CancelIoEx(entry.handle as _, std::ptr::null()) };
+    }
+
+    pub(super) fn wait(&mut self) -> std::io::Result<Vec<super::DirEvent>> {
+        let first = self
+            .receiver
+            .recv()
+            .map_err(|_| std::io::Error::other("directory watcher stopped"))?;
+        let mut events = vec![first];
+        events.extend(self.receiver.try_iter());
+        Ok(events)
+    }
+
+    pub(super) fn drain(&mut self) -> std::io::Result<Vec<super::DirEvent>> {
+        Ok(self.receiver.try_iter().collect())
+    }
+}
+
+impl Drop for DirWatcher {
+    fn drop(&mut self) {
+        let ids: Vec<_> = self.watches.keys().copied().collect();
+        for id in ids {
+            self.remove(id);
+        }
+    }
+}
+
+/// Start an overlapped directory read into `pending`.
+///
+/// # Safety
+/// `handle` must be an open directory handle opened with
+/// `FILE_FLAG_OVERLAPPED`, and `pending` must stay allocated and untouched
+/// until the read completes.
+unsafe fn issue_read(handle: usize, pending: &mut PendingRead) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::ReadDirectoryChangesW;
+    // SAFETY: OVERLAPPED is plain data; all-zero is its documented initial state.
+    pending.overlapped = unsafe { std::mem::zeroed() };
+    // SAFETY: guaranteed by the caller; the byte length matches the buffer.
+    let ok = unsafe {
+        ReadDirectoryChangesW(
+            handle as _,
+            pending.buffer.as_mut_ptr().cast(),
+            std::mem::size_of_val(&pending.buffer) as u32,
+            0,
+            NOTIFY_FILTER,
+            std::ptr::null_mut(),
+            &mut pending.overlapped,
+            None,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn watch_directory(
+    handle: usize,
+    watch: super::WatchId,
+    sender: std::sync::mpsc::Sender<super::DirEvent>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    armed: std::sync::mpsc::SyncSender<std::io::Result<()>>,
+) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::IO::GetOverlappedResult;
+
+    // SAFETY: OVERLAPPED and the buffer are plain data; all-zero is valid.
+    let mut pending: Box<PendingRead> = unsafe { Box::new(std::mem::zeroed()) };
+    // SAFETY: handle is the open directory handle and pending outlives the read.
+    let first = unsafe { issue_read(handle, &mut pending) };
+    let failed = first.is_err();
+    let _ = armed.send(first);
+    if failed {
+        // SAFETY: no read is outstanding and the worker owns the handle.
+        unsafe { CloseHandle(handle as _) };
+        return;
+    }
+
+    loop {
+        let mut returned = 0u32;
+        // SAFETY: the read on handle targets pending, which this thread owns;
+        // waiting (bWait = TRUE) returns once the kernel is done with it.
+        let ok = unsafe { GetOverlappedResult(handle as _, &pending.overlapped, &mut returned, 1) };
+        if ok == 0 || stop.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        let bytes = (returned as usize).min(std::mem::size_of_val(&pending.buffer));
+        let events = parse_notifications(&pending.buffer, bytes, watch);
+        // Re-arm before forwarding so changes made in reaction to these events
+        // are captured.
+        // SAFETY: handle is open and pending is owned by this thread.
+        let rearmed = unsafe { issue_read(handle, &mut pending) }.is_ok();
+        if events.into_iter().any(|event| sender.send(event).is_err()) || !rearmed {
+            if rearmed {
+                use windows_sys::Win32::System::IO::CancelIoEx;
+                // SAFETY: cancel the read just issued and wait for it to finish
+                // before pending is dropped.
+                unsafe {
+                    CancelIoEx(handle as _, std::ptr::null());
+                    GetOverlappedResult(handle as _, &pending.overlapped, &mut returned, 1);
+                }
+            }
+            break;
+        }
+    }
+    // SAFETY: no read is outstanding and the worker is the last owner.
+    unsafe { CloseHandle(handle as _) };
+}
+
+fn parse_notifications(
+    buffer: &[u32],
+    bytes: usize,
+    watch: super::WatchId,
+) -> Vec<super::DirEvent> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_OLD_NAME, FILE_NOTIFY_INFORMATION,
+    };
+    let base = buffer.as_ptr().cast::<u8>();
+    let mut events = Vec::new();
+    let mut offset = 0usize;
+    while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= bytes {
+        // SAFETY: offset stays inside the filled, DWORD-aligned buffer and the
+        // record header fits before the end checked above.
+        let record = unsafe { &*base.add(offset).cast::<FILE_NOTIFY_INFORMATION>() };
+        let name_len = record.FileNameLength as usize / 2;
+        let name_start = offset + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+        if name_start + name_len * 2 > bytes {
+            break;
+        }
+        // SAFETY: the name lies inside the filled buffer (checked above).
+        let name =
+            unsafe { std::slice::from_raw_parts(base.add(name_start).cast::<u16>(), name_len) };
+        events.push(super::DirEvent {
+            watch,
+            name: std::ffi::OsString::from_wide(name),
+            removed: record.Action == FILE_ACTION_REMOVED
+                || record.Action == FILE_ACTION_RENAMED_OLD_NAME,
+        });
+        if record.NextEntryOffset == 0 {
+            break;
+        }
+        offset += record.NextEntryOffset as usize;
+    }
+    events
+}

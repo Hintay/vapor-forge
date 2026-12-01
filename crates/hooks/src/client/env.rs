@@ -563,21 +563,9 @@ pub(crate) fn resolve_helper_path(configured: &str) -> Option<String> {
     None
 }
 
-/// Get the directory containing our own .so via dladdr.
+/// Get the directory containing the vapor-forge module.
 pub(crate) fn own_library_dir() -> Option<String> {
-    // SAFETY: Dl_info is a plain C output structure initialized before dladdr.
-    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
-    let self_addr = own_library_dir as *const () as *mut libc::c_void;
-    // SAFETY: self_addr names a function in this module and info is writable.
-    if unsafe { libc::dladdr(self_addr, &mut info) } == 0 || info.dli_fname.is_null() {
-        return None;
-    }
-    // SAFETY: successful dladdr returned a non-null loader-owned C string.
-    let path = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
-    let path_str = path.to_str().ok()?;
-    std::path::Path::new(path_str)
-        .parent()
-        .map(|p| p.to_string_lossy().into_owned())
+    crate::platform::own_library_dir().map(|dir| dir.to_string_lossy().into_owned())
 }
 
 pub(crate) fn resolve_set_env_string(registry: &PatternRegistry, code: &CodeRegion) {

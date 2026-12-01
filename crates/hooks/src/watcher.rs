@@ -73,10 +73,10 @@ fn watch_loop(
         let mut lua_changes: HashMap<PathBuf, LuaChange> = HashMap::new();
         let mut lua_order: Vec<PathBuf> = Vec::new();
         let mut script_dirs_changed = false;
-        for event in events {
+        for event in &events {
             classify_event(
                 &watches,
-                &event,
+                event,
                 &mut config_changed,
                 &mut lua_changes,
                 &mut lua_order,
@@ -328,12 +328,7 @@ fn add_watch(watcher: &mut DirWatcher, watches: &mut WatchSet, path: &Path) -> O
 }
 
 fn expand_dir(dir: &str) -> PathBuf {
-    if let Some(rest) = dir.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(dir)
+    vapor_forge_core::paths::expand_home(dir)
 }
 
 fn reload_config(path: &Path, publish: impl FnOnce(RuntimeConfig)) -> bool {
@@ -484,7 +479,6 @@ mod tests {
                 &mut script_dirs_changed,
             );
         }
-
         (config_changed, !lua_changes.is_empty(), script_dirs_changed)
     }
 

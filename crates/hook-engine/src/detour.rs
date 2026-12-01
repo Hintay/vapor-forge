@@ -78,7 +78,7 @@ pub unsafe fn create_detour<F: HookFn>(
 /// Called after a loader-consistent install pass. A future create_detour call
 /// will reopen these pages before asking retour to allocate again.
 pub fn restore_trampoline_pages_rx() {
-    set_trampoline_pages_protection(libc::PROT_READ | libc::PROT_EXEC, "RX");
+    set_trampoline_pages_protection(false, "RX");
 }
 
 /// Store a pending detour into its process-lifetime slot and finalize it.
@@ -110,10 +110,10 @@ pub unsafe fn store_and_finalize<F: HookFn>(
 }
 
 fn ensure_trampoline_pages_writable() {
-    set_trampoline_pages_protection(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC, "RWX");
+    set_trampoline_pages_protection(true, "RWX");
 }
 
-fn set_trampoline_pages_protection(protection: i32, label: &str) {
+fn set_trampoline_pages_protection(writable: bool, label: &str) {
     let Ok(pages) = TRAMPOLINE_PAGES.lock() else {
         return;
     };
@@ -124,9 +124,15 @@ fn set_trampoline_pages_protection(protection: i32, label: &str) {
     let mut failures = 0usize;
     for &page_start in pages.iter() {
         // SAFETY: page_start values are page-aligned trampoline pages that
-        // were previously accepted by mprotect during PIC repair.
-        let rc = unsafe { libc::mprotect(page_start as *mut libc::c_void, page_size, protection) };
-        if rc != 0 {
+        // were previously accepted by the page protection call during PIC repair.
+        let ok = unsafe {
+            if writable {
+                crate::os_mem::set_rwx(page_start, page_size)
+            } else {
+                crate::os_mem::set_rx(page_start, page_size)
+            }
+        };
+        if !ok {
             failures += 1;
         }
     }
@@ -234,13 +240,8 @@ fn repair_pic_thunk(tramp_addr: usize, callee_addr: usize, original_prologue: &[
     unsafe {
         let page_size = page_size();
         let page_start = trampoline_page_start(tramp_addr);
-        if libc::mprotect(
-            page_start as *mut libc::c_void,
-            page_size,
-            libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-        ) != 0
-        {
-            error!("PIC thunk repair: mprotect(RWX) failed");
+        if !crate::os_mem::set_rwx(page_start, page_size) {
+            error!("PIC thunk repair: making the trampoline page RWX failed");
             return;
         }
         let patch_ptr = (tramp_addr + offset) as *mut u8;
@@ -312,8 +313,7 @@ fn trampoline_page_start(addr: usize) -> usize {
 }
 
 fn page_size() -> usize {
-    // SAFETY: sysconf is thread-safe and does not retain pointers.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+    crate::os_mem::page_size()
 }
 
 #[cfg(test)]

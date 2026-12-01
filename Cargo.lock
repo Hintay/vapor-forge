@@ -1387,6 +1387,7 @@ dependencies = [
  "retour",
  "thiserror",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1422,6 +1423,7 @@ dependencies = [
  "vapor-forge-steam-native-abi",
  "vapor-forge-steam-protocol",
  "vapor-forge-sync-journal",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1516,6 +1518,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "vapor-forge-cloud-core",
+ "vapor-forge-core",
 ]
 
 [[package]]

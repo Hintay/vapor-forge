@@ -17,6 +17,8 @@ use vapor_forge_features::playtime::{PlaytimeGame, PlaytimeSnapshot};
 const TIER0_SONAME: &CStr = c"libtier0_s.so";
 #[cfg(target_os = "macos")]
 const TIER0_SONAME: &CStr = c"libtier0_s.dylib";
+#[cfg(windows)]
+const TIER0_SONAME: &CStr = c"tier0_s64.dll";
 const CREATE_SIMPLE_THREAD: &CStr = c"_ZN16SteamThreadTools18CreateSimpleThreadEPFjPvES0_Pjj";
 const RELEASE_THREAD_HANDLE: &CStr = c"ReleaseThreadHandle";
 const THREAD_SET_DEBUG_NAME: &CStr = c"ThreadSetDebugName";

@@ -569,9 +569,6 @@ impl ProcessValue for usize {}
 impl ProcessValue for [usize; 2] {}
 
 fn read_process_value<T: ProcessValue>(address: usize) -> Option<T> {
-    if address == 0 {
-        return None;
-    }
     let mut value = MaybeUninit::<T>::uninit();
     // SAFETY: the storage is exactly size_of::<T>() bytes and only written.
     let bytes = unsafe {

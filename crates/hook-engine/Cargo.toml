@@ -6,10 +6,15 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-libc.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
 iced-x86.workspace = true
 retour.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Memory", "Win32_System_SystemInformation"] }

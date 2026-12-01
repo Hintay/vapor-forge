@@ -213,14 +213,14 @@ fn queue_toast_fields(args: &str) -> Result<String, String> {
     ))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn request_target_pump(target: DebugTarget) {
     if target == DebugTarget::SteamUi {
         crate::ui::toast_bridge::request_pump();
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn request_target_pump(_target: DebugTarget) {}
 
 // ---------------------------------------------------------------------------
@@ -284,9 +284,9 @@ fn dump_response(target: DebugTarget, json_mode: bool) -> String {
 // ---------------------------------------------------------------------------
 
 fn config_response(json_mode: bool) -> String {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let cfg = crate::client::install::config();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let cfg = vapor_forge_config::RuntimeConfig::default();
 
     let inject_ids: Vec<u32> = cfg.apps.inject().iter().map(|a| a.id.0).collect();
@@ -440,17 +440,17 @@ fn hooks_response(json_mode: bool) -> String {
 // ---------------------------------------------------------------------------
 
 fn apps_response(json_mode: bool) -> String {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let cfg = crate::client::install::config();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let cfg = vapor_forge_config::RuntimeConfig::default();
 
     let injected_into_pkg0 = |app_id| {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             crate::client::install::package_state().is_injected_into_pkg0(app_id)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = app_id;
             false
@@ -524,19 +524,19 @@ fn ownership_label(state: vapor_forge_features::apps::OwnershipState) -> &'stati
 // ---------------------------------------------------------------------------
 
 fn stats_response(target: DebugTarget, args: &str, json_mode: bool) -> String {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         stats_response_linux(target, args, json_mode)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = (target, args, json_mode);
         "err stats is only available in the steamclient process on Linux".to_owned()
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn stats_response_linux(target: DebugTarget, args: &str, json_mode: bool) -> String {
     if target != DebugTarget::SteamClient {
         return "err stats is a steamclient command".to_owned();
@@ -630,31 +630,31 @@ fn stats_response_linux(target: DebugTarget, args: &str, json_mode: bool) -> Str
 // ---------------------------------------------------------------------------
 
 fn pkg0_response(json_mode: bool) -> String {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let pkg0_captured = crate::client::package::pkg0_captured();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let pkg0_captured = false;
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let cuser_captured = crate::client::package::cuser_captured();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let cuser_captured = false;
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let pkg_state = crate::client::install::package_state();
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let active = pkg_state.is_active();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let active = false;
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let injected_count = pkg_state.injected_count();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let injected_count = 0;
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let cfg = crate::client::install::config();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let cfg = vapor_forge_config::RuntimeConfig::default();
     let inject_count = cfg.apps.inject().len();
 
@@ -1080,7 +1080,7 @@ fn log_response(level: &str, json_mode: bool) -> String {
 /// packet, once dispatch context is captured, is replayed through the production
 /// injection path; the result appears in the logs (native-inject: ...).
 fn native_inject_response(json_mode: bool) -> String {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let ready = crate::client::network::arm_native_inject_selftest();
         if json_mode {
@@ -1089,7 +1089,7 @@ fn native_inject_response(json_mode: bool) -> String {
             format!("ok armed native-inject self-test (dispatch_ready={ready}); replays next inbound packet, see logs")
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = json_mode;
         "err native-inject is only available in the steamclient process".to_owned()
@@ -1100,7 +1100,7 @@ fn native_inject_response(json_mode: bool) -> String {
 /// from a freshly spawned thread (no RecvPkt), to check that AddWorkItem
 /// delivers while the CM connection is idle.
 fn native_inject_self_response(json_mode: bool) -> String {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let detail = crate::client::network::spawn_own_thread_dispatch_test();
         if json_mode {
@@ -1110,7 +1110,7 @@ fn native_inject_self_response(json_mode: bool) -> String {
             detail
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = json_mode;
         "err native-inject-self is only available in the steamclient process".to_owned()

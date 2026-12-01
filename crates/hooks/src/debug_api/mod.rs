@@ -4,7 +4,7 @@ mod command;
 mod server;
 mod toast_args;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 const DEFAULT_TOAST_BODY: &str = "Debug API toast";

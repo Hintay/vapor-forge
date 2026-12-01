@@ -20,6 +20,7 @@ mod linux_vm;
 #[cfg(target_os = "macos")]
 mod mach;
 pub mod original;
+pub mod os_mem;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub(crate) mod pic_thunk;
 pub mod plan;
