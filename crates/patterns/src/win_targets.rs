@@ -972,8 +972,6 @@ impl Context<'_, '_> {
         Ok(target)
     }
 
-    /// `GetSubscribedApps` looks every license up through `GetPackageInfo`, a
-    /// tree lookup that allocates the entry when it is missing.
     /// `RemoveSiteLicenses` marks each site license (payment method 0x50 at
     /// +0x14 of a license entry) as changed, then ends with
     /// `RebuildLicensesCache(this); SendLicenseUpdates(this); return true`.
@@ -1023,6 +1021,8 @@ impl Context<'_, '_> {
         })
     }
 
+    /// `GetSubscribedApps` looks every license up through `GetPackageInfo`, a
+    /// tree lookup that allocates the entry when it is missing.
     fn get_package_info(&self, subscribed: u32) -> Result<u32, String> {
         let mut targets: Vec<u32> = self
             .body(subscribed, 0x600)

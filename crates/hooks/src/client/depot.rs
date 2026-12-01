@@ -244,8 +244,6 @@ unsafe fn write_key(out: *mut c_void, calls: &KeyBufferCalls, key: &[u8; DEPOT_K
     true
 }
 
-/// Decode the loader's buffer calls; without them the key cannot be served,
-/// so the caller does not install the hook.
 /// Record the loader's buffer helpers, located by the Windows target resolver.
 #[cfg(windows)]
 pub(crate) fn set_key_buffer_calls(
@@ -259,6 +257,8 @@ pub(crate) fn set_key_buffer_calls(
     KEY_BUFFER_CALLS.set(calls).is_ok()
 }
 
+/// Decode the loader's buffer calls; without them the key cannot be served,
+/// so the caller does not install the hook.
 pub(crate) fn resolve_key_buffer_calls(code: &CodeRegion, loader: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
     let decoded =
