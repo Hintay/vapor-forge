@@ -10,6 +10,7 @@ use vapor_forge_patterns::registry::PatternRegistry;
 use vapor_forge_patterns::work_item_site::WorkItemSite;
 use vapor_forge_steam_native_abi::cnet_packet;
 
+#[cfg(not(windows))]
 use super::cxx_rtti::{CxxVtable, TypeInfo};
 use crate::netpacket::SendFrameDecision;
 use crate::pattern_resolver::CodeRegion;
@@ -158,6 +159,26 @@ fn decode_packet_layout(code: &CodeRegion, init: usize) -> Option<cnet_packet::L
         ),
     }
     layout
+}
+
+/// Publish the CNetPacket functions and the work-item post decoded from
+/// steamclient64.dll; `site` already holds absolute addresses.
+#[cfg(windows)]
+pub(crate) fn set_native_functions(alloc: usize, init: usize, release: usize, site: WorkItemSite) {
+    info!(
+        packet_alloc = format_args!("{alloc:#x}"),
+        packet_init = format_args!("{init:#x}"),
+        packet_release = format_args!("{release:#x}"),
+        add_work_item = format_args!("{:#x}", site.add_work_item),
+        pool_slot = format_args!("{:#x}", site.pool_slot),
+        item_size = site.item_size,
+        "native-packet: Steam CNetPacket and work-item functions located"
+    );
+    PACKET_ALLOC_ADDR.store(alloc, Ordering::Release);
+    PACKET_INIT_ADDR.store(init, Ordering::Release);
+    PACKET_RELEASE_ADDR.store(release, Ordering::Release);
+    ADD_WORK_ITEM_ADDR.store(site.add_work_item, Ordering::Release);
+    let _ = WORK_ITEM_SITE.set(site);
 }
 
 /// Record the packet field offsets decoded from this build's `CNetPacket::Init`.
@@ -435,6 +456,7 @@ pub(crate) unsafe extern "C" fn hk_recv_pkt(this: *mut c_void, packet: *mut c_vo
 // Work-item vtable. `#[repr(C)]` of 9 function pointers auto-scales to the
 // per-arch slot spacing (4-byte on i386, 8-byte on x64); the execute callback is
 // slot index 6 (i386 vtable+0x18, x64 vtable+0x30) either way.
+#[cfg(not(windows))]
 #[repr(C)]
 struct NativeProbeWorkItemVtable {
     destroy: unsafe extern "C" fn(*mut c_void),
@@ -446,6 +468,22 @@ struct NativeProbeWorkItemVtable {
     execute: unsafe extern "C" fn(*mut c_void) -> bool,
     slot_7: unsafe extern "C" fn(*mut c_void),
     slot_8: unsafe extern "C" fn(*mut c_void) -> bool,
+}
+
+// MSVC work-item vtable: one scalar deleting destructor replaces Itanium's
+// two, so every later slot is one lower and the completion is slot 5.
+#[cfg(windows)]
+#[repr(C)]
+struct NativeProbeWorkItemVtable {
+    scalar_deleting_destroy: unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void,
+    pre_destroy: unsafe extern "C" fn(*mut c_void) -> bool,
+    work_item_name: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    thread_process_name: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    thread_process: unsafe extern "C" fn(*mut c_void) -> bool,
+    /// `DispatchCompletedWorkItem(this, job_manager)`.
+    execute: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool,
+    slot_6: unsafe extern "C" fn(*mut c_void),
+    slot_7: unsafe extern "C" fn(*mut c_void) -> bool,
 }
 
 fn original_recv_pkt_probe() -> Option<RecvPktFn> {
@@ -1124,8 +1162,27 @@ fn schedule_injection_drain() {
     }
 }
 
+#[cfg(not(windows))]
 static NATIVE_INJECT_TYPE: TypeInfo = TypeInfo::new(c"N10VaporForge23NativeInjectionWorkItemE");
 
+#[cfg(windows)]
+static NATIVE_INJECT_VTABLE: super::cxx_rtti::msvc::Vtable<NativeProbeWorkItemVtable, 41> =
+    super::cxx_rtti::msvc::Vtable::new(
+        &NATIVE_INJECT_VTABLE,
+        b".?AVNativeInjectionWorkItem@VaporForge@@\0",
+        NativeProbeWorkItemVtable {
+            scalar_deleting_destroy: native_inject_scalar_deleting_destroy,
+            pre_destroy: native_inject_true,
+            work_item_name: native_inject_work_item_name,
+            thread_process_name: native_inject_thread_process_name,
+            thread_process: native_inject_true,
+            execute: native_inject_dispatch_completed,
+            slot_6: native_inject_noop,
+            slot_7: native_inject_true,
+        },
+    );
+
+#[cfg(not(windows))]
 static NATIVE_INJECT_VTABLE: CxxVtable<NativeProbeWorkItemVtable> = CxxVtable::new(
     &NATIVE_INJECT_TYPE,
     NativeProbeWorkItemVtable {
@@ -1246,6 +1303,28 @@ unsafe extern "C" fn native_inject_work_item_name(_item: *mut c_void) -> *const 
 
 unsafe extern "C" fn native_inject_thread_process_name(_item: *mut c_void) -> *const c_char {
     NATIVE_INJECT_THREAD_PROCESS_NAME.as_ptr().cast()
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn native_inject_scalar_deleting_destroy(
+    item: *mut c_void,
+    flags: u32,
+) -> *mut c_void {
+    if flags & 1 != 0 {
+        // SAFETY: bit 0 asks the destructor to free the object, and this
+        // slot is the ownership terminal for our allocation.
+        unsafe { native_inject_deleting_destroy(item) };
+    }
+    item
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn native_inject_dispatch_completed(
+    item: *mut c_void,
+    _job_manager: *mut c_void,
+) -> bool {
+    // SAFETY: Steam invokes this slot only for an item allocated above.
+    unsafe { native_inject_execute(item) }
 }
 
 unsafe extern "C" fn native_inject_deleting_destroy(item: *mut c_void) {

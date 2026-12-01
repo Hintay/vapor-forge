@@ -7,19 +7,23 @@
 //! pointer and the word before that is offset-to-top. A bare function-pointer
 //! table would hand Steam whatever memory precedes it.
 
+#[cfg(not(windows))]
 use core::ffi::{c_char, c_void, CStr};
 
 /// The part of `std::type_info` Steam reads: the name pointer after the
 /// type_info's own vtable pointer. Nothing calls through that vtable pointer.
+#[cfg(not(windows))]
 #[repr(C)]
 pub(crate) struct TypeInfo {
     vtable: *const c_void,
     name: *const c_char,
 }
 
+#[cfg(not(windows))]
 // SAFETY: both fields point to immutable process-lifetime data.
 unsafe impl Sync for TypeInfo {}
 
+#[cfg(not(windows))]
 impl TypeInfo {
     /// `name` is an Itanium-mangled type name without a leading `*`.
     pub(crate) const fn new(name: &'static CStr) -> Self {
@@ -38,6 +42,7 @@ impl TypeInfo {
 
 /// A primary vtable: offset-to-top, the type_info pointer, then the virtual
 /// functions. Objects store [`CxxVtable::address_point`].
+#[cfg(not(windows))]
 #[repr(C)]
 pub(crate) struct CxxVtable<T> {
     offset_to_top: isize,
@@ -45,10 +50,12 @@ pub(crate) struct CxxVtable<T> {
     entries: T,
 }
 
+#[cfg(not(windows))]
 // SAFETY: the type_info pointer refers to an immutable static, and the entries
 // are function pointers.
 unsafe impl<T: Sync> Sync for CxxVtable<T> {}
 
+#[cfg(not(windows))]
 impl<T> CxxVtable<T> {
     pub(crate) const fn new(type_info: &'static TypeInfo, entries: T) -> Self {
         Self {
@@ -205,7 +212,7 @@ pub(crate) mod msvc {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
 

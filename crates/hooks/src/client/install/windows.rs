@@ -16,6 +16,7 @@ const MODULE: &str = "steamclient64.dll";
 /// Capabilities whose hooks are located on Windows.
 const PORTED: &[Capability] = &[
     Capability::CmInterception,
+    Capability::NativeResponseDelivery,
     Capability::Ownership,
     Capability::DepotInjection,
     Capability::PackageInjection,
@@ -85,8 +86,23 @@ pub(super) fn do_install() {
         absolute(rva).map(|address| (name, address))
     };
 
-    if let Ok((_, fields)) = &targets.cnet_packet_init {
+    if let Ok((init, fields)) = &targets.cnet_packet_init {
         super::super::network::set_packet_layout(*fields);
+        match &targets.native_delivery {
+            Ok(delivery) => {
+                let mut site = delivery.work_item_site.clone();
+                site.pool_slot += base;
+                site.timer_vtable += base;
+                site.add_work_item += base;
+                super::super::network::set_native_functions(
+                    base + delivery.packet_alloc as usize,
+                    base + *init as usize,
+                    base + delivery.packet_release as usize,
+                    site,
+                );
+            }
+            Err(error) => warn!(%error, "hook-install: native packet delivery not located"),
+        }
     }
     vapor_forge_features::inject_wake::set_injection_generation_provider(Box::new(|| {
         super::super::network::injection_generation()
@@ -590,6 +606,16 @@ pub(super) fn do_install() {
             (
                 "CNetPacket layout",
                 super::super::network::packet_layout().is_some(),
+            ),
+        ],
+    );
+    crate::capability::set_from_requirements(
+        Capability::NativeResponseDelivery,
+        &[
+            ("cm-interception", cm_ready),
+            (
+                "CNetPacket and work-item callables",
+                super::super::network::native_packet_functions_ready(),
             ),
         ],
     );
