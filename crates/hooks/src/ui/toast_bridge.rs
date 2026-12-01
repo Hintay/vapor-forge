@@ -1,3 +1,5 @@
+// Windows are registered by the reverse bridge, not located in SteamUI.dll yet.
+#[cfg_attr(windows, allow(dead_code))]
 pub(super) mod html_window;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

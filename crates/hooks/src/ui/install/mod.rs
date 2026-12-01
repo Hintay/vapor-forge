@@ -17,7 +17,9 @@ use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_steam_native_abi::steamui::CSteamApp;
 
 use crate::hook_report::{log_drift_summary, log_hook_details, store_results, HookResult};
-use crate::pattern_resolver::{resolve_pattern_entry, CodeRegion};
+#[cfg(not(windows))]
+use crate::pattern_resolver::resolve_pattern_entry;
+use crate::pattern_resolver::CodeRegion;
 use vapor_forge_hook_engine::original::detour_or_return;
 use vapor_forge_hook_engine::plan::{validate_hook_target, AddressRange, HookTargetInput};
 use vapor_forge_patterns::Pattern;
@@ -225,23 +227,27 @@ unsafe extern "C" fn hk_mark_app_change(source: *mut c_void, app_id: u32, flags:
     unsafe { original(source, app_id, flags) };
 }
 
+#[cfg(windows)]
+pub(crate) mod windows;
+
+const HOOK_NAMES: [&str; 7] = [
+    "CSteamUIAppController::RunFrame",
+    "CSteamUIAppController::FillInAppOverview",
+    "CSteamUIAppController::BuildCompleteAppOverviewChange",
+    "CSteamUIAppController::GetAppByID",
+    "CUpdateManager::MarkAppChange",
+    "CSteamApp::IsVisibleInGamesList",
+    "google::protobuf::RepeatedField<uint32>::Add",
+];
+
+#[cfg(not(windows))]
 /// Install the steamui.so hooks after the loader reaches a consistent state.
 pub fn install(
     steamui_code: &CodeRegion,
     registry: &vapor_forge_patterns::registry::PatternRegistry,
 ) -> bool {
-    use vapor_forge_hook_engine::detour;
-
-    let names = [
-        "CSteamUIAppController::RunFrame",
-        "CSteamUIAppController::FillInAppOverview",
-        "CSteamUIAppController::BuildCompleteAppOverviewChange",
-        "CSteamUIAppController::GetAppByID",
-        "CUpdateManager::MarkAppChange",
-        "CSteamApp::IsVisibleInGamesList",
-        "google::protobuf::RepeatedField<uint32>::Add",
-    ];
-    let mut addrs = [0usize; 7];
+    let names = HOOK_NAMES;
+    let mut addrs = [0usize; 6];
     let mut all_found = true;
     for (i, name) in names[..6].iter().enumerate() {
         let entry = match registry.get(name) {
@@ -273,6 +279,27 @@ pub fn install(
             }
         };
     }
+    // Resolve RepeatedField<uint32>::Add for BuildComplete protobuf mutation.
+    let repeated_field_add = resolve_repeated_field_add(steamui_code, registry);
+    install_resolved(steamui_code, addrs, repeated_field_add, all_found, || {
+        super::reverse_bridge::install(steamui_code)
+    })
+}
+
+/// Install the library hooks at resolved addresses; `REPEATED_FIELD_ADD` and
+/// `REPEATED_FIELD_RESERVE` are set before this runs.
+fn install_resolved(
+    steamui_code: &CodeRegion,
+    hook_addrs: [usize; 6],
+    repeated_field_add: Option<usize>,
+    all_found: bool,
+    reverse_bridge: impl FnOnce() -> Vec<HookResult>,
+) -> bool {
+    use vapor_forge_hook_engine::detour;
+
+    let names = HOOK_NAMES;
+    let mut addrs = [0usize; 7];
+    addrs[..6].copy_from_slice(&hook_addrs);
 
     macro_rules! try_detour {
         ($name:expr, $addr:expr, $fn:expr, $ty:ty, $slot:ident) => {{
@@ -391,15 +418,15 @@ pub fn install(
         IS_VISIBLE_IN_GAMES_LIST_DETOUR
     );
 
-    // Resolve RepeatedField<uint32>::Add for BuildComplete protobuf mutation.
-    if let Some(addr) = resolve_repeated_field_add(steamui_code, registry) {
+    if let Some(addr) = repeated_field_add {
         addrs[6] = addr;
         hook_results[6].addr = addr;
         hook_results[6].installed = true;
     }
 
-    let reverse_bridge = super::reverse_bridge::install(steamui_code);
-    let window_lifecycle_installed = reverse_bridge.iter().all(|result| result.installed);
+    let reverse_bridge = reverse_bridge();
+    let window_lifecycle_installed =
+        !reverse_bridge.is_empty() && reverse_bridge.iter().all(|result| result.installed);
     let conflict_bridge_installed = hook_results[0].installed && window_lifecycle_installed;
     hook_results.extend(reverse_bridge);
 
@@ -489,7 +516,7 @@ fn resolve_repeated_field_add(
 }
 
 /// Resolve RepeatedField<uint32>::Add from steamui.so.
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 fn resolve_repeated_field_add(
     steamui_code: &CodeRegion,
     registry: &vapor_forge_patterns::registry::PatternRegistry,
@@ -598,49 +625,49 @@ pub(crate) fn resolve_repeated_field_reserve_address(
     };
     // arm64 patterns follow to the function entry, where the validator picks
     // among the template's equivalent copies.
-    if cfg!(target_arch = "aarch64") {
+    #[cfg(target_arch = "aarch64")]
+    {
         let address = resolve_pattern_entry(steamui_code, NAME, &entry)?;
-        return crate::pattern_resolver::validate_resolved_pattern(
-            "steamui",
-            steamui_code,
-            NAME,
-            address,
-        )
-        .then_some(address);
+        crate::pattern_resolver::validate_resolved_pattern("steamui", steamui_code, NAME, address)
+            .then_some(address)
     }
-    for variant in entry.variants() {
-        let pattern = match Pattern::parse(variant.pattern()) {
-            Ok(pattern) => pattern,
-            Err(error) => {
-                error!(%error, "steamui: invalid RepeatedField<uint32>::Reserve pattern");
-                return None;
-            }
-        };
-        let matches =
-            match pattern.find_all_bounded(steamui_code.bytes, MAX_REPEATED_FIELD_CANDIDATES) {
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for variant in entry.variants() {
+            let pattern = match Pattern::parse(variant.pattern()) {
+                Ok(pattern) => pattern,
+                Err(error) => {
+                    error!(%error, "steamui: invalid RepeatedField<uint32>::Reserve pattern");
+                    return None;
+                }
+            };
+            let matches = match pattern
+                .find_all_bounded(steamui_code.bytes, MAX_REPEATED_FIELD_CANDIDATES)
+            {
                 Ok(matches) => matches,
                 Err(error) => {
                     error!(%error, "steamui: RepeatedField<uint32>::Reserve pattern is too broad");
                     return None;
                 }
             };
-        let valid = matches
-            .into_iter()
-            .map(|offset| steamui_code.base + offset)
-            .find(|&addr| {
-                crate::pattern_resolver::validate_resolved_pattern(
-                    "steamui",
-                    steamui_code,
-                    NAME,
-                    addr,
-                )
-            });
-        if valid.is_some() {
-            return valid;
+            let valid = matches
+                .into_iter()
+                .map(|offset| steamui_code.base + offset)
+                .find(|&addr| {
+                    crate::pattern_resolver::validate_resolved_pattern(
+                        "steamui",
+                        steamui_code,
+                        NAME,
+                        addr,
+                    )
+                });
+            if valid.is_some() {
+                return valid;
+            }
         }
+        error!("steamui: no valid RepeatedField<uint32>::Reserve candidate");
+        None
     }
-    error!("steamui: no valid RepeatedField<uint32>::Reserve candidate");
-    None
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -663,7 +690,7 @@ pub fn get_steamui_code() -> Option<CodeRegion> {
 }
 
 /// Resolve steamui.so code region from /proc/self/maps.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub fn get_steamui_code() -> Option<CodeRegion> {
     use vapor_forge_memory::find_proc_self_maps_targets;
 

@@ -5,10 +5,16 @@ pub const STEAMCLIENT_MODULE: &str = "steamclient.dylib";
 #[cfg(target_os = "macos")]
 pub const STEAMUI_MODULE: &str = "steamui.dylib";
 /// File name of Steam's client library on this platform.
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+pub const STEAMCLIENT_MODULE: &str = "steamclient64.dll";
+/// File name of Steam's UI library on this platform.
+#[cfg(windows)]
+pub const STEAMUI_MODULE: &str = "steamui.dll";
+/// File name of Steam's client library on this platform.
+#[cfg(not(any(target_os = "macos", windows)))]
 pub const STEAMCLIENT_MODULE: &str = "steamclient.so";
 /// File name of Steam's UI library on this platform.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub const STEAMUI_MODULE: &str = "steamui.so";
 
 /// Steam client and UI library names on every supported platform. The names

@@ -32,30 +32,7 @@ const PORTED: &[Capability] = &[
 /// The whole mapped image of steamclient64.dll.
 fn mapped_steamclient() -> Option<(usize, &'static [u8])> {
     let module = crate::platform::LoadedModule::open(c"steamclient64.dll")?;
-    let base = module.base();
-    // SAFETY: the module stays loaded for the life of the process; its
-    // headers are mapped at its base.
-    let size = unsafe { image_size(base) }?;
-    // SAFETY: SizeOfImage covers the reserved, mapped image of a loaded module.
-    let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
-    Some((base, bytes))
-}
-
-/// `SizeOfImage` from the optional header of the module mapped at `base`.
-///
-/// # Safety
-/// `base` must be the base address of a loaded PE module.
-unsafe fn image_size(base: usize) -> Option<usize> {
-    let read_u32 = |offset: usize| {
-        // SAFETY: the headers of a loaded module are mapped and readable.
-        unsafe { std::ptr::read_unaligned((base + offset) as *const u32) }
-    };
-    let pe = read_u32(0x3c) as usize;
-    if read_u32(pe) != u32::from_le_bytes(*b"PE\0\0") {
-        return None;
-    }
-    // SizeOfImage sits 56 bytes into the optional header.
-    usize::try_from(read_u32(pe + 24 + 56)).ok()
+    Some((module.base(), module.image()?))
 }
 
 pub(super) fn do_install() {

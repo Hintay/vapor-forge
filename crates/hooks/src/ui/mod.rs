@@ -1,5 +1,7 @@
 pub mod install;
 pub mod library;
+// The reverse bridge is not located in SteamUI.dll yet.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) mod reverse_bridge;
 pub(crate) mod state;
 pub mod toast_bridge;

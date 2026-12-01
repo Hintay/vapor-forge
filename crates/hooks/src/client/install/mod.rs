@@ -167,7 +167,7 @@ fn env_hooks_supported() -> bool {
 }
 
 fn steamui_hooks_supported() -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
+    cfg!(any(target_os = "linux", target_os = "macos", windows))
         && std::env::var_os("VAPOR_FORGE_SKIP_STEAMUI_HOOKS").is_none()
 }
 

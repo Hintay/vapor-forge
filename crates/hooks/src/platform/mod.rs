@@ -108,6 +108,25 @@ impl LoadedModule {
     pub(crate) fn base(&self) -> usize {
         self.0 as usize
     }
+
+    /// The whole mapped image, as long as its headers say it is.
+    #[cfg(windows)]
+    pub(crate) fn image(&self) -> Option<&'static [u8]> {
+        let base = self.base();
+        let read_u32 = |offset: usize| {
+            // SAFETY: the headers of a loaded module are mapped and readable.
+            unsafe { std::ptr::read_unaligned((base + offset) as *const u32) }
+        };
+        let pe = read_u32(0x3c) as usize;
+        if read_u32(pe) != u32::from_le_bytes(*b"PE\0\0") {
+            return None;
+        }
+        // SizeOfImage sits 56 bytes into the optional header.
+        let size = usize::try_from(read_u32(pe + 24 + 56)).ok()?;
+        // SAFETY: SizeOfImage covers the reserved, mapped image, and Steam
+        // keeps its modules loaded for the life of the process.
+        Some(unsafe { std::slice::from_raw_parts(base as *const u8, size) })
+    }
 }
 
 #[cfg(unix)]
