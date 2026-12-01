@@ -295,7 +295,13 @@ fn steam_root_from_executable(executable: &Path) -> Option<PathBuf> {
     let runtime_name = runtime_dir.file_name()?.to_str()?;
     if !matches!(
         runtime_name,
-        "ubuntu12_32" | "ubuntu12_64" | "linux32" | "linux64" | "steamrt32" | "steamrt64"
+        "ubuntu12_32"
+            | "ubuntu12_64"
+            | "linux32"
+            | "linux64"
+            | "steamrt32"
+            | "steamrt64"
+            | "steamrtarm64"
     ) {
         return None;
     }
@@ -304,7 +310,9 @@ fn steam_root_from_executable(executable: &Path) -> Option<PathBuf> {
 
 fn canonical_steam_root(candidate: &Path) -> Option<PathBuf> {
     let root = candidate.canonicalize().ok()?;
-    root.join("ubuntu12_32/steam").is_file().then_some(root)
+    // The arm64 client may ship without the 32-bit runtime directory.
+    (root.join("ubuntu12_32/steam").is_file() || root.join("steamrtarm64/steam").is_file())
+        .then_some(root)
 }
 
 /// Execute Lua scripts from default + config directories and merge addappid

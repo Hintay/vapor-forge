@@ -1,4 +1,4 @@
-use core::ffi::c_void;
+use core::ffi::{c_char, c_void};
 
 use tracing::{debug, info, warn};
 use vapor_forge_config::AppId;
@@ -18,40 +18,40 @@ use super::install::{config, IPC_SERVER};
 // a game launch. CGameID is passed by pointer and is 8 bytes on both i686 and
 // x86_64: low 24 bits = AppId, byte 3 = type (2 = app).
 pub(crate) type BuildSpawnEnvBlockFn = unsafe extern "C" fn(
-    *mut c_void, // CGameID*
-    *const i8,   // pExePath
-    *const i8,   // pWorkingDir
-    *mut c_void, // pLaunchOptionsOrContext
-    u32,         // flags
-    *mut c_void, // pSomething
-    *mut c_void, // pEnvMap
-    *mut c_void, // pContext
+    *mut c_void,   // CGameID*
+    *const c_char, // pExePath
+    *const c_char, // pWorkingDir
+    *mut c_void,   // pLaunchOptionsOrContext
+    u32,           // flags
+    *mut c_void,   // pSomething
+    *mut c_void,   // pEnvMap
+    *mut c_void,   // pContext
 ) -> i32;
 
 // SetEnvString(pEnvMap, key, value): the helper that writes into the env map
 // built by BuildSpawnEnvBlock.
-pub(crate) type SetEnvStringFn = unsafe extern "C" fn(*mut c_void, *const i8, *const i8);
+pub(crate) type SetEnvStringFn = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char);
 
 // Builds from 1790380355 on take two more: a mode flag, and the separator used
 // when the flag asks to append. Steam passes 0 and ':' at every call site.
 pub(crate) type SetEnvStringSepFn =
-    unsafe extern "C" fn(*mut c_void, *const i8, *const i8, u32, u32);
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, u32, u32);
 
 // CUser::SpawnProcess: launches a game. On x86_64 SysV, this/exe/command/dir/
 // CGameID/extra are register args and later flags stay on the native ABI stack.
 // pCommandLine contains user launch options.
 pub(crate) type SpawnProcessFn = unsafe extern "C" fn(
-    *mut c_void, // this (CUser)
-    *const i8,   // pExePath
-    *const i8,   // pCommandLine
-    *const i8,   // pWorkingDir
-    *mut c_void, // pGameID (CGameID*)
-    *const i8,   // pExtraString
-    u32,         // flags1
-    u32,         // flags2
-    u32,         // launchSource
-    u32,         // flags3
-    *mut u32,    // pPID
+    *mut c_void,   // this (CUser)
+    *const c_char, // pExePath
+    *const c_char, // pCommandLine
+    *const c_char, // pWorkingDir
+    *mut c_void,   // pGameID (CGameID*)
+    *const c_char, // pExtraString
+    u32,           // flags1
+    u32,           // flags2
+    u32,           // launchSource
+    u32,           // flags3
+    *mut u32,      // pPID
 ) -> i32;
 
 // ---------------------------------------------------------------------------
@@ -96,7 +96,7 @@ impl EnvWriter {
     /// # Safety
     /// `map` must be Steam's live env map and both strings NUL-terminated for
     /// the duration of the call.
-    unsafe fn write(self, map: *mut c_void, key: *const i8, value: *const i8) {
+    unsafe fn write(self, map: *mut c_void, key: *const c_char, value: *const c_char) {
         match self {
             // SAFETY: the caller's contract.
             Self::KeyValue(write) => unsafe { write(map, key, value) },
@@ -156,8 +156,8 @@ fn env_writer() -> Option<EnvWriter> {
 /// `key` and `value` must be null or NUL-terminated for the duration of the call.
 unsafe fn merged_preload(
     env_map: *mut c_void,
-    key: *const i8,
-    value: *const i8,
+    key: *const c_char,
+    value: *const c_char,
 ) -> Option<std::ffi::CString> {
     if key.is_null() || value.is_null() {
         return None;
@@ -190,8 +190,8 @@ unsafe fn merged_preload(
 
 pub(crate) unsafe extern "C" fn hk_set_env_string(
     env_map: *mut c_void,
-    key: *const i8,
-    value: *const i8,
+    key: *const c_char,
+    value: *const c_char,
 ) {
     let original = detour_or_return!("SetEnvString", SET_ENV_STRING_DETOUR);
     // SAFETY: Steam's strings stay valid for this call.
@@ -204,8 +204,8 @@ pub(crate) unsafe extern "C" fn hk_set_env_string(
 /// The same merge for builds whose writer takes the mode flag and separator.
 pub(crate) unsafe extern "C" fn hk_set_env_string_sep(
     env_map: *mut c_void,
-    key: *const i8,
-    value: *const i8,
+    key: *const c_char,
+    value: *const c_char,
     flag: u32,
     separator: u32,
 ) {
@@ -229,8 +229,8 @@ pub(crate) unsafe extern "C" fn hk_set_env_string_sep(
 
 pub(crate) unsafe extern "C" fn hk_build_spawn_env_block(
     game_id: *mut c_void,
-    exe_path: *const i8,
-    working_dir: *const i8,
+    exe_path: *const c_char,
+    working_dir: *const c_char,
     launch_ctx: *mut c_void,
     flags: u32,
     something: *mut c_void,
@@ -426,11 +426,11 @@ unsafe fn inject_spawn_environment(
 
 pub(crate) unsafe extern "C" fn hk_spawn_process(
     this: *mut c_void,
-    exe_path: *const i8,
-    command_line: *const i8,
-    working_dir: *const i8,
+    exe_path: *const c_char,
+    command_line: *const c_char,
+    working_dir: *const c_char,
     game_id: *mut c_void,
-    extra: *const i8,
+    extra: *const c_char,
     flags1: u32,
     flags2: u32,
     launch_source: u32,
@@ -506,7 +506,7 @@ pub(crate) unsafe extern "C" fn hk_spawn_process(
 }
 
 /// Bounded read of a C string into a Rust String.
-unsafe fn bounded_cstr_to_string(ptr: *const i8, max_len: usize) -> String {
+unsafe fn bounded_cstr_to_string(ptr: *const c_char, max_len: usize) -> String {
     let mut len = 0usize;
     while len < max_len {
         // SAFETY: caller guarantees ptr is readable through its NUL terminator;
@@ -520,7 +520,7 @@ unsafe fn bounded_cstr_to_string(ptr: *const i8, max_len: usize) -> String {
         return String::new();
     }
     // SAFETY: the loop above just read the complete [0, len) range.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
     String::from_utf8_lossy(bytes).into_owned()
 }
 

@@ -395,8 +395,10 @@ fn build_segments() -> Option<SegmentRanges> {
         }
     }
 
+    // arm64 images keep read-only data in the executable segment: Mach-O's
+    // __TEXT, and GCC/gold's single R+X load segment on Linux.
     let mut strings = rodata.clone();
-    if cfg!(target_os = "macos") {
+    if cfg!(target_arch = "aarch64") {
         strings.extend_from_slice(&text);
     }
     Some(SegmentRanges {

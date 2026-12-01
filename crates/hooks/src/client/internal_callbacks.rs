@@ -21,16 +21,18 @@ const EVENT_CAPACITY: usize = 256;
 // the pending bit. A new account reuses stale-generation slots.
 const APP_EVENT_CAPACITY: usize = 64 * 1024;
 
-/// Linux reaches registration through a wrapper that loads the global engine.
-#[cfg(not(target_os = "macos"))]
+/// x86 Linux reaches registration through a wrapper that loads the global
+/// engine.
+#[cfg(not(target_arch = "aarch64"))]
 pub(crate) type RegisterInternalCallbackFn = unsafe extern "C" fn(*mut InternalCallback);
-/// macOS inlines that wrapper, so the hook sits on the engine method itself.
-#[cfg(target_os = "macos")]
+/// The arm64 builds (macOS and Linux) inline that wrapper, so the hook sits
+/// on the engine method itself.
+#[cfg(target_arch = "aarch64")]
 pub(crate) type RegisterInternalCallbackFn =
     unsafe extern "C" fn(*mut c_void, *mut InternalCallback);
 
 /// The engine Steam registers its own handlers with, reused for ours.
-#[cfg(target_os = "macos")]
+#[cfg(target_arch = "aarch64")]
 static ENGINE: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) static mut REGISTER_INTERNAL_CALLBACK_DETOUR: Option<
@@ -295,7 +297,7 @@ fn event_hash(event: &CallbackEvent, app_id: u32) -> usize {
 }
 
 /// Observe concrete Steam users while Steam registers its own handlers.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_arch = "aarch64"))]
 pub(crate) unsafe extern "C" fn hk_register_internal_callback(handler: *mut InternalCallback) {
     let observed = observed_user(handler);
     if let Some(original) = original_register() {
@@ -306,7 +308,7 @@ pub(crate) unsafe extern "C" fn hk_register_internal_callback(handler: *mut Inte
 }
 
 /// Observe concrete Steam users while Steam registers its own handlers.
-#[cfg(target_os = "macos")]
+#[cfg(target_arch = "aarch64")]
 pub(crate) unsafe extern "C" fn hk_register_internal_callback(
     engine: *mut c_void,
     handler: *mut InternalCallback,
@@ -336,7 +338,7 @@ fn observed_user(handler: *mut InternalCallback) -> i32 {
 /// # Safety
 /// `handler` must stay pinned for the process lifetime.
 unsafe fn register(original: RegisterInternalCallbackFn, handler: *mut InternalCallback) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_arch = "aarch64")]
     {
         let engine = ENGINE.load(Ordering::Acquire);
         if engine == 0 {
@@ -345,7 +347,7 @@ unsafe fn register(original: RegisterInternalCallbackFn, handler: *mut InternalC
         // SAFETY: the engine was observed in Steam's own registration call.
         unsafe { original(engine as *mut c_void, handler) };
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_arch = "aarch64"))]
     // SAFETY: forwarded under the caller's pinning contract.
     unsafe {
         original(handler)

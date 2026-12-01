@@ -439,7 +439,7 @@ fn steam_binary_family_from_path(path: &std::path::Path) -> Option<SteamBinaryFa
         .components()
         .filter_map(|part| part.as_os_str().to_str())
     {
-        if matches!(component, "steamrt32" | "steamrt64") {
+        if matches!(component, "steamrt32" | "steamrt64" | "steamrtarm64") {
             return Some(SteamBinaryFamily::SteamRt);
         }
         if matches!(

@@ -798,7 +798,7 @@ fn bounded_key(key: *const c_char) -> Option<String> {
     let mut bytes = Vec::new();
     for index in 0..MAX_ACHIEVEMENT_KEY_LEN {
         // SAFETY: Steam returned key as a live NUL-terminated string.
-        let byte = unsafe { key.add(index).read() } as u8;
+        let byte = unsafe { key.add(index).cast::<u8>().read() };
         if byte == 0 {
             return (!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned());
         }
