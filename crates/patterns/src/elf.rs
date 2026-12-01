@@ -161,6 +161,11 @@ impl<'a> ElfImage<'a> {
         Ok(targets)
     }
 
+    /// Virtual address of `.eh_frame_hdr`, from `PT_GNU_EH_FRAME`.
+    pub fn eh_frame_hdr_vaddr(&self) -> Option<u64> {
+        self.eh_frame_hdr.map(|(_, vaddr)| vaddr)
+    }
+
     /// The image addressed by virtual address, as the loader maps it.
     pub fn module(&self) -> crate::elf_module::ElfModule<'a> {
         let segments = self
@@ -177,7 +182,7 @@ impl<'a> ElfImage<'a> {
                 })
             })
             .collect();
-        crate::elf_module::ElfModule::new(segments, self.eh_frame_hdr.map(|(_, vaddr)| vaddr))
+        crate::elf_module::ElfModule::new(segments, self.eh_frame_hdr_vaddr())
     }
 
     pub fn is_aarch64(&self) -> bool {

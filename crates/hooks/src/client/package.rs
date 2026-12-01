@@ -543,6 +543,7 @@ pub unsafe fn resolve_functions(code: &CodeRegion, registry: &PatternRegistry) {
         }
     }
     resolve_engine_work_item_site(code);
+    #[cfg(not(windows))]
     resolve_appinfo_lookup(code);
 }
 
@@ -623,33 +624,16 @@ pub(crate) unsafe fn set_windows_functions(functions: WindowsPackageFunctions) {
     }
 }
 
+#[cfg(not(windows))]
 fn resolve_appinfo_lookup(code: &CodeRegion) {
-    // SAFETY: written above during install and read-only afterward.
-    let Some(remove) = (unsafe { *std::ptr::addr_of!(FN_REMOVE_SITE_LICENSES) }) else {
-        return;
-    };
     let Some(site) = ENGINE_WORK_ITEM_SITE.get() else {
         return;
     };
-    #[cfg(target_arch = "aarch64")]
-    let decoded = vapor_forge_patterns::appinfo_cache::arm64::decode(
-        code.base,
-        code.bytes,
-        remove as usize,
-        &crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
-    );
-    #[cfg(not(target_arch = "aarch64"))]
-    let decoded = vapor_forge_patterns::appinfo_cache::decode(
-        usize::BITS,
-        code.base,
-        code.bytes,
-        remove as usize,
-    );
-    let lookup = match decoded {
+    let lookup = match decode_appinfo_lookup(code) {
         Ok(lookup) => lookup,
         Err(error) => {
             warn!(
-                error,
+                %error,
                 "package: app-info lookup did not decode, unknown app IDs stay in pkg0 apps"
             );
             return;
@@ -660,7 +644,7 @@ fn resolve_appinfo_lookup(code: &CodeRegion) {
         .is_some_and(|slot| slot != site.engine_slot)
     {
         warn!(
-            rebuild_slot = format_args!("0x{:x}", lookup.engine_slot.unwrap_or_default()),
+            lookup_slot = format_args!("0x{:x}", lookup.engine_slot.unwrap_or_default()),
             engine_slot = format_args!("0x{:x}", site.engine_slot),
             "package: app-info cache is not addressed through the engine slot"
         );
@@ -674,6 +658,110 @@ fn resolve_appinfo_lookup(code: &CodeRegion) {
         "package: app-info lookup decoded"
     );
     let _ = APPINFO_LOOKUP.set(lookup);
+}
+
+/// 64-bit Linux builds: through `MarkUnknownEntries`, found by its profiling
+/// scope name in the mapped module.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
+    let module = mapped_module(code)?;
+    vapor_forge_patterns::appinfo_cache::locate_by_scopes(&module)
+}
+
+/// arm64 builds: from the license cache rebuild `RemoveSiteLicenses` ends
+/// with, reading GOT-indirect globals through the loader's relocations.
+#[cfg(target_arch = "aarch64")]
+fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
+    // SAFETY: written during install and read-only afterward.
+    let remove = unsafe { *std::ptr::addr_of!(FN_REMOVE_SITE_LICENSES) }
+        .ok_or("RemoveSiteLicenses is unresolved")?;
+    vapor_forge_patterns::appinfo_cache::arm64::decode(
+        code.base,
+        code.bytes,
+        remove as usize,
+        &crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
+    )
+    .map_err(str::to_owned)
+}
+
+/// 32-bit Linux builds, which no longer change: from the license cache
+/// rebuild `RemoveSiteLicenses` ends with.
+#[cfg(target_pointer_width = "32")]
+fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
+    // SAFETY: written above during install and read-only afterward.
+    let remove = unsafe { *std::ptr::addr_of!(FN_REMOVE_SITE_LICENSES) }
+        .ok_or("RemoveSiteLicenses is unresolved")?;
+    vapor_forge_patterns::appinfo_cache::decode(usize::BITS, code.base, code.bytes, remove as usize)
+        .map_err(str::to_owned)
+}
+
+/// The module whose code is `code`, as the loader mapped it, addressed by
+/// absolute address. Only ranges its readable mappings cover are read.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn mapped_module(
+    code: &CodeRegion,
+) -> Result<vapor_forge_patterns::elf_module::ElfModule<'static>, String> {
+    use vapor_forge_patterns::elf::ElfImage;
+    use vapor_forge_patterns::elf_module::{ElfModule, ModuleSegment};
+
+    let entries = vapor_forge_memory::find_proc_self_maps_targets(
+        crate::client::install::MAX_TARGET_MAPPINGS,
+    )
+    .map_err(|error| format!("proc maps: {error}"))?;
+    let path = entries
+        .iter()
+        .find(|entry| entry.range.base.0 <= code.base && code.base < entry.range.end.0)
+        .map(|entry| entry.path.clone())
+        .ok_or("the code mapping is not listed")?;
+    let mut readable: Vec<(usize, usize)> = entries
+        .iter()
+        .filter(|entry| entry.path == path && entry.permissions.starts_with('r'))
+        .map(|entry| (entry.range.base.0, entry.range.end.0))
+        .collect();
+    readable.sort_unstable();
+    let base = entries
+        .iter()
+        .filter(|entry| entry.path == path && entry.file_offset == 0)
+        .map(|entry| entry.range.base.0)
+        .min()
+        .ok_or("the module header is not mapped")?;
+    let bytes = |start: usize, length: usize| -> Option<&'static [u8]> {
+        let end = start.checked_add(length)?;
+        let mut covered = start;
+        for &(low, high) in &readable {
+            if low <= covered && covered < high {
+                covered = high;
+            }
+        }
+        // SAFETY: the readable mappings of the module cover the whole range.
+        (covered >= end).then(|| unsafe { std::slice::from_raw_parts(start as *const u8, length) })
+    };
+    let first_mapping_end = readable
+        .iter()
+        .find(|&&(low, _)| low == base)
+        .map(|&(_, high)| high)
+        .ok_or("the module header mapping is not readable")?;
+    let header = bytes(base, first_mapping_end - base).ok_or("the module header is unreadable")?;
+    let image = ElfImage::parse(header)?;
+    let mut segments = Vec::new();
+    // Writable segments are left out: Steam changes them while they are read.
+    for load in image.loads.iter().filter(|load| !load.is_writable()) {
+        let start = base
+            .checked_add(usize::try_from(load.vaddr).map_err(|_| "segment address overflows")?)
+            .ok_or("segment address overflows")?;
+        let length = usize::try_from(load.filesz).map_err(|_| "segment size overflows")?;
+        let mapped = bytes(start, length).ok_or("a module segment is not mapped readable")?;
+        segments.push(ModuleSegment {
+            vaddr: start as u64,
+            bytes: mapped,
+            executable: load.is_executable(),
+            writable: false,
+        });
+    }
+    Ok(ElfModule::new(
+        segments,
+        image.eh_frame_hdr_vaddr().map(|vaddr| base as u64 + vaddr),
+    ))
 }
 
 fn resolve_engine_work_item_site(code: &CodeRegion) {
