@@ -261,6 +261,18 @@ fn print_pe(
     );
     show("GetShaderCacheDepot", rva(&targets.get_shader_cache_depot));
     show("GetLockingAccount", rva(&targets.get_locking_account));
+    show(
+        "native delivery",
+        targets.native_delivery.as_ref().map(|delivery| {
+            format!(
+                "alloc=0x{:x} release=0x{:x} {:?} {:x?}",
+                delivery.packet_alloc,
+                delivery.packet_release,
+                delivery.packet,
+                delivery.work_item_site
+            )
+        }),
+    );
     let names: Vec<String> = match interfaces {
         Some(names) => names.to_vec(),
         None => vtables

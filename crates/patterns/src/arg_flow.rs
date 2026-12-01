@@ -174,6 +174,17 @@ pub fn trace(bitness: u32, code: &[u8], offset: usize, limit: usize) -> Trace {
 
 /// [`trace`] for code following `abi`.
 pub fn trace_with(abi: Abi, code: &[u8], offset: usize, limit: usize) -> Trace {
+    trace_impl(abi, code, offset, limit, false)
+}
+
+/// [`trace_with`] that continues at the target of a forward `jmp` inside the
+/// window instead of stopping there, so the path that skips a branch-local
+/// block is the one traced.
+pub fn trace_through_jumps(abi: Abi, code: &[u8], offset: usize, limit: usize) -> Trace {
+    trace_impl(abi, code, offset, limit, true)
+}
+
+fn trace_impl(abi: Abi, code: &[u8], offset: usize, limit: usize, follow_jumps: bool) -> Trace {
     let bitness = abi.bitness();
     let mut trace = Trace::default();
     let Some(window) = code.get(offset..) else {
@@ -194,6 +205,25 @@ pub fn trace_with(abi: Abi, code: &[u8], offset: usize, limit: usize) -> Trace {
             FlowControl::Return => {
                 trace.returned = state.registers.get(&Register::RAX).copied();
                 break;
+            }
+            FlowControl::UnconditionalBranch
+                if follow_jumps
+                    && matches!(
+                        instruction.op0_kind(),
+                        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+                    ) =>
+            {
+                let target = instruction.near_branch_target() as usize;
+                let Some(position) = target.checked_sub(offset).filter(|&position| {
+                    target > instruction.ip() as usize && position < window.len()
+                }) else {
+                    break;
+                };
+                if decoder.set_position(position).is_err() {
+                    break;
+                }
+                decoder.set_ip(target as u64);
+                continue;
             }
             FlowControl::UnconditionalBranch | FlowControl::IndirectBranch => break,
             FlowControl::Call | FlowControl::IndirectCall => {

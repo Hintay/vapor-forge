@@ -108,8 +108,17 @@ pub fn decode_init_with(
 
 /// Read the refcount offset from `CNetPacket::Release` at `offset` in `code`.
 pub fn decode_release(bitness: u32, code: &[u8], offset: usize) -> Result<usize, &'static str> {
+    decode_release_with(arg_flow::Abi::unix(bitness), code, offset)
+}
+
+/// [`decode_release`] for code following `abi`.
+pub fn decode_release_with(
+    abi: arg_flow::Abi,
+    code: &[u8],
+    offset: usize,
+) -> Result<usize, &'static str> {
     const LABEL: &str = "refcount decrement";
-    let trace = arg_flow::trace(bitness, code, offset, RELEASE_WINDOW);
+    let trace = arg_flow::trace_with(abi, code, offset, RELEASE_WINDOW);
     let update = trace
         .updates
         .iter()
@@ -132,7 +141,20 @@ pub fn decode_release(bitness: u32, code: &[u8], offset: usize) -> Result<usize,
 
 /// Read the object size from `CNetPacket::Alloc` at `offset` in `code`.
 pub fn decode_alloc(bitness: u32, code: &[u8], offset: usize) -> Result<usize, &'static str> {
-    let trace = arg_flow::trace(bitness, code, offset, ALLOC_WINDOW);
+    decode_alloc_with(arg_flow::Abi::unix(bitness), code, offset)
+}
+
+/// [`decode_alloc`] for code following `abi`.
+pub fn decode_alloc_with(
+    abi: arg_flow::Abi,
+    code: &[u8],
+    offset: usize,
+) -> Result<usize, &'static str> {
+    // MSVC builds count allocations per thread first, behind a branch.
+    let trace = match abi {
+        arg_flow::Abi::Win64 => arg_flow::trace_through_jumps(abi, code, offset, ALLOC_WINDOW),
+        _ => arg_flow::trace_with(abi, code, offset, ALLOC_WINDOW),
+    };
     // Steam allocates through its allocator interface: an indirect call whose
     // first argument after `this` is the object size.
     let (allocation, size) = trace
@@ -168,10 +190,21 @@ pub fn decode_api(
     init: usize,
     release: usize,
 ) -> Result<PacketApi, &'static str> {
-    let pointer_size = bitness as usize / 8;
-    let fields = decode_init(bitness, code, init)?;
-    let refcount = decode_release(bitness, code, release)?;
-    let object_size = decode_alloc(bitness, code, alloc)?;
+    decode_api_with(arg_flow::Abi::unix(bitness), code, alloc, init, release)
+}
+
+/// [`decode_api`] for code following `abi`.
+pub fn decode_api_with(
+    abi: arg_flow::Abi,
+    code: &[u8],
+    alloc: usize,
+    init: usize,
+    release: usize,
+) -> Result<PacketApi, &'static str> {
+    let pointer_size = abi.bitness() as usize / 8;
+    let fields = decode_init_with(abi, code, init)?;
+    let refcount = decode_release_with(abi, code, release)?;
+    let object_size = decode_alloc_with(abi, code, alloc)?;
     let mut spans = fields.spans(pointer_size).to_vec();
     spans.push((refcount, 4));
     if overlaps(&spans) {

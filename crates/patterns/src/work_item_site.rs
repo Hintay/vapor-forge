@@ -66,6 +66,26 @@ pub fn decode(
     code: &[u8],
     site: usize,
 ) -> Result<WorkItemSite, &'static str> {
+    decode_site(bitness, code_base, code, site, false)
+}
+
+/// [`decode`] for an MSVC x64 build, which reads the pool global straight
+/// through `mov reg, [rip + disp32]` instead of through a GOT entry.
+pub fn decode_msvc(
+    code_base: usize,
+    code: &[u8],
+    site: usize,
+) -> Result<WorkItemSite, &'static str> {
+    decode_site(64, code_base, code, site, true)
+}
+
+fn decode_site(
+    bitness: u32,
+    code_base: usize,
+    code: &[u8],
+    site: usize,
+    direct_globals: bool,
+) -> Result<WorkItemSite, &'static str> {
     let pointer_size = bitness as usize / 8;
     let offset = site
         .checked_sub(code_base)
@@ -93,6 +113,8 @@ pub fn decode(
     let mut ones: Vec<usize> = Vec::new();
     let mut sentinels: Vec<(usize, usize)> = Vec::new();
     let mut pool_slot = None;
+    // MSVC: `(ip, global)` for each `mov rcx, [rip + disp32]`.
+    let mut direct_loads: Vec<(usize, usize)> = Vec::new();
     let mut last_immediate = None;
     let mut item_size = None;
 
@@ -136,10 +158,12 @@ pub fn decode(
         if let Some(value) = immediate(&instruction) {
             last_immediate = Some(value);
         }
-        if pool_slot.is_none() {
-            if let Some(address) = dereferenced(&instruction, &tracked) {
-                pool_slot = Some(address);
+        if direct_globals {
+            if let Some(load) = direct_global(&instruction) {
+                direct_loads.push((ip, load));
             }
+        } else if pool_slot.is_none() {
+            pool_slot = dereferenced(&instruction, &tracked);
         }
         if let Some((address, field)) = stored_pointer(&instruction, &tracked, pointer_size) {
             let entry = stores.entry(address).or_insert_with(|| (Vec::new(), ip));
@@ -180,7 +204,6 @@ pub fn decode(
         }
     }
 
-    let pool_slot = pool_slot.ok_or("no dereferenced pool global at the site")?;
     let item_size = item_size.ok_or("no allocation size at the site")?;
     if !(MIN_ITEM_SIZE..=MAX_ITEM_SIZE).contains(&item_size) || item_size % pointer_size != 0 {
         return Err("implausible work item size");
@@ -218,11 +241,19 @@ pub fn decode(
     {
         return Err("an initialised field is outside the work item");
     }
-    let add_work_item = calls
+    let (enqueue_ip, add_work_item) = calls
         .into_iter()
         .find(|(ip, _)| *ip > last_store)
-        .map(|(_, target)| target)
         .ok_or("no enqueue call after the work item is filled in")?;
+    if direct_globals {
+        // The pool is the enqueue call's `this`.
+        pool_slot = direct_loads
+            .iter()
+            .rev()
+            .find(|(ip, _)| *ip > last_store && *ip < enqueue_ip)
+            .map(|&(_, global)| global);
+    }
+    let pool_slot = pool_slot.ok_or("no dereferenced pool global at the site")?;
 
     Ok(WorkItemSite {
         pool_slot,
@@ -279,6 +310,17 @@ fn dereferenced(instruction: &Instruction, tracked: &HashMap<Register, usize>) -
     tracked
         .get(&instruction.memory_base().full_register())
         .copied()
+}
+
+/// `mov rcx, [rip + disp32]`, a pointer global read in place as the first
+/// Win64 argument.
+fn direct_global(instruction: &Instruction) -> Option<usize> {
+    (instruction.mnemonic() == Mnemonic::Mov
+        && instruction.op0_kind() == OpKind::Register
+        && instruction.op0_register() == Register::RCX
+        && instruction.op1_kind() == OpKind::Memory
+        && instruction.is_ip_rel_memory_operand())
+    .then(|| instruction.ip_rel_memory_address() as usize)
 }
 
 /// `mov [item + offset], tracked`, the vtable stores the constructor emits.

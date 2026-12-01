@@ -6,11 +6,12 @@
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
 use crate::arg_flow::{self, Abi, Value};
-use crate::cnet_packet::{self, PacketFields};
+use crate::cnet_packet::{self, PacketApi, PacketFields};
 use crate::depot_key_loader::{self, KeyBufferCalls};
 use crate::msvc_vtable::{
     implementation_vtable, interface_layout, rtti_vtables, FunctionIndex, PeImage, RttiVtable,
 };
+use crate::work_item_site::{self, WorkItemSite};
 
 /// A self-named function loads its scope name within this many bytes of entry.
 const SCOPE_NAME_WINDOW: u32 = 0x100;
@@ -141,7 +142,32 @@ pub struct WindowsTargets {
     pub get_shader_cache_depot: Result<u32, String>,
     /// `CFamilySharing::GetLockingAccount(this, app)`; a `CUser` method here.
     pub get_locking_account: Result<u32, String>,
+    pub native_delivery: Result<NativeDelivery, String>,
 }
+
+/// What native packet injection calls and builds, with addresses as RVAs.
+#[derive(Clone, Debug)]
+pub struct NativeDelivery {
+    pub packet_alloc: u32,
+    pub packet_release: u32,
+    pub packet: PacketApi,
+    /// Steam's own `CWorkItem` post, decoded with `.text` RVAs as addresses:
+    /// `pool_slot`, `timer_vtable` and `add_work_item` are RVAs.
+    pub work_item_site: WorkItemSite,
+}
+
+const WORK_ITEM_TYPE: &str = ".?AVCWorkItem@@";
+/// The `CWorkItem` subclass `CWebSocketConnection` posts to close a
+/// connection later: the shortest `new`, fill in and `AddWorkItem` sequence.
+const DELAYED_CLOSE_WORK_ITEM_TYPE: &str =
+    ".?AVCWebSocketConnectionDelayedCloseConnectionWorkItem@@";
+const CUMULATIVE_TIMER_TYPE: &str = ".?AVCFastTimerCumulativeTimer@@";
+const ADD_WORK_ITEM_ASSERT: &str = "Failed to create first worker thread in AddWorkItem()";
+/// MSVC `CWorkItem` vtable: scalar deleting destructor, then the slots that
+/// follow Itanium's two destructors. Name, thread-process name and
+/// `ThreadProcess` are pure.
+const WORK_ITEM_SLOTS: usize = 8;
+const WORK_ITEM_PURE_SLOTS: [usize; 3] = [2, 3, 4];
 
 /// `CUserRemoteStorage::FileWrite` refuses data larger than this.
 const FILE_WRITE_LIMIT: u64 = 0x0640_0000;
@@ -189,6 +215,11 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
     };
 
     let check_app_ownership = context.check_app_ownership();
+    let cnet_packet_init = context.cnet_packet_init();
+    let native_delivery = match &cnet_packet_init {
+        Ok((init, _)) => context.native_delivery(*init),
+        Err(_) => Err("CNetPacket::Init is unresolved".to_owned()),
+    };
     let build_depot_dependency = match &check_app_ownership {
         Ok(ownership) => context.build_depot_dependency(*ownership),
         Err(_) => Err("CheckAppOwnership is unresolved".to_owned()),
@@ -197,7 +228,7 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         get_subscribed_apps: context.get_subscribed_apps(),
         recv_pkt: context.recv_pkt(),
         send_frame: context.send_frame(),
-        cnet_packet_init: context.cnet_packet_init(),
+        cnet_packet_init,
         load_depot_key: context.load_depot_key(),
         user_run_frame: context.user_run_frame(),
         check_user_licenses: context.self_named(USER_LICENSES_CHECK_SCOPE),
@@ -247,6 +278,7 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         remote_storage_file_write: context.remote_storage_file_write(),
         get_shader_cache_depot: context.get_shader_cache_depot(),
         get_locking_account: context.get_locking_account(),
+        native_delivery,
         check_app_ownership,
         build_depot_dependency,
     })
@@ -1762,5 +1794,127 @@ impl Context<'_, '_> {
                 && instruction.near_branch_target() == u64::from(operator_delete)
         });
         (tests_flag && frees).then(|| body[first_call].near_branch_target() as u32)
+    }
+}
+
+impl Context<'_, '_> {
+    /// `Alloc` hands each caller of `CNetPacket::Init` the packet it fills,
+    /// and `Release` drops the reference afterwards; the pair that agrees
+    /// with `Init` about one object is taken.
+    fn native_delivery(&self, init: u32) -> Result<NativeDelivery, String> {
+        let init_offset = self.text.offset(init).ok_or("Init is outside .text")?;
+        let mut allocs: Vec<usize> = Vec::new();
+        let mut releases: Vec<usize> = Vec::new();
+        for site in self.call_sites(init) {
+            let Some(function) = self.functions.function_containing(self.image, site) else {
+                continue;
+            };
+            let (Some(start), Some(at)) = (self.text.offset(function), self.text.offset(site))
+            else {
+                continue;
+            };
+            let trace =
+                arg_flow::trace_with(Abi::Win64, self.text.bytes, start, at - start + 0x100);
+            let Some(call) = trace.calls.iter().find(|call| call.ip == at) else {
+                continue;
+            };
+            let Some(Value::Returned(allocated_at)) = call.args[0] else {
+                continue;
+            };
+            if let Some(alloc) = trace
+                .calls
+                .iter()
+                .find(|call| call.ip == allocated_at)
+                .and_then(|call| call.target)
+            {
+                allocs.push(alloc);
+            }
+            releases.extend(
+                trace
+                    .calls
+                    .iter()
+                    .filter(|later| {
+                        later.ip > at && later.args[0] == Some(Value::Returned(allocated_at))
+                    })
+                    .filter_map(|later| later.target),
+            );
+        }
+        allocs.sort_unstable();
+        allocs.dedup();
+        releases.sort_unstable();
+        releases.dedup();
+        let mut pairs = allocs.iter().flat_map(|&alloc| {
+            releases.iter().filter_map(move |&release| {
+                cnet_packet::decode_api_with(
+                    Abi::Win64,
+                    self.text.bytes,
+                    alloc,
+                    init_offset,
+                    release,
+                )
+                .ok()
+                .map(|api| (alloc, release, api))
+            })
+        });
+        let (alloc, release, packet) = match (pairs.next(), pairs.next()) {
+            (Some(pair), None) => pair,
+            (None, _) => return Err("no CNetPacket Alloc/Release pair agrees with Init".to_owned()),
+            (Some(_), Some(_)) => {
+                return Err("several CNetPacket Alloc/Release pairs agree with Init".to_owned())
+            }
+        };
+        Ok(NativeDelivery {
+            packet_alloc: self.text.rva(alloc),
+            packet_release: self.text.rva(release),
+            packet,
+            work_item_site: self.work_item_site()?,
+        })
+    }
+
+    /// Decode the delayed-close post and check it against `CWorkItem`'s
+    /// vtable shape, the pool's `AddWorkItem` and the timer class.
+    fn work_item_site(&self) -> Result<WorkItemSite, String> {
+        let base = self.primary_vtable(WORK_ITEM_TYPE)?;
+        if base.slots.len() != WORK_ITEM_SLOTS
+            || WORK_ITEM_PURE_SLOTS
+                .iter()
+                .any(|&slot| base.slots[slot] != base.slots[WORK_ITEM_PURE_SLOTS[0]])
+        {
+            return Err("CWorkItem vtable shape differs".to_owned());
+        }
+        let delayed_close = self.primary_vtable(DELAYED_CLOSE_WORK_ITEM_TYPE)?;
+        let mut sites: Vec<u32> = self
+            .image
+            .lea_references(&[delayed_close.vtable_rva])
+            .into_iter()
+            .filter_map(|reference| self.functions.function_containing(self.image, reference))
+            .collect();
+        sites.dedup();
+        let site = match sites[..] {
+            [site] => site,
+            _ => return Err(format!("{} delayed-close posts", sites.len())),
+        };
+        let decoded =
+            work_item_site::decode_msvc(self.text.base as usize, self.text.bytes, site as usize)
+                .map_err(|error| format!("work item post: {error}"))?;
+        let add_work_item = u32::try_from(decoded.add_work_item).map_err(|_| "AddWorkItem RVA")?;
+        if !self
+            .functions_loading(ADD_WORK_ITEM_ASSERT)
+            .contains(&add_work_item)
+        {
+            return Err("the post does not enqueue through AddWorkItem".to_owned());
+        }
+        let in_data = self.image.section(".data").is_some_and(|data| {
+            (data.rva as usize..(data.rva + data.virtual_size) as usize)
+                .contains(&decoded.pool_slot)
+        });
+        if !in_data || decoded.pool_slot % 8 != 0 {
+            return Err("the work pool is not a pointer in .data".to_owned());
+        }
+        let timer = self.primary_vtable(CUMULATIVE_TIMER_TYPE)?;
+        if decoded.timer_vtable != timer.vtable_rva as usize {
+            return Err("the embedded timers are not CFastTimerCumulativeTimer".to_owned());
+        }
+        Ok(decoded)
     }
 }
