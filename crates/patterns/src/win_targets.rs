@@ -143,7 +143,43 @@ pub struct WindowsTargets {
     /// `CFamilySharing::GetLockingAccount(this, app)`; a `CUser` method here.
     pub get_locking_account: Result<u32, String>,
     pub native_delivery: Result<NativeDelivery, String>,
+    pub cloud_http: Result<CloudHttp, String>,
 }
+
+/// `CHTTPRequestJob::Start(client, handle, request, flag)` and the request,
+/// handle and response fields the local transfer path reads and writes.
+#[derive(Clone, Copy, Debug)]
+pub struct CloudHttp {
+    pub start: u32,
+    pub host: usize,
+    pub path: usize,
+    /// The request body `CUtlBuffer`'s data pointer and put position.
+    pub body_data: usize,
+    pub body_size: usize,
+    /// The streaming response handler, and the vtable offset of its
+    /// `(handler, handle, CUtlBuffer &)` body callback.
+    pub download_handler: usize,
+    pub download_body_slot: usize,
+    /// `CUtlBuffer(this, memory, size, flags)` over caller-owned memory, the
+    /// buffer Steam hands the body callback.
+    pub buffer_init: u32,
+    pub job_request: usize,
+    pub job_response: usize,
+    pub response_status: usize,
+}
+
+const HTTP_START_STRINGS: [&str; 2] = ["threaded work (proxy/dns)", "checking cache"];
+const HTTP_REQUEST_TYPE: &str = ".?AVCHTTPRequest@@";
+const HTTP_CLIENT_REQUEST_TYPE: &str = ".?AVCHTTPClientRequest@@";
+const HTTP_REQUEST_HANDLE_TYPE: &str = ".?AVCHTTPRequestHandle@@";
+const HTTP_CLIENT_RESPONSE_TYPE: &str = ".?AVCHTTPClientResponse@@";
+/// `CUtlBuffer` over external memory asserts a non-zero size.
+const UTL_BUFFER_SIZE_ASSERT: &str = "nSize != 0";
+/// `CUtlBuffer`: `CUtlMemory` (pointer, allocation count, grow size), then
+/// get and put positions.
+const UTL_BUFFER_PUT: usize = 0x14;
+/// The response constructor's initial status.
+const HTTP_STATUS_UNSET: u64 = 500;
 
 /// What native packet injection calls and builds, with addresses as RVAs.
 #[derive(Clone, Debug)]
@@ -279,6 +315,7 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         get_shader_cache_depot: context.get_shader_cache_depot(),
         get_locking_account: context.get_locking_account(),
         native_delivery,
+        cloud_http: context.cloud_http(),
         check_app_ownership,
         build_depot_dependency,
     })
@@ -1916,5 +1953,451 @@ impl Context<'_, '_> {
             return Err("the embedded timers are not CFastTimerCumulativeTimer".to_owned());
         }
         Ok(decoded)
+    }
+}
+
+/// Where a register's value came from, for [`Context::member_calls`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Held {
+    This,
+    ThisPlus(u64),
+    Arg(u8),
+}
+
+/// A direct call made with `this` or `this + offset` as its first argument.
+struct MemberCall {
+    target: u32,
+    first: Option<Held>,
+    second: Option<Held>,
+}
+
+/// Values the streaming body callback site is built from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SiteValue {
+    /// `[handle + 0x68]`, with the register that held the handle.
+    Request(Register),
+    Handler(u64, Register),
+    Vtable(u64, Register),
+    Stack(u64),
+}
+
+const VOLATILE: [Register; 7] = [
+    Register::RAX,
+    Register::RCX,
+    Register::RDX,
+    Register::R8,
+    Register::R9,
+    Register::R10,
+    Register::R11,
+];
+
+fn written_registers(
+    factory: &mut iced_x86::InstructionInfoFactory,
+    instruction: &Instruction,
+) -> Vec<Register> {
+    factory
+        .info(instruction)
+        .used_registers()
+        .iter()
+        .filter(|used| {
+            matches!(
+                used.access(),
+                iced_x86::OpAccess::Write
+                    | iced_x86::OpAccess::ReadWrite
+                    | iced_x86::OpAccess::CondWrite
+                    | iced_x86::OpAccess::ReadCondWrite
+            )
+        })
+        .map(|used| used.register().full_register())
+        .collect()
+}
+
+impl Context<'_, '_> {
+    fn cloud_http(&self) -> Result<CloudHttp, String> {
+        let start = self.http_start()?;
+        let (host, path, base) = self.http_request_strings()?;
+        let body_data = self.http_request_body(base, path)?;
+        let (job_request, job_response, response_status) = self.http_handle()?;
+        let (download_handler, download_body_slot, buffer_init) =
+            self.http_body_consumer(job_request as u64)?;
+        Ok(CloudHttp {
+            start,
+            host,
+            path,
+            body_data,
+            body_size: body_data + UTL_BUFFER_PUT,
+            download_handler,
+            download_body_slot,
+            buffer_init,
+            job_request,
+            job_response,
+            response_status,
+        })
+    }
+
+    /// `Start` marks the handle as waiting on the cache or on threaded work.
+    fn http_start(&self) -> Result<u32, String> {
+        let mut functions = self.functions_loading(HTTP_START_STRINGS[0]);
+        let second = self.functions_loading(HTTP_START_STRINGS[1]);
+        functions.retain(|function| second.contains(function));
+        let function = match functions[..] {
+            [function] => function,
+            _ => return Err(format!("{} HTTP job starts", functions.len())),
+        };
+        let trace = self.text.trace(function).ok_or("Start is outside .text")?;
+        if !(1..=3).all(|argument| trace.arguments_read.contains(&argument)) {
+            return Err("Start does not take the handle, request and flag".to_owned());
+        }
+        Ok(function)
+    }
+
+    /// Direct calls in `function` and what their first two arguments hold.
+    fn member_calls(&self, function: u32, window: usize) -> Vec<MemberCall> {
+        let mut factory = iced_x86::InstructionInfoFactory::new();
+        let mut held: std::collections::HashMap<Register, Held> = [
+            (Register::RCX, Held::This),
+            (Register::RDX, Held::Arg(1)),
+            (Register::R8, Held::Arg(2)),
+            (Register::R9, Held::Arg(3)),
+        ]
+        .into();
+        let mut calls = Vec::new();
+        for instruction in self.body(function, window) {
+            if instruction.flow_control() == FlowControl::Call
+                && instruction.op0_kind() == OpKind::NearBranch64
+            {
+                calls.push(MemberCall {
+                    target: instruction.near_branch_target() as u32,
+                    first: held.get(&Register::RCX).copied(),
+                    second: held.get(&Register::RDX).copied(),
+                });
+            }
+            if matches!(
+                instruction.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                for register in VOLATILE {
+                    held.remove(&register);
+                }
+                continue;
+            }
+            let value = match instruction.mnemonic() {
+                Mnemonic::Mov
+                    if instruction.op0_kind() == OpKind::Register
+                        && instruction.op1_kind() == OpKind::Register
+                        && instruction.op0_register().size() == 8 =>
+                {
+                    held.get(&instruction.op1_register()).copied()
+                }
+                Mnemonic::Lea
+                    if instruction.memory_index() == Register::None
+                        && held.get(&instruction.memory_base()) == Some(&Held::This) =>
+                {
+                    Some(Held::ThisPlus(instruction.memory_displacement64()))
+                }
+                _ => None,
+            };
+            for register in written_registers(&mut factory, &instruction) {
+                held.remove(&register);
+            }
+            if let Some(value) = value {
+                held.insert(instruction.op0_register(), value);
+            }
+        }
+        calls
+    }
+
+    /// `CHTTPClientRequest(this, method, host, path)` assigns the host and
+    /// path strings into the request after constructing its `CHTTPRequest`
+    /// base. Returns the two offsets and the base constructor.
+    fn http_request_strings(&self) -> Result<(usize, usize, u32), String> {
+        let mut found = Vec::new();
+        let candidates = self.functions_loading_vtable(HTTP_CLIENT_REQUEST_TYPE)?;
+        for function in candidates {
+            let calls = self.member_calls(function, 0x200);
+            let assigned = |argument: u8| {
+                calls
+                    .iter()
+                    .find_map(|call| match (call.first, call.second) {
+                        (Some(Held::ThisPlus(offset)), Some(Held::Arg(held)))
+                            if held == argument =>
+                        {
+                            Some((call.target, offset))
+                        }
+                        _ => None,
+                    })
+            };
+            let base = calls
+                .iter()
+                .find(|call| call.first == Some(Held::This))
+                .map(|call| call.target);
+            if let (Some((host_assign, host)), Some((path_assign, path)), Some(base)) =
+                (assigned(2), assigned(3), base)
+            {
+                if host_assign == path_assign && self.loads_vtable_of(base, HTTP_REQUEST_TYPE) {
+                    found.push((host as usize, path as usize, base));
+                }
+            }
+        }
+        found.dedup();
+        match found[..] {
+            [found] => Ok(found),
+            _ => Err(format!("{} HTTP request constructors", found.len())),
+        }
+    }
+
+    fn functions_loading_vtable(&self, type_name: &str) -> Result<Vec<u32>, String> {
+        let vtable = self.primary_vtable(type_name)?;
+        let mut functions: Vec<u32> = self
+            .image
+            .lea_references(&[vtable.vtable_rva])
+            .into_iter()
+            .filter_map(|reference| self.functions.function_containing(self.image, reference))
+            .collect();
+        functions.sort_unstable();
+        functions.dedup();
+        Ok(functions)
+    }
+
+    /// The base constructor builds the body `CUtlBuffer` in place after the
+    /// strings: the member constructor that clears four words and returns.
+    fn http_request_body(&self, base: u32, path: usize) -> Result<usize, String> {
+        let mut bodies: Vec<usize> = self
+            .member_calls(base, 0x200)
+            .into_iter()
+            .filter_map(|call| match call.first {
+                Some(Held::ThisPlus(offset))
+                    if offset as usize > path && self.clears_utl_buffer(call.target) =>
+                {
+                    Some(offset as usize)
+                }
+                _ => None,
+            })
+            .collect();
+        bodies.dedup();
+        match bodies[..] {
+            [body] => Ok(body),
+            _ => Err(format!("{} request body buffers", bodies.len())),
+        }
+    }
+
+    fn clears_utl_buffer(&self, function: u32) -> bool {
+        let body = self.body(function, 0x40);
+        let clears = |offset: u64| {
+            body.iter().any(|instruction| {
+                instruction.mnemonic() == Mnemonic::Mov
+                    && instruction.op0_kind() == OpKind::Memory
+                    && instruction.memory_base() == Register::RCX
+                    && instruction.memory_index() == Register::None
+                    && instruction.memory_displacement64() == offset
+                    && instruction.memory_size().size() == 8
+            })
+        };
+        body.len() < 16
+            && body
+                .iter()
+                .any(|instruction| instruction.mnemonic() == Mnemonic::Ret)
+            && [0, 8, 0x10, 0x18].into_iter().all(clears)
+    }
+
+    /// Steam hands a received body to the streaming handler through a stack
+    /// `CUtlBuffer` over the received bytes: `handler = [[handle + request] +
+    /// offset]`, then `handler->vtable[slot](handler, handle, &buffer)`.
+    fn http_body_consumer(&self, request: u64) -> Result<(usize, usize, u32), String> {
+        let constructors = self.functions_loading(UTL_BUFFER_SIZE_ASSERT);
+        // Thin wrappers that forward to the constructor are called too.
+        let mut builders = constructors.clone();
+        for &constructor in &constructors {
+            for site in self.call_sites(constructor) {
+                if let Some(wrapper) = self.functions.function_containing(self.image, site) {
+                    if self.body(wrapper, 0x20).len() < 12 {
+                        builders.push(wrapper);
+                    }
+                }
+            }
+        }
+        builders.sort_unstable();
+        builders.dedup();
+        let mut sites: Vec<u32> = builders
+            .iter()
+            .flat_map(|&builder| self.call_sites(builder))
+            .filter_map(|site| self.functions.function_containing(self.image, site))
+            .collect();
+        sites.sort_unstable();
+        sites.dedup();
+        let mut found: Vec<(usize, usize, u32)> = sites
+            .into_iter()
+            .flat_map(|function| self.body_consumer_calls(function, &builders, request))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        match found[..] {
+            [found] => Ok(found),
+            _ => Err(format!("{} streaming body consumers", found.len())),
+        }
+    }
+
+    fn body_consumer_calls(
+        &self,
+        function: u32,
+        builders: &[u32],
+        request: u64,
+    ) -> Vec<(usize, usize, u32)> {
+        use SiteValue::*;
+        let mut factory = iced_x86::InstructionInfoFactory::new();
+        let mut held: std::collections::HashMap<Register, SiteValue> =
+            std::collections::HashMap::new();
+        let mut built: Vec<(u64, u32)> = Vec::new();
+        let mut found = Vec::new();
+        for instruction in self.body(function, 0x1000) {
+            if instruction.flow_control() == FlowControl::Call
+                && instruction.op0_kind() == OpKind::NearBranch64
+            {
+                let target = instruction.near_branch_target() as u32;
+                if let (true, Some(Stack(offset))) =
+                    (builders.contains(&target), held.get(&Register::RCX))
+                {
+                    built.push((*offset, target));
+                }
+            }
+            if instruction.flow_control() == FlowControl::IndirectCall
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_index() == Register::None
+            {
+                if let (
+                    Some(&Vtable(vtable_handler, vtable_handle)),
+                    Some(&Handler(handler, handle)),
+                    Some(&Stack(buffer)),
+                ) = (
+                    held.get(&instruction.memory_base()),
+                    held.get(&Register::RCX),
+                    held.get(&Register::R8),
+                ) {
+                    let builder = built.iter().find(|(offset, _)| *offset == buffer);
+                    if let Some(&(_, builder)) = builder.filter(|_| {
+                        vtable_handler == handler
+                            && vtable_handle == handle
+                            && handle == Register::RDX
+                    }) {
+                        found.push((
+                            handler as usize,
+                            instruction.memory_displacement64() as usize,
+                            builder,
+                        ));
+                    }
+                }
+            }
+            if matches!(
+                instruction.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            ) {
+                for register in VOLATILE {
+                    held.remove(&register);
+                }
+                held.retain(|_, value| {
+                    !matches!(value, Request(r) | Handler(_, r) | Vtable(_, r) if VOLATILE.contains(r))
+                });
+                continue;
+            }
+            let value = if instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Memory
+                && instruction.memory_index() == Register::None
+            {
+                let base = instruction.memory_base();
+                let offset = instruction.memory_displacement64();
+                match (instruction.mnemonic(), held.get(&base)) {
+                    (Mnemonic::Lea, _) if base == Register::RSP => Some(Stack(offset)),
+                    (Mnemonic::Mov, None) if offset == request => Some(Request(base)),
+                    (Mnemonic::Mov, Some(&Request(handle))) if (0x80..0x200).contains(&offset) => {
+                        Some(Handler(offset, handle))
+                    }
+                    (Mnemonic::Mov, Some(&Handler(handler, handle))) if offset == 0 => {
+                        Some(Vtable(handler, handle))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let written = written_registers(&mut factory, &instruction);
+            for register in &written {
+                held.remove(register);
+            }
+            held.retain(|_, value| {
+                !matches!(value, Request(r) | Handler(_, r) | Vtable(_, r) if written.contains(r))
+            });
+            if let Some(value) = value {
+                held.insert(instruction.op0_register(), value);
+            }
+        }
+        found
+    }
+
+    /// `CHTTPRequestHandle(this, request, client, response)` keeps the
+    /// request and creates a `CHTTPClientResponse` when none is shared, whose
+    /// constructor starts the status at 500.
+    fn http_handle(&self) -> Result<(usize, usize, usize), String> {
+        let constructors: Vec<u32> = self
+            .functions_loading_vtable(HTTP_REQUEST_HANDLE_TYPE)?
+            .into_iter()
+            .filter(|&function| self.loads_vtable_of(function, HTTP_CLIENT_RESPONSE_TYPE))
+            .collect();
+        let function = match constructors[..] {
+            [function] => function,
+            _ => return Err(format!("{} HTTP handle constructors", constructors.len())),
+        };
+        let offset = self
+            .text
+            .offset(function)
+            .ok_or("handle is outside .text")?;
+        let trace = arg_flow::trace_through_jumps(Abi::Win64, self.text.bytes, offset, 0x600);
+        let request = trace
+            .stores
+            .iter()
+            .find(|store| {
+                store.object == Value::Arg(0)
+                    && store.value == Some(Value::Arg(1))
+                    && store.width == 8
+            })
+            .and_then(|store| usize::try_from(store.offset).ok())
+            .ok_or("the handle does not keep its request")?;
+        let allocation = |at: usize| {
+            trace
+                .calls
+                .iter()
+                .any(|call| call.ip == at && matches!(call.args[0], Some(Value::Imm(_))))
+        };
+        let (response, allocated_at) = trace
+            .stores
+            .iter()
+            .find_map(|store| match store.value {
+                Some(Value::Returned(at))
+                    if store.object == Value::Arg(0) && store.width == 8 && allocation(at) =>
+                {
+                    Some((usize::try_from(store.offset).ok()?, at))
+                }
+                _ => None,
+            })
+            .ok_or("the handle does not keep a new response")?;
+        let response_constructor = trace
+            .calls
+            .iter()
+            .find(|call| {
+                call.args[0] == Some(Value::Returned(allocated_at)) && call.target.is_some()
+            })
+            .and_then(|call| call.target)
+            .ok_or("the new response is not constructed")?;
+        let response_trace =
+            arg_flow::trace_with(Abi::Win64, self.text.bytes, response_constructor, 0x100);
+        let mut statuses = response_trace.stores.iter().filter(|store| {
+            store.object == Value::Arg(0)
+                && store.width == 4
+                && store.value == Some(Value::Imm(HTTP_STATUS_UNSET as i64))
+        });
+        let status = match (statuses.next(), statuses.next()) {
+            (Some(store), None) => usize::try_from(store.offset).map_err(|_| "status offset")?,
+            _ => return Err("the response does not start its status at 500".to_owned()),
+        };
+        Ok((request, response, status))
     }
 }

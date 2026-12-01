@@ -262,6 +262,10 @@ fn print_pe(
     show("GetShaderCacheDepot", rva(&targets.get_shader_cache_depot));
     show("GetLockingAccount", rva(&targets.get_locking_account));
     show(
+        "cloud HTTP",
+        targets.cloud_http.as_ref().map(|http| format!("{http:x?}")),
+    );
+    show(
         "native delivery",
         targets.native_delivery.as_ref().map(|delivery| {
             format!(
