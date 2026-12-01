@@ -15,7 +15,7 @@
 
 [hotfix]
 format = 1
-architecture = "arm64"
+architecture = "macos-arm64"
 
 [steamclient."CUser::CheckAppOwnership"]
 follow = "entry"

@@ -62,7 +62,8 @@ pub mod arm64 {
             Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. } => from(rt),
             Insn::CmpImm { rn, .. } | Insn::TstImm { rn, .. } => from(rn),
             Insn::CmpReg { rn, rm } => from(rn) || from(rm),
-            Insn::Load { rn, .. } | Insn::AddImm { rn, .. } => from(rn),
+            // GCC narrows the separator byte with an AND before keeping it.
+            Insn::Load { rn, .. } | Insn::AddImm { rn, .. } | Insn::AndImm { rn, .. } => from(rn),
             _ => false,
         }
     }
@@ -115,6 +116,16 @@ pub mod arm64 {
                 0xD65F_03C0, // ret
             ]);
             assert_eq!(decode_abi(&one_extra, 0), None);
+            let narrowed = bytes(&[
+                0x1200_1C97, // and w23, w4, #0xff
+                0x2A03_03F6, // mov w22, w3
+                0xAA01_03F5, // mov x21, x1
+                0xD65F_03C0, // ret
+            ]);
+            assert_eq!(
+                decode_abi(&narrowed, 0),
+                Some(EnvWriterAbi::KeyValueSeparator)
+            );
         }
     }
 }

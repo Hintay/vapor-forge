@@ -5,10 +5,11 @@ use std::path::Path;
 use std::process::Command;
 
 /// Every shipped pattern file: architecture key, file name, generated table.
-const PATTERN_FILES: [(&str, &str, &str); 3] = [
+const PATTERN_FILES: [(&str, &str, &str); 4] = [
     ("x86", "x86.toml", "EMBEDDED_X86"),
     ("x86_64", "x86_64.toml", "EMBEDDED_X86_64"),
-    ("arm64", "macos-arm64.toml", "EMBEDDED_ARM64"),
+    ("macos-arm64", "macos-arm64.toml", "EMBEDDED_MACOS_ARM64"),
+    ("linux-arm64", "linux-arm64.toml", "EMBEDDED_LINUX_ARM64"),
 ];
 
 fn main() {
@@ -17,7 +18,8 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_architecture = match (target_os.as_str(), target_arch.as_str()) {
-        ("macos", "aarch64") => "arm64",
+        ("macos", "aarch64") => "macos-arm64",
+        ("linux", "aarch64") => "linux-arm64",
         ("linux", "x86_64") => "x86_64",
         _ => "x86",
     };

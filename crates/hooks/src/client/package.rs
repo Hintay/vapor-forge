@@ -548,8 +548,12 @@ fn resolve_appinfo_lookup(code: &CodeRegion) {
         return;
     };
     #[cfg(target_arch = "aarch64")]
-    let decoded =
-        vapor_forge_patterns::appinfo_cache::arm64::decode(code.base, code.bytes, remove as usize);
+    let decoded = vapor_forge_patterns::appinfo_cache::arm64::decode(
+        code.base,
+        code.bytes,
+        remove as usize,
+        &crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
+    );
     #[cfg(not(target_arch = "aarch64"))]
     let decoded = vapor_forge_patterns::appinfo_cache::decode(
         usize::BITS,
@@ -590,8 +594,11 @@ fn resolve_appinfo_lookup(code: &CodeRegion) {
 
 fn resolve_engine_work_item_site(code: &CodeRegion) {
     #[cfg(target_arch = "aarch64")]
-    let discovered =
-        vapor_forge_patterns::engine_work_item_site::arm64::discover(code.base, code.bytes);
+    let discovered = vapor_forge_patterns::engine_work_item_site::arm64::discover(
+        code.base,
+        code.bytes,
+        &crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
+    );
     #[cfg(not(target_arch = "aarch64"))]
     let discovered =
         vapor_forge_patterns::engine_work_item_site::discover(usize::BITS, code.base, code.bytes);

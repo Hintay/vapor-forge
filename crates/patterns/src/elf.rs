@@ -1,5 +1,20 @@
 const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
+const DT_NULL: u64 = 0;
+const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const R_X86_64_RELATIVE: u32 = 8;
+const R_AARCH64_RELATIVE: u32 = 1027;
 const PF_X: u32 = 0x1;
+/// `e_machine` of AArch64 objects.
+pub const EM_AARCH64: u16 = 183;
+/// `.eh_frame_hdr` pointer encodings this reader accepts: `eh_frame_ptr` as
+/// pc-relative sdata4, the FDE count as udata4 and the search table as
+/// sdata4 pairs relative to the header.
+const DW_EH_PE_PCREL_SDATA4: u8 = 0x1b;
+const DW_EH_PE_UDATA4: u8 = 0x03;
+const DW_EH_PE_DATAREL_SDATA4: u8 = 0x3b;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ElfClass {
@@ -45,7 +60,12 @@ impl LoadSegment {
 pub struct ElfImage<'a> {
     data: &'a [u8],
     pub class: ElfClass,
+    pub machine: u16,
     pub loads: Vec<LoadSegment>,
+    /// File offset and vaddr of `PT_GNU_EH_FRAME`, when present.
+    eh_frame_hdr: Option<(u64, u64)>,
+    /// File offset and size of `PT_DYNAMIC`, when present.
+    dynamic: Option<(u64, u64)>,
 }
 
 impl<'a> ElfImage<'a> {
@@ -62,14 +82,113 @@ impl<'a> ElfImage<'a> {
             Some(2) => ElfClass::Elf64,
             _ => return Err("unsupported ELF class".to_owned()),
         };
-        let loads = match class {
-            ElfClass::Elf32 => parse_loads_elf32(data)?,
-            ElfClass::Elf64 => parse_loads_elf64(data)?,
+        let machine = read_u16(data, 18)?;
+        let headers = match class {
+            ElfClass::Elf32 => parse_headers_elf32(data)?,
+            ElfClass::Elf64 => parse_headers_elf64(data)?,
         };
+        let loads: Vec<_> = headers
+            .iter()
+            .filter(|(kind, _)| *kind == PT_LOAD)
+            .map(|(_, segment)| *segment)
+            .collect();
         if loads.is_empty() {
             return Err("ELF file has no PT_LOAD segments".to_owned());
         }
-        Ok(Self { data, class, loads })
+        let eh_frame_hdr = headers
+            .iter()
+            .find(|(kind, _)| *kind == PT_GNU_EH_FRAME)
+            .map(|(_, segment)| (segment.offset, segment.vaddr));
+        let dynamic = headers
+            .iter()
+            .find(|(kind, _)| *kind == PT_DYNAMIC)
+            .map(|(_, segment)| (segment.offset, segment.filesz));
+        Ok(Self {
+            data,
+            class,
+            machine,
+            loads,
+            eh_frame_hdr,
+            dynamic,
+        })
+    }
+
+    /// Targets of the 64-bit `RELATIVE` relocations: each pointer slot's
+    /// vaddr mapped to the vaddr the loader stores there.
+    pub fn relative_relocations(&self) -> Result<std::collections::HashMap<u64, u64>, String> {
+        if self.class != ElfClass::Elf64 {
+            return Err("RELATIVE relocations are read from 64-bit images only".to_owned());
+        }
+        let (offset, size) = self
+            .dynamic
+            .ok_or_else(|| "ELF file has no PT_DYNAMIC".to_owned())?;
+        let (mut rela, mut rela_size) = (None, None);
+        for entry in (offset..offset + size).step_by(16) {
+            let tag = read_u64(self.data, entry as usize)?;
+            let value = read_u64(self.data, entry as usize + 8)?;
+            match tag {
+                DT_NULL => break,
+                DT_RELA => rela = Some(value),
+                DT_RELASZ => rela_size = Some(value),
+                _ => {}
+            }
+        }
+        let (Some(rela), Some(rela_size)) = (rela, rela_size) else {
+            return Ok(std::collections::HashMap::new());
+        };
+        let start = self
+            .va_to_offset(rela)
+            .ok_or_else(|| "DT_RELA is outside the file".to_owned())?;
+        let kind = if self.machine == EM_AARCH64 {
+            R_AARCH64_RELATIVE
+        } else {
+            R_X86_64_RELATIVE
+        };
+        let mut targets = std::collections::HashMap::new();
+        for record in (start..start + rela_size as usize).step_by(24) {
+            let slot = read_u64(self.data, record)?;
+            let info = read_u64(self.data, record + 8)?;
+            let addend = read_u64(self.data, record + 16)?;
+            if info as u32 == kind {
+                targets.insert(slot, addend);
+            }
+        }
+        Ok(targets)
+    }
+
+    pub fn is_aarch64(&self) -> bool {
+        self.class == ElfClass::Elf64 && self.machine == EM_AARCH64
+    }
+
+    /// Function entry addresses from the `.eh_frame_hdr` search table, in
+    /// ascending order. Every function with unwind information has an entry.
+    pub fn eh_frame_function_starts(&self) -> Result<Vec<u64>, String> {
+        let (offset, vaddr) = self
+            .eh_frame_hdr
+            .ok_or_else(|| "ELF file has no PT_GNU_EH_FRAME".to_owned())?;
+        let offset = offset as usize;
+        let header = self
+            .data
+            .get(offset..offset + 12)
+            .ok_or_else(|| ".eh_frame_hdr is truncated".to_owned())?;
+        if header[0] != 1
+            || header[1] != DW_EH_PE_PCREL_SDATA4
+            || header[2] != DW_EH_PE_UDATA4
+            || header[3] != DW_EH_PE_DATAREL_SDATA4
+        {
+            return Err(format!(
+                "unsupported .eh_frame_hdr encoding {:02x?}",
+                &header[..4]
+            ));
+        }
+        let count = read_u32(self.data, offset + 8)? as usize;
+        let table = offset + 12;
+        let mut starts = Vec::with_capacity(count);
+        for index in 0..count {
+            let relative = read_u32(self.data, table + index * 8)? as i32;
+            starts.push(vaddr.wrapping_add_signed(i64::from(relative)));
+        }
+        Ok(starts)
     }
 
     pub fn word_size(&self) -> usize {
@@ -165,41 +284,49 @@ pub struct ExecutableSegment<'a> {
     pub elf_class: ElfClass,
 }
 
-fn parse_loads_elf32(data: &[u8]) -> Result<Vec<LoadSegment>, String> {
+fn parse_headers_elf32(data: &[u8]) -> Result<Vec<(u32, LoadSegment)>, String> {
     let phoff = read_u32(data, 28)? as usize;
     let phentsize = read_u16(data, 42)? as usize;
     let phnum = read_u16(data, 44)? as usize;
     let mut loads = Vec::new();
     for idx in 0..phnum {
         let off = phoff + idx * phentsize;
-        if read_u32(data, off)? == PT_LOAD {
-            loads.push(LoadSegment {
-                offset: read_u32(data, off + 4)? as u64,
-                vaddr: read_u32(data, off + 8)? as u64,
-                filesz: read_u32(data, off + 16)? as u64,
-                memsz: read_u32(data, off + 20)? as u64,
-                flags: read_u32(data, off + 24)?,
-            });
+        let kind = read_u32(data, off)?;
+        if kind == PT_LOAD || kind == PT_GNU_EH_FRAME || kind == PT_DYNAMIC {
+            loads.push((
+                kind,
+                LoadSegment {
+                    offset: read_u32(data, off + 4)? as u64,
+                    vaddr: read_u32(data, off + 8)? as u64,
+                    filesz: read_u32(data, off + 16)? as u64,
+                    memsz: read_u32(data, off + 20)? as u64,
+                    flags: read_u32(data, off + 24)?,
+                },
+            ));
         }
     }
     Ok(loads)
 }
 
-fn parse_loads_elf64(data: &[u8]) -> Result<Vec<LoadSegment>, String> {
+fn parse_headers_elf64(data: &[u8]) -> Result<Vec<(u32, LoadSegment)>, String> {
     let phoff = read_u64(data, 32)? as usize;
     let phentsize = read_u16(data, 54)? as usize;
     let phnum = read_u16(data, 56)? as usize;
     let mut loads = Vec::new();
     for idx in 0..phnum {
         let off = phoff + idx * phentsize;
-        if read_u32(data, off)? == PT_LOAD {
-            loads.push(LoadSegment {
-                flags: read_u32(data, off + 4)?,
-                offset: read_u64(data, off + 8)?,
-                vaddr: read_u64(data, off + 16)?,
-                filesz: read_u64(data, off + 32)?,
-                memsz: read_u64(data, off + 40)?,
-            });
+        let kind = read_u32(data, off)?;
+        if kind == PT_LOAD || kind == PT_GNU_EH_FRAME || kind == PT_DYNAMIC {
+            loads.push((
+                kind,
+                LoadSegment {
+                    flags: read_u32(data, off + 4)?,
+                    offset: read_u64(data, off + 8)?,
+                    vaddr: read_u64(data, off + 16)?,
+                    filesz: read_u64(data, off + 32)?,
+                    memsz: read_u64(data, off + 40)?,
+                },
+            ));
         }
     }
     Ok(loads)
@@ -265,6 +392,71 @@ mod tests {
 
         assert!(image.in_module(0x1010));
         assert_eq!(image.va_to_offset(0x1010), None);
+    }
+
+    /// An AArch64 image: one load segment, `.eh_frame_hdr` at 0x200 listing
+    /// two functions, and `PT_DYNAMIC` at 0x300 pointing at two relocations
+    /// at 0x400, one RELATIVE.
+    fn aarch64_image() -> Vec<u8> {
+        let mut data = vec![0u8; 0x500];
+        data[..4].copy_from_slice(b"\x7fELF");
+        data[4] = 2;
+        data[5] = 1;
+        data[18..20].copy_from_slice(&super::EM_AARCH64.to_le_bytes());
+        data[32..40].copy_from_slice(&0x40u64.to_le_bytes());
+        data[54..56].copy_from_slice(&56u16.to_le_bytes());
+        data[56..58].copy_from_slice(&3u16.to_le_bytes());
+        let headers = [
+            (1u32, 5u32, 0u64, 0x500u64),
+            (0x6474_e550, 4, 0x200, 0x20),
+            (2, 6, 0x300, 0x30),
+        ];
+        for (index, (kind, flags, offset, size)) in headers.into_iter().enumerate() {
+            let at = 0x40 + index * 56;
+            data[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+            data[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+            data[at + 8..at + 16].copy_from_slice(&offset.to_le_bytes());
+            data[at + 16..at + 24].copy_from_slice(&offset.to_le_bytes());
+            data[at + 32..at + 40].copy_from_slice(&size.to_le_bytes());
+            data[at + 40..at + 48].copy_from_slice(&size.to_le_bytes());
+        }
+        // version 1, eh_frame_ptr pcrel sdata4, count udata4, table datarel sdata4
+        data[0x200..0x204].copy_from_slice(&[1, 0x1b, 0x03, 0x3b]);
+        data[0x208..0x20c].copy_from_slice(&2u32.to_le_bytes());
+        for (index, function) in [0x100i32, 0x180].into_iter().enumerate() {
+            let at = 0x20c + index * 8;
+            data[at..at + 4].copy_from_slice(&(function - 0x200).to_le_bytes());
+        }
+        for (index, (tag, value)) in [(7u64, 0x400u64), (8, 48), (0, 0)].into_iter().enumerate() {
+            let at = 0x300 + index * 16;
+            data[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+            data[at + 8..at + 16].copy_from_slice(&value.to_le_bytes());
+        }
+        // R_AARCH64_RELATIVE at 0x480, R_AARCH64_GLOB_DAT at 0x488.
+        for (index, (slot, kind, addend)) in [(0x480u64, 1027u64, 0x1234u64), (0x488, 1025, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let at = 0x400 + index * 24;
+            data[at..at + 8].copy_from_slice(&slot.to_le_bytes());
+            data[at + 8..at + 16].copy_from_slice(&kind.to_le_bytes());
+            data[at + 16..at + 24].copy_from_slice(&addend.to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn reads_aarch64_function_starts_and_relative_relocations() {
+        let data = aarch64_image();
+        let image = ElfImage::parse(&data).unwrap();
+        assert!(image.is_aarch64());
+        assert_eq!(
+            image.eh_frame_function_starts().unwrap(),
+            vec![0x100, 0x180]
+        );
+        let relocations = image.relative_relocations().unwrap();
+        assert_eq!(relocations.len(), 1);
+        assert_eq!(relocations.get(&0x480), Some(&0x1234));
     }
 
     #[test]

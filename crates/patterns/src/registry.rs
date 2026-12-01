@@ -15,7 +15,10 @@ const MAX_HOTFIX_PROLOGUE_BYTES: usize = 64;
 pub enum PatternArchitecture {
     X86,
     X86_64,
-    Arm64,
+    /// The arm64 slice of the macOS client (Apple clang).
+    MacosArm64,
+    /// The Linux steamrtarm64 client (GCC).
+    LinuxArm64,
 }
 
 impl PatternArchitecture {
@@ -24,8 +27,10 @@ impl PatternArchitecture {
             Some(Self::X86)
         } else if cfg!(target_arch = "x86_64") {
             Some(Self::X86_64)
-        } else if cfg!(target_arch = "aarch64") {
-            Some(Self::Arm64)
+        } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+            Some(Self::MacosArm64)
+        } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+            Some(Self::LinuxArm64)
         } else {
             None
         }
@@ -35,7 +40,8 @@ impl PatternArchitecture {
         match self {
             Self::X86 => "x86",
             Self::X86_64 => "x86_64",
-            Self::Arm64 => "arm64",
+            Self::MacosArm64 => "macos-arm64",
+            Self::LinuxArm64 => "linux-arm64",
         }
     }
 
@@ -43,7 +49,8 @@ impl PatternArchitecture {
         match value {
             "x86" => Ok(Self::X86),
             "x86_64" => Ok(Self::X86_64),
-            "arm64" => Ok(Self::Arm64),
+            "macos-arm64" => Ok(Self::MacosArm64),
+            "linux-arm64" => Ok(Self::LinuxArm64),
             _ => Err(format!("unsupported hotfix architecture {value:?}")),
         }
     }
@@ -119,7 +126,8 @@ pub fn embedded_patterns(architecture: PatternArchitecture) -> &'static [Pattern
     match architecture {
         PatternArchitecture::X86 => EMBEDDED_X86,
         PatternArchitecture::X86_64 => EMBEDDED_X86_64,
-        PatternArchitecture::Arm64 => EMBEDDED_ARM64,
+        PatternArchitecture::MacosArm64 => EMBEDDED_MACOS_ARM64,
+        PatternArchitecture::LinuxArm64 => EMBEDDED_LINUX_ARM64,
     }
 }
 
@@ -1110,8 +1118,12 @@ pattern = "AA ? CC"
                 include_str!("../../../res/patterns/x86_64.toml"),
             ),
             (
-                PatternArchitecture::Arm64,
+                PatternArchitecture::MacosArm64,
                 include_str!("../../../res/patterns/macos-arm64.toml"),
+            ),
+            (
+                PatternArchitecture::LinuxArm64,
+                include_str!("../../../res/patterns/linux-arm64.toml"),
             ),
         ];
         for (architecture, text) in shipped {

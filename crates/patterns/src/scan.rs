@@ -86,14 +86,27 @@ impl<'a> CodeView<'a> {
         if is_macho(data) {
             return Self::from_macho(&MachOImage::parse(data, MachCpu::Arm64)?);
         }
-        let segment = ElfImage::parse(data)?.largest_executable_segment()?;
-        Ok(Self {
-            bytes: segment.bytes,
-            arch: match segment.elf_class {
+        let image = ElfImage::parse(data)?;
+        let segment = image.largest_executable_segment()?;
+        let (arch, function_starts) = if image.is_aarch64() {
+            let starts = image
+                .eh_frame_function_starts()?
+                .into_iter()
+                .filter_map(|address| usize::try_from(address.checked_sub(segment.vaddr)?).ok())
+                .filter(|&offset| offset < segment.bytes.len())
+                .collect();
+            (CodeArch::Arm64, starts)
+        } else {
+            let arch = match segment.elf_class {
                 ElfClass::Elf32 => CodeArch::X86,
                 ElfClass::Elf64 => CodeArch::X86_64,
-            },
-            function_starts: Vec::new(),
+            };
+            (arch, Vec::new())
+        };
+        Ok(Self {
+            bytes: segment.bytes,
+            arch,
+            function_starts,
             file_offset: segment.file_offset,
             vaddr: segment.vaddr,
         })
@@ -287,7 +300,7 @@ pub fn select_variants_for_library_path<'a>(
         .components()
         .filter_map(|part| part.as_os_str().to_str())
         .fold(None, |family, component| match component {
-            "steamrt32" | "steamrt64" => Some(LibraryFamily::SteamRt),
+            "steamrt32" | "steamrt64" | "steamrtarm64" => Some(LibraryFamily::SteamRt),
             "ubuntu12_32" | "ubuntu12_64" | "linux32" | "linux64" if family.is_none() => {
                 Some(LibraryFamily::Ordinary)
             }

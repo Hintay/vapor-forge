@@ -364,7 +364,7 @@ pub mod arm64 {
         AppInfoLookup, TreeLayout, MAX_CACHE_OFFSET, MIN_CACHE_OFFSET, REBUILD_WINDOW,
         SITE_LICENSE_WINDOW,
     };
-    use crate::arm64::{decode as decode_insn, trace, Insn, Origin, ZR_OR_SP};
+    use crate::arm64::{decode as decode_insn, trace, GotReader, Insn, Origin, ZR_OR_SP};
 
     const LOOKUP_WINDOW: usize = 0x100;
 
@@ -400,6 +400,8 @@ pub mod arm64 {
     #[derive(Clone, Copy, PartialEq)]
     enum Value {
         Constant(u64),
+        /// The address a GOT entry holds: the global's slot.
+        GotEntry(u64),
         Global(u64),
         Field(u64, u64),
     }
@@ -407,7 +409,11 @@ pub mod arm64 {
     /// Calls in the rebuild whose first argument is `global + offset`, with
     /// the global slot and the offset. A linear walk: the loop reloads the
     /// engine right before each lookup.
-    fn engine_member_calls(code: &[u8], rebuild: usize) -> Vec<(usize, u64, u64)> {
+    fn engine_member_calls(
+        code: &[u8],
+        rebuild: usize,
+        got: GotReader<'_>,
+    ) -> Vec<(usize, u64, u64)> {
         let mut registers: [Option<Value>; 32] = [None; 32];
         let mut calls = Vec::new();
         let end = code.len().min(rebuild.saturating_add(REBUILD_WINDOW));
@@ -430,7 +436,11 @@ pub mod arm64 {
                     registers[..=18].fill(None);
                     continue;
                 }
-                Insn::Ret => break,
+                // GCC places early exits before later blocks of the body.
+                Insn::Ret => {
+                    registers = [None; 32];
+                    continue;
+                }
                 Insn::MovImm { rd, value } => Some((rd, Some(Value::Constant(value)))),
                 Insn::Adrp { rd, page } => Some((rd, Some(Value::Constant(page as u64)))),
                 Insn::MovReg { rd, rm } => Some((rd, get(rm))),
@@ -462,14 +472,23 @@ pub mod arm64 {
                 Insn::Load {
                     rt,
                     rn,
-                    offset: 0,
+                    offset,
                     size: 8,
                     simd: false,
                     ..
                 } => Some((
                     rt,
-                    match get(rn) {
-                        Some(Value::Constant(slot)) => Some(Value::Global(slot)),
+                    match (get(rn), offset) {
+                        (Some(Value::Constant(slot)), 0) => Some(Value::Global(slot)),
+                        // `ldr x, [page, #entry]`: a GOT entry, holding the
+                        // engine slot's address.
+                        (Some(Value::Constant(page)), _) => {
+                            usize::try_from(page.wrapping_add(offset as u64))
+                                .ok()
+                                .and_then(got)
+                                .map(|slot| Value::GotEntry(slot as u64))
+                        }
+                        (Some(Value::GotEntry(slot)), 0) => Some(Value::Global(slot)),
                         _ => None,
                     },
                 )),
@@ -546,9 +565,17 @@ pub mod arm64 {
                 if step.origin(rn) == Some(Origin::Argument(1))
                     || step.origin(rm) == Some(Origin::Argument(1)))
         });
-        let right_child = steps.iter().any(
-            |step| matches!(step.insn, Insn::AddImm { imm, .. } if imm == TreeLayout::RIGHT as u64),
-        );
+        // The right child index, through `add #RIGHT` or (GCC) a load at it.
+        let right_child = steps.iter().any(|step| match step.insn {
+            Insn::AddImm { imm, .. } => imm == TreeLayout::RIGHT as u64,
+            Insn::Load {
+                offset,
+                size: 4,
+                simd: false,
+                ..
+            } => offset == TreeLayout::RIGHT as i64,
+            _ => false,
+        });
         // `ldr w, [nodes, index]` or, after adding the child offset, `ldr w, [x]`.
         let child_load = steps.iter().any(|step| {
             matches!(
@@ -614,12 +641,13 @@ pub mod arm64 {
         code_base: usize,
         code: &[u8],
         remove_site_licenses: usize,
+        got: GotReader<'_>,
     ) -> Result<AppInfoLookup, &'static str> {
         let entry = remove_site_licenses
             .checked_sub(code_base)
             .ok_or("site-license removal precedes the code region")?;
         let rebuild = rebuild_call(code, entry)?;
-        for (target, slot, cache_offset) in engine_member_calls(code, rebuild) {
+        for (target, slot, cache_offset) in engine_member_calls(code, rebuild, got) {
             if !(MIN_CACHE_OFFSET as u64..MAX_CACHE_OFFSET as u64).contains(&cache_offset) {
                 continue;
             }
@@ -689,7 +717,7 @@ pub mod arm64 {
                 0x3940_5109, // ldrb w9, [x8, #0x14]
                 0xD65F_03C0, // ret
             ]);
-            let lookup = decode(0, &bytes(&words), 0).unwrap();
+            let lookup = decode(0, &bytes(&words), 0, &|_| None).unwrap();
             assert_eq!(lookup.rebuild, 0x40);
             assert_eq!(lookup.get_app_info, 0xC0);
             assert_eq!(lookup.cache_offset, 0x15c8);

@@ -118,14 +118,15 @@ fn next_path(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Path
 }
 
 fn usage() -> String {
-    "usage: vapor-forge-pattern-scan [--arch x86|x86_64|arm64] [--patterns PATH] [--steamclient PATH] [--steamui PATH]".to_owned()
+    "usage: vapor-forge-pattern-scan [--arch x86|x86_64|macos-arm64|linux-arm64] [--patterns PATH] [--steamclient PATH] [--steamui PATH]".to_owned()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PatternArch {
     X86,
     X86_64,
-    Arm64,
+    MacosArm64,
+    LinuxArm64,
 }
 
 impl PatternArch {
@@ -133,7 +134,8 @@ impl PatternArch {
         match value {
             "x86" | "i386" | "i686" => Ok(Self::X86),
             "x86_64" | "amd64" => Ok(Self::X86_64),
-            "arm64" | "aarch64" => Ok(Self::Arm64),
+            "macos-arm64" => Ok(Self::MacosArm64),
+            "linux-arm64" => Ok(Self::LinuxArm64),
             other => Err(format!("unsupported pattern arch {other:?}\n{}", usage())),
         }
     }
@@ -143,7 +145,8 @@ impl PatternArch {
         match self {
             Self::X86 => res_dir.join("patterns/x86.toml"),
             Self::X86_64 => res_dir.join("patterns/x86_64.toml"),
-            Self::Arm64 => res_dir.join("patterns/macos-arm64.toml"),
+            Self::MacosArm64 => res_dir.join("patterns/macos-arm64.toml"),
+            Self::LinuxArm64 => res_dir.join("patterns/linux-arm64.toml"),
         }
     }
 
@@ -151,7 +154,8 @@ impl PatternArch {
         match self {
             Self::X86 => "x86",
             Self::X86_64 => "x86_64",
-            Self::Arm64 => "arm64",
+            Self::MacosArm64 => "macos-arm64",
+            Self::LinuxArm64 => "linux-arm64",
         }
     }
 }
@@ -250,8 +254,8 @@ impl From<(String, RuntimePatternEntry)> for ScanEntry {
 
 fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool, String> {
     let data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    if is_macho(&data) {
-        return scan_macho_module(module, path, &data, patterns);
+    if is_macho(&data) || ElfImage::parse(&data).is_ok_and(|image| image.is_aarch64()) {
+        return scan_arm64_module(module, path, &data, patterns);
     }
     let is_elf64 = data.get(4) == Some(&2);
     let segment = executable_segment(&data)?;
@@ -382,9 +386,10 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
     Ok(failed)
 }
 
-/// Resolve every pattern against the arm64 slice of a Mach-O library and
-/// check each resolved body with its arm64 validator.
-fn scan_macho_module(
+/// Resolve every pattern against an arm64 library (the arm64 slice of a
+/// Mach-O file, or an AArch64 ELF) and check each resolved body with its
+/// arm64 validator.
+fn scan_arm64_module(
     module: &str,
     path: &Path,
     data: &[u8],
@@ -476,7 +481,7 @@ fn scan_macho_module(
             }
         }
     }
-    for (name, offset) in resolved {
+    for &(name, offset) in &resolved {
         let label = validators::checks(module, code.arch)
             .iter()
             .find(|check| check.name == name)
@@ -489,6 +494,22 @@ fn scan_macho_module(
             }
         }
     }
+    let resolved_at = |name: &str| target(name).map(|offset| offset + code.vaddr as usize);
+    // GOT entries resolve through the image's RELATIVE relocations; Mach-O
+    // code reaches its globals directly.
+    let relocations = if is_macho(data) {
+        HashMap::new()
+    } else {
+        ElfImage::parse(data)?.relative_relocations()?
+    };
+    let got = |entry: usize| {
+        relocations
+            .get(&(entry as u64 + code.vaddr))
+            .and_then(|&target| usize::try_from(target.checked_sub(code.vaddr)?).ok())
+    };
+    if module == "steamclient" {
+        failed |= scan_arm64_steamclient_layouts(&code, &resolved_at, &got);
+    }
     for group in group_variants(&variants) {
         if !validators::has_live_validator(module, code.arch, group[0].name) {
             failed = true;
@@ -500,6 +521,128 @@ fn scan_macho_module(
     }
     println!();
     Ok(failed)
+}
+
+/// Decode the arm64 steamclient layouts exactly as the runtime does, from
+/// the resolved functions and the image. `resolved_at` gives an address in
+/// the image's address space.
+fn scan_arm64_steamclient_layouts(
+    code: &CodeView<'_>,
+    resolved_at: &dyn Fn(&str) -> Option<usize>,
+    got: vapor_forge_patterns::arm64::GotReader<'_>,
+) -> bool {
+    use vapor_forge_patterns::{
+        appinfo_cache, depot_key_loader, engine_work_item_site, env_writer, http, work_item_site,
+    };
+    let base = code.vaddr as usize;
+    let bytes = code.bytes;
+    let mut failed = false;
+    let mut report = |label: &str, result: Result<String, String>| match result {
+        Ok(detail) => println!("  OK   {label:<58} {detail}"),
+        Err(error) => {
+            failed = true;
+            println!("  FAIL {label:<58} required ({error})");
+        }
+    };
+
+    if let (Some(site), Some(add_work_item)) = (
+        resolved_at("CWebSocketConnection::PostDelayedCloseWorkItem"),
+        resolved_at("CWorkThreadPool::AddWorkItem"),
+    ) {
+        report(
+            "CWebSocketConnection::PostDelayedCloseWorkItem item",
+            work_item_site::arm64::decode(base, bytes, site, got)
+                .map_err(str::to_owned)
+                .and_then(|decoded| {
+                    if decoded.add_work_item == add_work_item {
+                        Ok(format!(
+                            "pool=0x{:x} timer_vtable=0x{:x} size=0x{:x} vptrs={:x?} refs=0x{:x} sentinels={:x?}",
+                            decoded.pool_slot,
+                            decoded.timer_vtable,
+                            decoded.item_size,
+                            decoded.timer_vptr_offsets,
+                            decoded.refcount_offset,
+                            decoded.sentinel_offsets
+                        ))
+                    } else {
+                        Err("enqueue call to the resolved AddWorkItem".to_owned())
+                    }
+                }),
+        );
+    }
+    if let Some(writer) = resolved_at("SetEnvString") {
+        report(
+            "SetEnvString parameters",
+            env_writer::arm64::decode_abi(bytes, writer - base)
+                .map(|abi| format!("{abi:?}"))
+                .ok_or_else(|| "neither three nor five parameters".to_owned()),
+        );
+    }
+    if let Some(loader) = resolved_at("LoadDepotDecryptionKey") {
+        report(
+            "LoadDepotDecryptionKey key buffer calls",
+            depot_key_loader::arm64::decode(base, bytes, loader)
+                .map(|calls| {
+                    format!(
+                        "ensure_capacity=0x{:x} seek_put=0x{:x}",
+                        calls.ensure_capacity, calls.seek_put
+                    )
+                })
+                .map_err(str::to_owned),
+        );
+    }
+    if let Some(remove) = resolved_at("CUser::RemoveSiteLicenses") {
+        report(
+            "app info cache lookup",
+            appinfo_cache::arm64::decode(base, bytes, remove, got)
+                .map(|lookup| {
+                    format!(
+                        "rebuild=0x{:x} get=0x{:x} cache=0x{:x} root=0x{:x} nodes=0x{:x} stride=0x{:x}",
+                        lookup.rebuild,
+                        lookup.get_app_info,
+                        lookup.cache_offset,
+                        lookup.tree.root,
+                        lookup.tree.nodes,
+                        lookup.tree.stride
+                    )
+                })
+                .map_err(str::to_owned),
+        );
+    }
+    report(
+        "CSteamEngine work-item queue and allocator",
+        engine_work_item_site::arm64::discover(base, bytes, got)
+            .map(|discovered| {
+                let site = discovered.site;
+                format!(
+                    "engine=0x{:x} mutex=0x{:x} queue=0x{:x} grow=0x{:x} alloc=0x{:x} producers={}",
+                    site.engine_slot,
+                    site.mutex_offset,
+                    site.queue_offset,
+                    site.grow,
+                    site.allocate,
+                    discovered.agreeing_producers
+                )
+            })
+            .map_err(str::to_owned),
+    );
+    report(
+        "CHTTPRequestJob request layout",
+        http::arm64::decode_request64(bytes)
+            .map(|(request, job)| {
+                format!(
+                    "job.request=0x{:x} host=0x{:x} path=0x{:x} body=0x{:x}/0x{:x} handler=0x{:x}",
+                    job.request,
+                    request.host,
+                    request.path,
+                    request.body_data,
+                    request.body_size,
+                    request.download_handler
+                )
+            })
+            .map_err(str::to_owned),
+    );
+    failed
 }
 
 fn scan_engine_work_item_layout(data: &[u8], segment: &ExecutableSegment<'_>) -> bool {

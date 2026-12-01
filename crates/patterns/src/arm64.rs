@@ -150,6 +150,13 @@ pub enum Insn {
         rm: u8,
         shift: u8,
     },
+    /// SUB (shifted register) with LSL and no flags: `rd = rn - (rm << shift)`.
+    SubReg {
+        rd: u8,
+        rn: u8,
+        rm: u8,
+        shift: u8,
+    },
     AndImm {
         rd: u8,
         rn: u8,
@@ -286,6 +293,7 @@ impl Insn {
             | Self::AddImm { rd, .. }
             | Self::SubImm { rd, .. }
             | Self::AddReg { rd, .. }
+            | Self::SubReg { rd, .. }
             | Self::AndImm { rd, .. }
             | Self::OrrImm { rd, .. }
             | Self::Rev { rd, .. }
@@ -533,7 +541,8 @@ pub fn decode(word: u32, pc: i64) -> Insn {
         }
         _ => {}
     }
-    if word & 0xFF20_FC17 == 0x1E20_2000 {
+    // FCMP and FCMPE, single or double precision, against a register or zero.
+    if word & 0xFFA0_FC07 == 0x1E20_2000 {
         return Insn::Fcmp;
     }
     if word & 0xFFFF_FC00 == 0x5AC0_0800 || word & 0xFFFF_FC00 == 0xDAC0_0C00 {
@@ -563,6 +572,21 @@ pub fn decode(word: u32, pc: i64) -> Insn {
         }
     }
 
+    // SBFM with imms below immr is SBFIZ: a sign-extended field shifted
+    // left, as a scaled 32-bit index. Kept as LSL by the field position.
+    if word & 0x7F80_0000 == 0x1300_0000 && (word >> 22) & 1 == u32::from(wide) {
+        let imms = (word >> 10) & 0x3F;
+        let immr = (word >> 16) & 0x3F;
+        let size = if wide { 64 } else { 32 };
+        if imms < immr {
+            return Insn::Lsl {
+                rd,
+                rn,
+                shift: (size - immr) as u8,
+            };
+        }
+    }
+
     // Register forms.
     if word & 0x7FE0_FFE0 == 0x2A00_03E0 {
         return Insn::MovReg {
@@ -573,6 +597,15 @@ pub fn decode(word: u32, pc: i64) -> Insn {
     // ADD (shifted register) with LSL.
     if word & 0x7FE0_0000 == 0x0B00_0000 {
         return Insn::AddReg {
+            rd,
+            rn,
+            rm: reg(word, 16),
+            shift: ((word >> 10) & 0x3F) as u8,
+        };
+    }
+    // SUB (shifted register) with LSL.
+    if word & 0x7FE0_0000 == 0x4B00_0000 {
+        return Insn::SubReg {
             rd,
             rn,
             rm: reg(word, 16),
@@ -673,6 +706,13 @@ pub fn decode(word: u32, pc: i64) -> Insn {
     Insn::Other(word)
 }
 
+/// Reads a GOT entry of the image being decoded: given the entry's offset in
+/// the image, the offset of the global it points to. GCC's arm64 code reaches
+/// default-visibility globals through the GOT, which code bytes alone cannot
+/// resolve: the runtime reads the relocated entry, offline tools apply the
+/// image's relocations.
+pub type GotReader<'a> = &'a dyn Fn(usize) -> Option<usize>;
+
 /// Where a register's value came from, as far as straight-line copies show.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Origin {
@@ -685,6 +725,12 @@ pub enum Origin {
     ArgumentPlus(u8, u64),
     /// `sp + offset`: the address of a stack slot.
     Stack(i64),
+    /// An image offset formed by ADRP and later immediate adds: the address
+    /// of a string, a global or a code location in the traced image.
+    Address(i64),
+    /// A pointer-sized value loaded from entry argument `x<n>` plus an
+    /// offset: a field of the argument's object.
+    Field(u8, u64),
 }
 
 /// One decoded instruction with the register provenance in effect before it.
@@ -855,6 +901,7 @@ pub fn trace(code: &[u8], entry: usize, len: usize) -> Vec<Step> {
 /// A pointer `value` bytes past `base`, when `base` is an entry argument.
 fn offset_from(base: Option<Origin>, value: u64) -> Option<Origin> {
     match base {
+        Some(Origin::Address(address)) => Some(Origin::Address(address.wrapping_add(value as i64))),
         Some(Origin::Argument(argument)) => Some(Origin::ArgumentPlus(argument, value)),
         Some(Origin::ArgumentPlus(argument, offset)) => {
             Some(Origin::ArgumentPlus(argument, offset.wrapping_add(value)))
@@ -875,6 +922,7 @@ fn transfer(insn: Insn, mut state: Provenance, offset: usize) -> Provenance {
             },
         )),
         Insn::MovImm { rd, value } => Some((rd, Some(Origin::Constant(value)))),
+        Insn::Adrp { rd, page } => Some((rd, Some(Origin::Address(page)))),
         Insn::Movk { rd, imm, shift } => {
             let updated = match registers[usize::from(rd)] {
                 Some(Origin::Constant(value)) => Some(Origin::Constant(
@@ -892,6 +940,23 @@ fn transfer(insn: Insn, mut state: Provenance, offset: usize) -> Provenance {
             simd: false,
             ..
         } => Some((rt, state.slot(offset))),
+        Insn::Load {
+            rt,
+            rn,
+            offset,
+            size: 8,
+            simd: false,
+            ..
+        } => Some((
+            rt,
+            match registers[usize::from(rn)] {
+                Some(Origin::Argument(argument)) => Some(Origin::Field(argument, offset as u64)),
+                Some(Origin::ArgumentPlus(argument, base)) => {
+                    Some(Origin::Field(argument, base.wrapping_add(offset as u64)))
+                }
+                _ => None,
+            },
+        )),
         Insn::AddImm {
             rd,
             rn: ZR_OR_SP,
@@ -1200,6 +1265,43 @@ mod tests {
         assert_eq!(steps[4].origin(1), Some(Origin::Stack(0xC)));
         assert_eq!(steps[4].origin(0), Some(Origin::ArgumentPlus(0, 0x23A0)));
         assert_eq!(steps[6].origin(20), Some(Origin::Returned(0x10)));
+    }
+
+    #[test]
+    fn decodes_gcc_scaled_index_subtraction_and_signaling_compare() {
+        // sbfiz x3, x3, #5, #32
+        assert!(matches!(
+            decode(0x937B_7C63, 0),
+            Insn::Lsl {
+                rd: 3,
+                rn: 3,
+                shift: 5
+            }
+        ));
+        // sub x0, x0, x13
+        assert!(matches!(
+            decode(0xCB0D_0000, 0),
+            Insn::SubReg {
+                rd: 0,
+                rn: 0,
+                rm: 13,
+                shift: 0
+            }
+        ));
+        // fcmpe d1, d9
+        assert!(matches!(decode(0x1E69_2030, 0), Insn::Fcmp));
+    }
+
+    #[test]
+    fn traces_page_addresses_and_argument_fields() {
+        let steps = trace_words(&[
+            0xB000_0008, // adrp x8, +0x1000
+            0x9101_0108, // add x8, x8, #0x40
+            0xF940_7C09, // ldr x9, [x0, #0xf8]
+            RET,
+        ]);
+        assert_eq!(steps[2].origin(8), Some(Origin::Address(0x1040)));
+        assert_eq!(steps[3].origin(9), Some(Origin::Field(0, 0xF8)));
     }
 
     #[test]

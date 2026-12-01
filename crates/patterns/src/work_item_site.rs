@@ -434,7 +434,7 @@ pub mod arm64 {
     use std::collections::{HashMap, HashSet};
 
     use super::{WorkItemSite, MAX_ITEM_SIZE, MIN_ITEM_SIZE, MIN_TIMER_VPTRS, WINDOW};
-    use crate::arm64::{decode as decode_insn, Insn, ZR_OR_SP};
+    use crate::arm64::{decode as decode_insn, GotReader, Insn, ZR_OR_SP};
 
     /// Longest base constructor walked before giving up.
     const CONSTRUCTOR_WINDOW: usize = 0x200;
@@ -536,9 +536,59 @@ pub mod arm64 {
         }
     }
 
+    /// Record `(field, width, value)` for a store with a known value into
+    /// the object held by a register in `object`. A 16-byte vector store is
+    /// split into two 8-byte fields.
+    fn record_store(
+        machine: &Machine<'_>,
+        insn: Insn,
+        object: &HashSet<u8>,
+        stores: &mut Vec<(usize, usize, u64)>,
+    ) {
+        match insn {
+            Insn::Store {
+                rt,
+                rn,
+                offset: field,
+                size,
+                simd,
+            } if object.contains(&rn) && field >= 0 => {
+                let field = field as usize;
+                if simd && size == 16 {
+                    if let Some([low, high]) = machine.vectors[usize::from(rt)] {
+                        stores.push((field, 8, low));
+                        stores.push((field + 8, 8, high));
+                    }
+                } else if !simd {
+                    if let Some(value) = machine.value(rt) {
+                        let width = usize::from(size);
+                        stores.push((field, width, value & all_ones(width)));
+                    }
+                }
+            }
+            Insn::StorePair {
+                rt,
+                rt2,
+                rn,
+                offset: field,
+                size: size @ (4 | 8),
+                writeback: false,
+            } if object.contains(&rn) && field >= 0 => {
+                let field = field as usize;
+                let width = usize::from(size);
+                // A W-register store keeps the low half of a 64-bit constant.
+                for (register, at) in [(rt, field), (rt2, field + width)] {
+                    if let Some(value) = machine.value(register) {
+                        stores.push((at, width, value & all_ones(width)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// `(field, width, value)` for every store with a known value the base
     /// constructor at `constructor` makes into the object it receives in x0.
-    /// A 16-byte vector store is split into two 8-byte fields.
     fn constructor_stores(code: &[u8], constructor: usize) -> Vec<(usize, usize, u64)> {
         let mut machine = Machine::new(code);
         let mut object = HashSet::from([0u8]);
@@ -548,42 +598,8 @@ pub mod arm64 {
             let Some(insn) = insn_at(code, offset) else {
                 break;
             };
+            record_store(&machine, insn, &object, &mut stores);
             match insn {
-                Insn::Store {
-                    rt,
-                    rn,
-                    offset: field,
-                    size,
-                    simd,
-                } if object.contains(&rn) && field >= 0 => {
-                    let field = field as usize;
-                    if simd && size == 16 {
-                        if let Some([low, high]) = machine.vectors[usize::from(rt)] {
-                            stores.push((field, 8, low));
-                            stores.push((field + 8, 8, high));
-                        }
-                    } else if !simd {
-                        if let Some(value) = machine.value(rt) {
-                            stores.push((field, usize::from(size), value));
-                        }
-                    }
-                }
-                Insn::StorePair {
-                    rt,
-                    rt2,
-                    rn,
-                    offset: field,
-                    size: size @ (4 | 8),
-                    writeback: false,
-                } if object.contains(&rn) && field >= 0 => {
-                    let field = field as usize;
-                    let width = usize::from(size);
-                    for (register, at) in [(rt, field), (rt2, field + width)] {
-                        if let Some(value) = machine.value(register) {
-                            stores.push((at, width, value));
-                        }
-                    }
-                }
                 Insn::Ret
                 | Insn::B { .. }
                 | Insn::Br { .. }
@@ -626,10 +642,13 @@ pub mod arm64 {
         }
     }
 
+    /// `got` reads a GOT entry: given its offset into `code`, the offset of
+    /// the global it points to.
     pub fn decode(
         code_base: usize,
         code: &[u8],
         site: usize,
+        got: GotReader<'_>,
     ) -> Result<WorkItemSite, &'static str> {
         let start = site
             .checked_sub(code_base)
@@ -637,11 +656,15 @@ pub mod arm64 {
         let end = code.len().min(start.saturating_add(WINDOW));
         let mut machine = Machine::new(code);
         let mut item: HashSet<u8> = HashSet::new();
-        // Global slots whose pointer each register holds. Builds load the pool
-        // before or after allocating the item.
-        let mut loaded: [Option<u64>; 32] = [None; 32];
+        // Global slot each register holds the value of, and whether that slot
+        // is a GOT entry dereferenced twice. Builds load the pool before or
+        // after allocating the item.
+        let mut loaded: [Option<(u64, bool)>; 32] = [None; 32];
         let mut item_size = None;
         let mut stores = None;
+        // Stores into the item at the site itself, where GCC inlines the base
+        // constructor.
+        let mut site_stores = Vec::new();
         let mut pool_slot = None;
         let mut add_work_item = None;
         for offset in (start..end).step_by(4) {
@@ -664,8 +687,11 @@ pub mod arm64 {
                         }
                     } else if stores.is_none() && item.contains(&0) {
                         stores = Some(constructor_stores(code, target));
-                    } else if stores.is_some() && item.contains(&1) {
-                        if let Some(slot) = loaded[0] {
+                    } else if item.contains(&1) {
+                        if stores.is_none() && !site_stores.is_empty() {
+                            stores = Some(std::mem::take(&mut site_stores));
+                        }
+                        if let (Some(_), Some(slot)) = (&stores, loaded[0]) {
                             pool_slot = Some(slot);
                             add_work_item = Some(target);
                             break;
@@ -686,6 +712,9 @@ pub mod arm64 {
                 }
                 _ => {}
             }
+            if item_size.is_some() && stores.is_none() {
+                record_store(&machine, insn, &item, &mut site_stores);
+            }
             let loaded_slot = match insn {
                 Insn::Load {
                     rn,
@@ -693,7 +722,15 @@ pub mod arm64 {
                     size: 8,
                     simd: false,
                     ..
-                } => machine.constants[usize::from(rn)].map(|base| base.wrapping_add(field as u64)),
+                } => match machine.constants[usize::from(rn)] {
+                    Some(base) => Some((base.wrapping_add(field as u64), false)),
+                    // The pointer a GOT entry yields, dereferenced.
+                    None if field == 0 => match loaded[usize::from(rn)] {
+                        Some((slot, false)) => Some((slot, true)),
+                        _ => None,
+                    },
+                    None => None,
+                },
                 Insn::MovReg { rm, .. } if rm != ZR_OR_SP => loaded[usize::from(rm)],
                 _ => None,
             };
@@ -726,7 +763,13 @@ pub mod arm64 {
             return Err("implausible work item size");
         }
         let stores = stores.ok_or("no base constructor call on the new item")?;
-        let pool_slot = pool_slot.ok_or("no dereferenced pool global at the site")?;
+        let (pool_slot, through_got) =
+            pool_slot.ok_or("no dereferenced pool global at the site")?;
+        let pool_slot = if through_got {
+            got(pool_slot as usize).ok_or("the pool's GOT entry does not resolve")? as u64
+        } else {
+            pool_slot
+        };
         let add_work_item = add_work_item.ok_or("no enqueue call after the work item is built")?;
 
         let mut pointers: HashMap<u64, Vec<usize>> = HashMap::new();
@@ -793,6 +836,44 @@ pub mod arm64 {
         }
 
         #[test]
+        fn reads_an_inline_constructed_item_and_a_got_pool() {
+            let mut words = vec![
+                0xD280_1D00, // mov x0, #0xe8
+                bl(4, 0x200),
+                0xAA00_03E1, // mov x1, x0
+                0x5280_0034, // mov w20, #1
+                0xB900_0834, // str w20, [x1, #8]
+                0xB000_0000, // adrp x0, +0x1000
+                0x9110_0000, // add x0, x0, #0x400
+                0xA904_003F, // stp xzr, x0, [x1, #0x40]
+                0xA906_003F, // stp xzr, x0, [x1, #0x60]
+                0xA908_003F, // stp xzr, x0, [x1, #0x80]
+                0x9280_0005, // mov x5, #-1
+                0xB900_D825, // str w5, [x1, #0xd8]
+                0xB000_0002, // adrp x2, +0x1000
+                0xF940_2442, // ldr x2, [x2, #0x48]
+                0xF940_0040, // ldr x0, [x2]
+                bl(0x3c, 0x300),
+                0xD65F_03C0, // ret
+            ];
+            words.resize(0x100, 0xD503_201F);
+            let got = |entry: usize| (entry == 0x1048).then_some(0x2000);
+            let site = decode(0x10_0000, &bytes(&words), 0x10_0000, &got).unwrap();
+            assert_eq!(
+                site,
+                WorkItemSite {
+                    pool_slot: 0x10_2000,
+                    timer_vtable: 0x10_1400,
+                    item_size: 0xe8,
+                    timer_vptr_offsets: vec![0x48, 0x68, 0x88],
+                    refcount_offset: 8,
+                    sentinel_offsets: vec![(0xd8, 4)],
+                    add_work_item: 0x10_0300,
+                }
+            );
+        }
+
+        #[test]
         fn reads_the_item_layout_from_the_base_constructor() {
             let mut words = vec![
                 0x5280_1D00, // mov w0, #0xe8
@@ -820,7 +901,7 @@ pub mod arm64 {
                 0xD65F_03C0, // ret
             ]);
             words.resize(0x100, 0xD503_201F);
-            let site = decode(0x10_0000, &bytes(&words), 0x10_0000).unwrap();
+            let site = decode(0x10_0000, &bytes(&words), 0x10_0000, &|_| None).unwrap();
             assert_eq!(
                 site,
                 WorkItemSite {

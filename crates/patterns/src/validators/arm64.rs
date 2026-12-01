@@ -381,13 +381,86 @@ fn retains_argument(body: &Body, argument: u8) -> bool {
     })
 }
 
+/// Entry argument `argument` narrowed with an AND mask, as a bool or small
+/// integer, into a callee-saved register.
+fn retains_masked_argument(body: &Body, argument: u8) -> bool {
+    body.any(|step| match step.insn {
+        Insn::AndImm { rd, rn, .. } => {
+            CALLEE_SAVED.contains(&rd) && step.origin(rn) == Some(Origin::Argument(argument))
+        }
+        _ => false,
+    })
+}
+
+/// A `size`-byte stack store of entry argument `argument`, alone or as part
+/// of a pair.
+fn spills_argument(body: &Body, argument: u8, size: u8) -> bool {
+    body.any(|step| match step.insn {
+        Insn::Store {
+            rt,
+            rn: ZR_OR_SP,
+            size: s,
+            ..
+        } => s == size && from_argument(step, rt, argument),
+        Insn::StorePair {
+            rt,
+            rt2,
+            rn: ZR_OR_SP,
+            size: s,
+            ..
+        } => s == size && (from_argument(step, rt, argument) || from_argument(step, rt2, argument)),
+        _ => false,
+    })
+}
+
+/// Entry argument `argument` narrowed with an AND mask and then stored to
+/// the stack, as a bool flag kept across calls.
+fn masked_argument_spilled(body: &Body, argument: u8) -> bool {
+    body.steps
+        .iter()
+        .enumerate()
+        .any(|(index, step)| match step.insn {
+            Insn::AndImm { rd, rn, .. } if step.origin(rn) == Some(Origin::Argument(argument)) => {
+                // Any later stack store of the masked register before it is
+                // overwritten.
+                body.steps[index + 1..]
+                    .iter()
+                    .take_while(|later| !later.insn.written().contains(&Some(rd)))
+                    .any(|store| match store.insn {
+                        Insn::Store {
+                            rt, rn: ZR_OR_SP, ..
+                        } => rt == rd,
+                        Insn::StorePair {
+                            rt,
+                            rt2,
+                            rn: ZR_OR_SP,
+                            ..
+                        } => rt == rd || rt2 == rd,
+                        _ => false,
+                    })
+            }
+            _ => false,
+        })
+}
+
 /// Entry argument `argument` kept for later use, in a callee-saved register
 /// or a stack slot.
 fn keeps_argument(body: &Body, argument: u8) -> bool {
     retains_argument(body, argument)
-        || body.any(|step| {
-            matches!(step.insn, Insn::Store { rt, rn: ZR_OR_SP, size: 8, .. }
-                if from_argument(step, rt, argument))
+        || body.any(|step| match step.insn {
+            Insn::Store {
+                rt,
+                rn: ZR_OR_SP,
+                size: 4 | 8,
+                ..
+            } => from_argument(step, rt, argument),
+            Insn::StorePair {
+                rt,
+                rt2,
+                rn: ZR_OR_SP,
+                ..
+            } => from_argument(step, rt, argument) || from_argument(step, rt2, argument),
+            _ => false,
         })
 }
 
@@ -424,8 +497,35 @@ fn license_vector_count(body: &Body) -> Option<i64> {
                     if n == rn && o == field - 0x10)
             })
             .then_some(field),
-        _ => None,
+        // GCC may read the base and the count of `this` through different
+        // copies of the pointer.
+        _ => argument_field_load(count, 0, 4)
+            .filter(|&field| field >= 0x800)
+            .filter(|&field| {
+                body.any(|step| argument_field_load(step, 0, 8) == Some(field - 0x10))
+            }),
     })
+}
+
+/// Offset of a `size`-byte store into entry argument `argument`, through the
+/// argument itself or a pointer formed by adding a constant to it.
+fn argument_field_store(step: &Step, argument: u8, size: u8) -> Option<i64> {
+    match step.insn {
+        Insn::Store {
+            rn,
+            offset,
+            size: s,
+            simd: false,
+            ..
+        } if s == size => match step.origin(rn) {
+            Some(Origin::Argument(a)) if a == argument => Some(offset),
+            Some(Origin::ArgumentPlus(a, base)) if a == argument => {
+                Some(i64::try_from(base).ok()? + offset)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Byte fields of entry argument `argument` tested as flags (against zero or
@@ -489,17 +589,28 @@ fn owner_pointer_stores(body: &Body, zero: bool) -> usize {
 /// A 32-bit load of a field of entry argument `argument`, through either an
 /// immediate offset or a constant index register; returns the field offset.
 fn argument_field_load32(step: &Step, argument: u8) -> Option<i64> {
+    argument_field_load(step, argument, 4)
+}
+
+/// Offset of a `size`-byte load from entry argument `argument`, through the
+/// argument itself or a pointer formed by adding a constant to it.
+fn argument_field_load(step: &Step, argument: u8, size: u8) -> Option<i64> {
+    let base = |register: u8| match step.origin(register) {
+        Some(Origin::Argument(a)) if a == argument => Some(0),
+        Some(Origin::ArgumentPlus(a, offset)) if a == argument => i64::try_from(offset).ok(),
+        _ => None,
+    };
     match step.insn {
         Insn::Load {
             rn,
             offset,
-            size: 4,
+            size: s,
             simd: false,
             ..
-        } if from_argument(step, rn, argument) => Some(offset),
+        } if s == size => base(rn).map(|base| base + offset),
         Insn::LoadIndexed {
-            rn, rm, size: 4, ..
-        } if from_argument(step, rn, argument) => step.constant(rm).map(|value| value as i64),
+            rn, rm, size: s, ..
+        } if s == size => Some(base(rn)? + step.constant(rm)? as i64),
         _ => None,
     }
 }
@@ -570,16 +681,7 @@ fn check_app_ownership_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
         (
             "owned app vector iteration",
             body.has_load(0x10, 4)
-                && body.any(|step| {
-                    matches!(
-                        step.insn,
-                        Insn::LoadIndexed {
-                            size: 4,
-                            signed: true,
-                            ..
-                        }
-                    )
-                }),
+                && body.any(|step| matches!(step.insn, Insn::LoadIndexed { size: 4, .. })),
         ),
     ]))
 }
@@ -602,21 +704,16 @@ fn get_subscribed_apps_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
         })
     });
     Some(Evidence::required([
-        (
-            "app list capacity spilled",
-            body.any(|step| {
-                matches!(step.insn, Insn::Store { rt, rn: ZR_OR_SP, size: 4, .. }
-                    if from_argument(step, rt, 2))
-            }),
-        ),
+        ("app list capacity spilled", spills_argument(&body, 2, 4)),
         (
             "include hidden subscriptions flag",
-            retains_argument(&body, 3),
+            retains_argument(&body, 3) || masked_argument_spilled(&body, 3),
         ),
         ("license vector count", license_vector),
         (
             "known license entry layout",
-            body.has_constant(0x50)
+            (body.has_constant(0x50)
+                || body.any(|step| matches!(step.insn, Insn::AddImm { imm: 0x50, .. })))
                 && body.any(|step| matches!(step.insn, Insn::CmpImm { imm: -1, .. })),
         ),
         (
@@ -722,7 +819,8 @@ fn validate_build_depot_dependency(code: &[u8], offset: usize) -> Option<&'stati
 }
 
 fn build_depot_dependency_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new(code, offset, 0x200)?;
+    // GCC moves the profiling scope entry past the main body.
+    let body = Body::new(code, offset, 0x800)?;
     Some(Evidence::required([
         (
             "self-named profiling scope",
@@ -730,11 +828,10 @@ fn build_depot_dependency_evidence(code: &[u8], offset: usize) -> Option<Evidenc
         ),
         (
             "ownership lookup through the app manager",
-            body.positions(|step| {
-                matches!(step.insn, Insn::Load { rt: 0, rn, offset: 0xF8, size: 8, simd: false, .. }
-                    if from_argument(step, rn, 0))
-            })
-            .any(|index| body.follows(index, 3, |step| matches!(step.insn, Insn::Bl { .. }))),
+            body.any(|step| {
+                matches!(step.insn, Insn::Bl { .. })
+                    && step.origin(0) == Some(Origin::Field(0, 0xF8))
+            }),
         ),
         ("ownership result init", body.any(stores_minus_one32)),
         (
@@ -812,7 +909,7 @@ fn spawn_process_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
             // The type is the top byte of the 32-bit account half, read by
             // masking or by shifting it down.
             "game id discriminator",
-            body.any(|step| {
+            (body.any(|step| {
                 matches!(
                     step.insn,
                     Insn::AndImm {
@@ -820,7 +917,13 @@ fn spawn_process_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
                         ..
                     } | Insn::Lsr { shift: 24, .. }
                 )
-            }) && body.has_constant(0x0200_0000),
+            }) && body.has_constant(0x0200_0000))
+                // GCC compares the shifted type with 2 directly.
+                || body
+                    .positions(|step| matches!(step.insn, Insn::Lsr { shift: 24, .. }))
+                    .any(|index| {
+                        body.follows(index, 3, |step| matches!(step.insn, Insn::CmpImm { imm: 2, .. }))
+                    }),
         ),
         ("launch context allocation", context),
         (
@@ -848,7 +951,7 @@ fn build_spawn_env_block_evidence(code: &[u8], offset: usize) -> Option<Evidence
     Some(Evidence::required([
         (
             "known spawn environment layout",
-            retains_argument(&body, 6) && retains_argument(&body, 7),
+            keeps_argument(&body, 6) && keeps_argument(&body, 7),
         ),
         (
             "Steam launch id formatting",
@@ -914,7 +1017,7 @@ fn validate_get_package_info(code: &[u8], offset: usize) -> Option<&'static str>
 fn get_package_info_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x140)?;
     let root = body
-        .positions(|step| loads_from_argument(step, 0, 0x20, 4))
+        .positions(|step| argument_field_load32(step, 0) == Some(0x20))
         .any(|index| {
             body.follows(index, 2, |step| {
                 matches!(step.insn, Insn::CmpImm { imm: -1, .. })
@@ -939,7 +1042,12 @@ fn get_package_info_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
         (
             "32-byte tree nodes",
             body.any(|step| loads_from_argument(step, 0, 0x38, 8))
-                && body.any(|step| matches!(step.insn, Insn::AddReg { shift: 5, .. })),
+                && body.any(|step| {
+                    matches!(
+                        step.insn,
+                        Insn::AddReg { shift: 5, .. } | Insn::Lsl { shift: 5, .. }
+                    )
+                }),
         ),
         ("package id key", key_compare),
         ("package info value", body.has_load(0x18, 8)),
@@ -976,7 +1084,9 @@ fn remove_site_licenses_evidence(code: &[u8], offset: usize) -> Option<Evidence>
         ("0x50-byte license entries", body.has_constant(0x50)),
         (
             "license count decrement",
-            count.is_some_and(|field| body.any(|step| stores_to_argument(step, 0, field, 4))),
+            count.is_some_and(|field| {
+                body.any(|step| argument_field_store(step, 0, 4) == Some(field))
+            }),
         ),
         ("cache rebuild and change notification", rebuild_and_notify),
     ]))
@@ -1041,7 +1151,7 @@ fn takes_mode_and_separator(body: &Body) -> bool {
                 if s == size && from_argument(step, rt, argument))
         })
     };
-    stored(3, 4) && stored(4, 1)
+    stored(3, 4) && (stored(4, 1) || masked_argument_spilled(body, 4))
 }
 
 fn set_env_string_evidence_in(body: &Body) -> Evidence {
@@ -1067,7 +1177,13 @@ fn set_env_string_evidence_in(body: &Body) -> Evidence {
         ),
         (
             "insertion into the env map",
-            body.any(|step| matches!(step.insn, Insn::Bl { .. }) && from_argument(step, 0, 0)),
+            body.any(|step| {
+                matches!(step.insn, Insn::Bl { .. })
+                    && matches!(
+                        step.origin(0),
+                        Some(Origin::Argument(0) | Origin::ArgumentPlus(0, _))
+                    )
+            }),
         ),
     ])
 }
@@ -1087,7 +1203,7 @@ fn set_api_call_result_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
         ("completion callback", body.has_constant(703)),
         (
             "payload, size and callback arguments",
-            retains_argument(&body, 4) && retains_argument(&body, 5) && retains_argument(&body, 6),
+            keeps_argument(&body, 4) && keeps_argument(&body, 5) && keeps_argument(&body, 6),
         ),
     ]))
 }
@@ -1232,7 +1348,7 @@ fn validate_mark_license_changed(code: &[u8], offset: usize) -> Option<&'static 
 }
 
 fn mark_license_changed_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new(code, offset, 0x200)?;
+    let body = Body::new(code, offset, 0x300)?;
     let spilled = |argument: u8, size: u8| {
         body.steps.iter().find_map(|step| match step.insn {
             Insn::Store {
@@ -1273,8 +1389,12 @@ fn mark_license_changed_evidence(code: &[u8], offset: usize) -> Option<Evidence>
         (
             // Inline in some builds, a call with the package ID in others.
             "package map lookup",
-            (body.any(|step| matches!(step.insn, Insn::AddReg { shift: 5, .. }))
-                && body.any(|step| matches!(step.insn, Insn::CmpImm { imm: -1, .. }))
+            (body.any(|step| {
+                matches!(
+                    step.insn,
+                    Insn::AddReg { shift: 5, .. } | Insn::Lsl { shift: 5, .. }
+                )
+            }) && body.any(|step| matches!(step.insn, Insn::CmpImm { imm: -1, .. }))
                 && body.has_load(0x18, 8))
                 || body
                     .any(|step| matches!(step.insn, Insn::Bl { .. }) && from_argument(step, 1, 1)),
@@ -1311,8 +1431,11 @@ fn websocket_send_frame_evidence(code: &[u8], offset: usize) -> Option<Evidence>
             }),
         ),
         (
+            // FIN set on the opcode byte; GCC writes the mask sign-extended.
             "websocket opcode encoding",
-            body.any(|step| matches!(step.insn, Insn::OrrImm { imm: 0x80, .. })),
+            body.any(|step| {
+                matches!(step.insn, Insn::OrrImm { imm, .. } if imm == 0x80 || imm == 0xFFFF_FF80)
+            }),
         ),
         (
             "16-bit length limit",
@@ -1370,12 +1493,10 @@ fn websocket_delayed_close_evidence(code: &[u8], offset: usize) -> Option<Eviden
         ("close item built for the connection and posted", posted),
         (
             "pool global load",
-            body.positions(|step| matches!(step.insn, Insn::Adrp { .. }))
-                .any(|index| {
-                    body.follows(index, 3, |step| {
-                        matches!(step.insn, Insn::Load { size: 8, .. })
-                    })
-                }),
+            body.any(|step| {
+                matches!(step.insn, Insn::Load { rn, size: 8, simd: false, .. }
+                    if matches!(step.origin(rn), Some(Origin::Address(_))))
+            }),
         ),
     ]))
 }
@@ -1471,9 +1592,13 @@ fn get_locking_account_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
             _ => false,
         })
     };
+    // GCC may read the 32-bit account with an unaligned 8-byte load.
     let self_by_offset = body
         .positions(|step| {
-            argument_field_load32(step, 0).is_some_and(|field| (0x100..0x1000).contains(&field))
+            [4, 8].into_iter().any(|size| {
+                argument_field_load(step, 0, size)
+                    .is_some_and(|field| (0x100..0x1000).contains(&field))
+            })
         })
         .any(|index| body.follows(index, 3, |step| matches!(step.insn, Insn::CmpReg { .. })));
     Some(Evidence::required([
@@ -1644,7 +1769,12 @@ fn cnet_packet_release_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
             if from_argument(load, rn, 0)
                 && matches!(sub.insn, Insn::SubImm { rd, rn: source, imm: 1 } if source == rt && rd == rt)
                 && stores_to_argument(store, 0, offset, 4))
-            && matches!(branch.insn, Insn::BCond { .. })
+            && match branch.insn {
+                Insn::BCond { .. } => true,
+                // GCC tests the decremented count directly.
+                Insn::Cbz { rt, .. } => matches!(load.insn, Insn::Load { rt: loaded, .. } if loaded == rt),
+                _ => false,
+            }
     });
     Some(Evidence::required([(
         "refcount decrement and zero test",
@@ -1654,26 +1784,26 @@ fn cnet_packet_release_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
 
 /// Whether the body materializes the address of a C string starting with
 /// `prefix`, as a profiling scope or assertion names its function. `code`
-/// must start on a page boundary, as an image's `__TEXT` does, so ADRP pages
+/// must start on a page boundary, as an image's text does, so ADRP pages
 /// line up with offsets into it.
 fn names_itself(body: &Body, code: &[u8], prefix: &str) -> bool {
-    body.steps
-        .iter()
-        .enumerate()
-        .any(|(index, add)| match add.insn {
-            Insn::AddImm { rd: _, rn, imm } if rn != ZR_OR_SP => body.steps[..index]
-                .iter()
-                .rev()
-                .take(4)
-                .find_map(|step| match step.insn {
-                    Insn::Adrp { rd, page } if rd == rn => Some(page),
-                    _ => None,
-                })
-                .and_then(|page| usize::try_from(page + imm as i64).ok())
-                .and_then(|address| code.get(address..address + prefix.len()))
-                .is_some_and(|bytes| bytes == prefix.as_bytes()),
-            _ => false,
+    body.any(|step| {
+        string_address(step).is_some_and(|address| {
+            code.get(address..address + prefix.len()) == Some(prefix.as_bytes())
         })
+    })
+}
+
+/// The image offset an ADRP-based `add` produces, as a string or global
+/// address.
+fn string_address(step: &Step) -> Option<usize> {
+    match step.insn {
+        Insn::AddImm { rn, imm, .. } if rn != ZR_OR_SP => match step.origin(rn) {
+            Some(Origin::Address(page)) => usize::try_from(page.wrapping_add(imm as i64)).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// `CSteamUIAppController::RunFrame(controller)`: narrows the frame time to
@@ -1683,7 +1813,7 @@ fn validate_steamui_run_frame(code: &[u8], offset: usize) -> Option<&'static str
 }
 
 fn steamui_run_frame_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new(code, offset, 0x140)?;
+    let body = Body::new(code, offset, 0x800)?;
     let timestamps = body
         .steps
         .iter()
@@ -1731,7 +1861,8 @@ fn validate_fill_in_app_overview(code: &[u8], offset: usize) -> Option<&'static 
 }
 
 fn fill_in_app_overview_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new(code, offset, 0x1000)?;
+    // GCC moves the profiling scope entry past the main body.
+    let body = Body::new(code, offset, 0x1800)?;
     let getters = body
         .steps
         .iter()
@@ -1782,9 +1913,36 @@ fn is_visible_in_games_list_evidence(code: &[u8], offset: usize) -> Option<Evide
             names_itself(&body, code, "IsVisibleInGamesList"),
         ),
         ("CSteamApp argument", retains_argument(&body, 0)),
-        ("app type filter", type_check(0x20) && type_check(0x40)),
+        (
+            "app type filter",
+            (type_check(0x20) && type_check(0x40)) || folded_type_check(&body),
+        ),
         ("app visibility predicates", predicates >= 4),
     ]))
+}
+
+/// The app type test folded into one comparison, as GCC emits it:
+/// `(type - 0x20) & ~0x20 == 0` holds for exactly 0x20 and 0x40.
+fn folded_type_check(body: &Body) -> bool {
+    body.positions(|step| loads_from_argument(step, 0, 0x3C, 4))
+        .any(|index| {
+            body.steps
+                .iter()
+                .skip(index + 1)
+                .take(4)
+                .position(|step| matches!(step.insn, Insn::SubImm { imm: 0x20, .. }))
+                .is_some_and(|sub| {
+                    body.follows(index + 1 + sub, 2, |step| {
+                        matches!(
+                            step.insn,
+                            Insn::TstImm {
+                                imm: 0xFFFF_FFDF,
+                                ..
+                            }
+                        )
+                    })
+                })
+        })
 }
 
 /// `CSteamUIAppController::BuildCompleteAppOverviewChange(controller, change,
@@ -1837,7 +1995,7 @@ fn validate_get_app_by_id(code: &[u8], offset: usize) -> Option<&'static str> {
 }
 
 fn get_app_by_id_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new(code, offset, 0x200)?;
+    let body = Body::new(code, offset, 0x400)?;
     Some(Evidence::required([
         (
             "self-named profiling scope",
@@ -1849,7 +2007,10 @@ fn get_app_by_id_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
                 matches!(step.insn, Insn::Store { rt, rn: ZR_OR_SP, size: 4, .. } if from_argument(step, rt, 1))
             }),
         ),
-        ("lookup mode kept", keeps_argument(&body, 2) || retains_argument(&body, 2)),
+        (
+            "lookup mode kept",
+            keeps_argument(&body, 2) || retains_masked_argument(&body, 2),
+        ),
         ("app ID hash", body.has_constant(0x85EB_CA6B)),
     ]))
 }
@@ -1862,10 +2023,14 @@ fn validate_mark_app_change(code: &[u8], offset: usize) -> Option<&'static str> 
 
 fn mark_app_change_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x200)?;
+    // A branch on each argument, or (GCC) both compared with zero and folded
+    // into one flag.
     let nonzero = |argument: u8| {
-        body.any(
-            |step| matches!(step.insn, Insn::Cbz { rt, .. } if from_argument(step, rt, argument)),
-        )
+        body.any(|step| match step.insn {
+            Insn::Cbz { rt, .. } => from_argument(step, rt, argument),
+            Insn::CmpImm { rn, imm: 0 } => from_argument(step, rn, argument),
+            _ => false,
+        })
     };
     Some(Evidence::required([
         ("app ID and change checks", nonzero(1) && nonzero(2)),
@@ -1898,7 +2063,7 @@ fn repeated_field_reserve_evidence(code: &[u8], offset: usize) -> Option<Evidenc
             "capacity check",
             body.positions(|step| loads_from_argument(step, 0, 4, 4))
                 .any(|index| {
-                    body.follows(index, 2, |step| match step.insn {
+                    body.follows(index, 4, |step| match step.insn {
                         Insn::CmpReg { rn, rm } => {
                             from_argument(step, rn, 1) || from_argument(step, rm, 1)
                         }
@@ -1914,7 +2079,13 @@ fn repeated_field_reserve_evidence(code: &[u8], offset: usize) -> Option<Evidenc
                     body.follows(index, 12, |step| {
                         matches!(step.insn, Insn::AddImm { imm: 8, .. })
                     })
-                }),
+                })
+                // GCC: `(count + 2) << 2`.
+                || body
+                    .positions(|step| matches!(step.insn, Insn::AddImm { imm: 2, .. }))
+                    .any(|index| {
+                        body.follows(index, 2, |step| matches!(step.insn, Insn::Lsl { shift: 2, .. }))
+                    }),
         ),
     ]))
 }
@@ -1985,7 +2156,10 @@ mod tests {
 
     #[test]
     fn every_arm64_pattern_has_a_validator() {
-        for entry in crate::registry::EMBEDDED_ARM64 {
+        for entry in crate::registry::EMBEDDED_MACOS_ARM64
+            .iter()
+            .chain(crate::registry::EMBEDDED_LINUX_ARM64)
+        {
             assert!(
                 checks(entry.module)
                     .iter()

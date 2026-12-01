@@ -20,7 +20,8 @@ const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
 const PATTERNS_X86: &str = include_str!("../../../../res/patterns/x86.toml");
 const PATTERNS_X86_64: &str = include_str!("../../../../res/patterns/x86_64.toml");
-const PATTERNS_ARM64: &str = include_str!("../../../../res/patterns/macos-arm64.toml");
+const PATTERNS_MACOS_ARM64: &str = include_str!("../../../../res/patterns/macos-arm64.toml");
+const PATTERNS_LINUX_ARM64: &str = include_str!("../../../../res/patterns/linux-arm64.toml");
 
 fn main() {
     if let Err(error) = run() {
@@ -127,6 +128,12 @@ impl Channel {
             (Self::PublicBeta, Platform::Osx) => {
                 "https://client-update.akamai.steamstatic.com/steam_client_publicbeta_osx"
             }
+            (Self::Public, Platform::LinuxArm64) => {
+                "https://client-update.akamai.steamstatic.com/steam_client_linuxarm64"
+            }
+            (Self::PublicBeta, Platform::LinuxArm64) => {
+                "https://client-update.akamai.steamstatic.com/steam_client_publicbeta_linuxarm64"
+            }
         }
     }
 }
@@ -136,6 +143,8 @@ enum Platform {
     SteamRt64,
     Ubuntu12,
     Osx,
+    /// The native arm64 Linux client (`steamrtarm64/`).
+    LinuxArm64,
 }
 
 impl Platform {
@@ -144,6 +153,7 @@ impl Platform {
             "steamrt64" => Ok(Self::SteamRt64),
             "ubuntu12" => Ok(Self::Ubuntu12),
             "osx" | "macos" => Ok(Self::Osx),
+            "linuxarm64" | "linux-arm64" => Ok(Self::LinuxArm64),
             other => Err(format!("unsupported platform {other:?}")),
         }
     }
@@ -175,6 +185,8 @@ enum PackageKind {
     OsxClient,
     /// macOS `bins_osx`, which carries steamui.dylib.
     OsxUi,
+    /// `bins_linuxarm64_linuxarm64`, which carries the steamrtarm64 client.
+    LinuxArm64,
 }
 
 impl PackageKind {
@@ -186,7 +198,10 @@ impl PackageKind {
             (Self::SteamRt, Platform::SteamRt64) => "bins_steamrt_steamrt64",
             (Self::OsxClient, _) => "bins_client_osx",
             (Self::OsxUi, _) => "bins_osx",
-            (_, Platform::Osx) => unreachable!("Linux packages are not requested for macOS"),
+            (Self::LinuxArm64, _) => "bins_linuxarm64_linuxarm64",
+            (_, Platform::Osx | Platform::LinuxArm64) => {
+                unreachable!("x86 Linux packages are requested only for x86 platforms")
+            }
         }
     }
 
@@ -195,6 +210,7 @@ impl PackageKind {
             Self::Ubuntu12 => "ubuntu12",
             Self::SteamRt => "steamrt",
             Self::OsxClient | Self::OsxUi => "osx",
+            Self::LinuxArm64 => "linuxarm64",
         }
     }
 }
@@ -208,6 +224,7 @@ struct PackageRequest {
 const ROOTS_UBUNTU12_32: &[&str] = &["ubuntu12_32"];
 const ROOTS_STEAMRT64: &[&str] = &["steamrt64"];
 const ROOTS_STEAMRT_BOTH: &[&str] = &["steamrt32", "steamrt64"];
+const ROOTS_STEAMRTARM64: &[&str] = &["steamrtarm64"];
 /// macOS packages hold their libraries at the archive root.
 const ROOTS_ARCHIVE_ROOT: &[&str] = &[];
 
@@ -286,6 +303,9 @@ impl Args {
                 request(PackageKind::OsxUi, ROOTS_ARCHIVE_ROOT),
             ];
         }
+        if self.platform == Platform::LinuxArm64 {
+            return vec![request(PackageKind::LinuxArm64, ROOTS_STEAMRTARM64)];
+        }
         match self.arch {
             None => match (self.platform, self.channel) {
                 (Platform::SteamRt64, _) => vec![request(PackageKind::SteamRt, ROOTS_STEAMRT64)],
@@ -295,7 +315,7 @@ impl Args {
                 (Platform::Ubuntu12, Channel::PublicBeta) => {
                     vec![request(PackageKind::SteamRt, ROOTS_STEAMRT_BOTH)]
                 }
-                (Platform::Osx, _) => unreachable!("handled above"),
+                (Platform::Osx | Platform::LinuxArm64, _) => unreachable!("handled above"),
             },
             Some(Arch::X86) => vec![request(PackageKind::Ubuntu12, ROOTS_UBUNTU12_32)],
             Some(Arch::X64) => vec![request(PackageKind::SteamRt, ROOTS_STEAMRT64)],
@@ -322,7 +342,7 @@ fn usage() -> String {
     concat!(
         "usage: vapor-forge-steam-cdn-fetch ",
         "[--channel public|publicbeta] [--arch x86|x64|both] ",
-        "[--platform steamrt64|ubuntu12|osx] ",
+        "[--platform steamrt64|ubuntu12|osx|linuxarm64] ",
         "[--version MANIFEST_VERSION] [--out DIR] [--no-keep-zip] ",
         "[--scan] [--format text|json]\n",
         "\n",
@@ -604,11 +624,18 @@ fn scan_extracted_libraries(
 ) -> Result<(Vec<JsonPatternScan>, bool), String> {
     let patterns_x86 = parse_toml_patterns(PATTERNS_X86)?;
     let patterns_x86_64 = parse_toml_patterns(PATTERNS_X86_64)?;
-    let patterns_arm64 = parse_toml_patterns(PATTERNS_ARM64)?;
-    let refs_arm64 = patterns_arm64
-        .iter()
-        .map(PatternRef::from)
-        .collect::<Vec<_>>();
+    let patterns_macos_arm64 = parse_toml_patterns(PATTERNS_MACOS_ARM64)?;
+    let patterns_linux_arm64 = parse_toml_patterns(PATTERNS_LINUX_ARM64)?;
+    let refs_arm64 = ArmPatterns {
+        macos: patterns_macos_arm64
+            .iter()
+            .map(PatternRef::from)
+            .collect::<Vec<_>>(),
+        linux: patterns_linux_arm64
+            .iter()
+            .map(PatternRef::from)
+            .collect::<Vec<_>>(),
+    };
     let refs_x86 = patterns_x86
         .iter()
         .map(PatternRef::from)
@@ -680,18 +707,27 @@ fn scan_extracted_libraries(
 
 /// Scan a library with the pattern set of its own format and class, so a tool
 /// built for any host covers every Steam client.
+/// The arm64 pattern sets: the macOS and Linux clients are built by
+/// different compilers and share no patterns.
+struct ArmPatterns<'a> {
+    macos: Vec<PatternRef<'a>>,
+    linux: Vec<PatternRef<'a>>,
+}
+
 fn scan_library(
     module: &str,
     path: &Path,
     patterns_x86: &[PatternRef<'_>],
     patterns_x86_64: &[PatternRef<'_>],
-    patterns_arm64: &[PatternRef<'_>],
+    patterns_arm64: &ArmPatterns<'_>,
 ) -> Result<ModuleScanReport, String> {
     let data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let (patterns, arch) = if is_macho(&data) {
-        (patterns_arm64, CodeArch::Arm64)
+        (patterns_arm64.macos.as_slice(), CodeArch::Arm64)
     } else {
-        match ElfImage::parse(&data)?.class {
+        let image = ElfImage::parse(&data)?;
+        match image.class {
+            _ if image.is_aarch64() => (patterns_arm64.linux.as_slice(), CodeArch::Arm64),
             ElfClass::Elf32 => (patterns_x86, CodeArch::X86),
             ElfClass::Elf64 => (patterns_x86_64, CodeArch::X86_64),
         }
@@ -717,7 +753,7 @@ fn arch_bits_from_library_path(path: &Path) -> Option<u8> {
     for component in path.components() {
         match component.as_os_str().to_str()? {
             "ubuntu12_32" | "linux32" | "steamrt32" => return Some(32),
-            "ubuntu12_64" | "linux64" | "steamrt64" => return Some(64),
+            "ubuntu12_64" | "linux64" | "steamrt64" | "steamrtarm64" => return Some(64),
             _ => {}
         }
     }

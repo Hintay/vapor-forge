@@ -212,6 +212,8 @@ fn resolve_work_item_site(
                 .iter()
                 .any(|range| (range.base.0..range.end.0).contains(&address))
     };
+    #[cfg(target_arch = "aarch64")]
+    let got = crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE);
     let mut accepted = candidates.iter().filter_map(|&site| {
         let offset = site.checked_sub(code.base)?;
         vapor_forge_patterns::validators::validate_live_pattern(
@@ -224,7 +226,7 @@ fn resolve_work_item_site(
         .ok()?;
         #[cfg(target_arch = "aarch64")]
         let decoded =
-            vapor_forge_patterns::work_item_site::arm64::decode(code.base, code.bytes, site)
+            vapor_forge_patterns::work_item_site::arm64::decode(code.base, code.bytes, site, &got)
                 .ok()?;
         #[cfg(not(target_arch = "aarch64"))]
         let decoded =

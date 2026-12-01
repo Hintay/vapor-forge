@@ -519,7 +519,7 @@ pub fn validate_helper(code: &[u8], text_vaddr: u64, offset: usize, bitness: u32
 /// offset folded into the load) and calls the helper right after.
 pub mod arm64 {
     use super::{CurrentAppSite, ADAPTER_SCAN, NODE_KEY, NODE_VALUE, SLOT_LOAD_LOOKAHEAD};
-    use crate::arm64::{decode, trace, Insn, Origin};
+    use crate::arm64::{decode, trace, GotReader, Insn, Origin};
 
     /// Fixed-width instructions make the helper longer than on x86; only
     /// reachable instructions count, so code past its return is ignored.
@@ -536,7 +536,14 @@ pub mod arm64 {
             .collect()
     }
 
-    fn sites(instructions: &[(usize, Insn)]) -> Vec<(u64, u64)> {
+    /// `(engine slot, helper)` pairs: `adrp; [add;] ldr x0, [page, #slot];
+    /// bl helper`, or (GCC) `adrp; ldr xN, [page, #got]; ldr x0, [xN]; bl
+    /// helper`, whose slot the GOT entry gives.
+    fn sites(
+        instructions: &[(usize, Insn)],
+        text_vaddr: u64,
+        got: GotReader<'_>,
+    ) -> Vec<(u64, u64)> {
         let mut sites = Vec::new();
         for (index, &(_, insn)) in instructions.iter().enumerate() {
             let Insn::Adrp { rd, page } = insn else {
@@ -559,8 +566,33 @@ pub mod arm64 {
                         simd: false,
                         ..
                     } if rn == rd => {
-                        if let Some(&(_, Insn::Bl { target })) = instructions.get(next_index + 1) {
-                            sites.push((slot.wrapping_add(offset as u64), target as u64));
+                        match instructions.get(next_index + 1..next_index + 3) {
+                            Some(&[(_, Insn::Bl { target }), ..]) => {
+                                sites.push((slot.wrapping_add(offset as u64), target as u64));
+                            }
+                            Some(
+                                &[(
+                                    _,
+                                    Insn::Load {
+                                        rt: 0,
+                                        rn: 0,
+                                        offset: 0,
+                                        size: 8,
+                                        simd: false,
+                                        ..
+                                    },
+                                ), (_, Insn::Bl { target })],
+                            ) => {
+                                let entry = slot.wrapping_add(offset as u64);
+                                let resolved = entry
+                                    .checked_sub(text_vaddr)
+                                    .and_then(|entry| usize::try_from(entry).ok())
+                                    .and_then(got);
+                                if let Some(engine_slot) = resolved {
+                                    sites.push((text_vaddr + engine_slot as u64, target as u64));
+                                }
+                            }
+                            _ => {}
                         }
                         break;
                     }
@@ -576,9 +608,14 @@ pub mod arm64 {
 
     /// Resolve the engine slot and lookup helper used by the adapter at
     /// `adapter_offset`. Exactly one validated site must exist.
-    pub fn resolve(code: &[u8], text_vaddr: u64, adapter_offset: usize) -> Option<CurrentAppSite> {
+    pub fn resolve(
+        code: &[u8],
+        text_vaddr: u64,
+        adapter_offset: usize,
+        got: GotReader<'_>,
+    ) -> Option<CurrentAppSite> {
         let instructions = decoded(code, text_vaddr, adapter_offset, ADAPTER_SCAN);
-        let mut found = sites(&instructions)
+        let mut found = sites(&instructions, text_vaddr, got)
             .into_iter()
             .filter_map(|(engine_slot, helper_va)| {
                 let helper = usize::try_from(helper_va.checked_sub(text_vaddr)?).ok()?;
@@ -666,7 +703,7 @@ pub mod arm64 {
         #[test]
         fn resolves_the_engine_slot_and_helper() {
             assert_eq!(
-                resolve(&image(&HELPER), 0, 0),
+                resolve(&image(&HELPER), 0, 0, &|_| None),
                 Some(CurrentAppSite {
                     engine_slot: 0x1ca8,
                     helper: 0x40,
@@ -675,10 +712,35 @@ pub mod arm64 {
         }
 
         #[test]
+        fn resolves_an_engine_slot_reached_through_the_got() {
+            let mut words = vec![
+                0xB000_0000, // adrp x0, +0x1000
+                0xF940_2400, // ldr x0, [x0, #0x48]
+                0xF940_0000, // ldr x0, [x0]
+                0x9400_000D, // bl 0x40
+            ];
+            words.resize(0x10, 0xD503_201F); // nop
+            words.extend_from_slice(&HELPER);
+            let code = words
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect::<Vec<_>>();
+            let got = |entry: usize| (entry == 0x1048).then_some(0x2d98);
+            assert_eq!(
+                resolve(&code, 0, 0, &got),
+                Some(CurrentAppSite {
+                    engine_slot: 0x2d98,
+                    helper: 0x40,
+                })
+            );
+            assert_eq!(resolve(&code, 0, 0, &|_| None), None);
+        }
+
+        #[test]
         fn rejects_a_helper_that_calls_out() {
             let mut helper = HELPER;
             helper[3] = 0x9400_0000; // bl
-            assert_eq!(resolve(&image(&helper), 0, 0), None);
+            assert_eq!(resolve(&image(&helper), 0, 0, &|_| None), None);
         }
     }
 }

@@ -477,13 +477,13 @@ pub mod arm64 {
         DiscoveredEngineWorkItemSite, EngineWorkItemSite, MAX_ENGINE_FIELD, MIN_AGREEING_PRODUCERS,
         MIN_ENGINE_FIELD,
     };
-    use crate::arm64::{decode, Insn, ZR_OR_SP};
+    use crate::arm64::{decode, GotReader, Insn, ZR_OR_SP};
 
     const ITEM_SIZE: usize = 0x28;
     const BACKWARD_WINDOW: usize = 0x60;
     const FORWARD_WINDOW: usize = 0x140;
-    /// `mov w0, #0x28`.
-    const ALLOCATION_SIZE: u32 = 0x5280_0500;
+    /// `mov w0, #0x28` (clang) or `mov x0, #0x28` (GCC).
+    const ALLOCATION_SIZES: [u32; 2] = [0x5280_0500, 0xD280_0500];
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Value {
@@ -517,14 +517,16 @@ pub mod arm64 {
             .filter(move |register| !vector_only && *register != ZR_OR_SP)
     }
 
-    struct Walk {
+    struct Walk<'a> {
         registers: [Option<Value>; 32],
+        got: GotReader<'a>,
     }
 
-    impl Walk {
-        fn new() -> Self {
+    impl<'a> Walk<'a> {
+        fn new(got: GotReader<'a>) -> Self {
             Self {
                 registers: [None; 32],
+                got,
             }
         }
 
@@ -582,6 +584,12 @@ pub mod arm64 {
                     rt,
                     match self.get(rn) {
                         Some(Constant(base)) => Some(Global(base.wrapping_add(offset as u64))),
+                        // The slot just loaded was a GOT entry: this reads the
+                        // global it points to.
+                        Some(Global(entry)) if offset == 0 => usize::try_from(entry)
+                            .ok()
+                            .and_then(self.got)
+                            .map(|slot| Global(slot as u64)),
                         _ => None,
                     },
                 )),
@@ -603,14 +611,14 @@ pub mod arm64 {
         }
     }
 
-    fn producer(code: &[u8], anchor: usize) -> Option<EngineWorkItemSite> {
+    fn producer(code: &[u8], anchor: usize, got: GotReader<'_>) -> Option<EngineWorkItemSite> {
         let Insn::Bl { target: allocate } = insn_at(code, anchor + 4)? else {
             return None;
         };
         let allocate = usize::try_from(allocate).ok()?;
 
         // The lock on `engine + mutex` right before the allocation.
-        let mut walk = Walk::new();
+        let mut walk = Walk::new(got);
         let mut mutex = None;
         for offset in (anchor.saturating_sub(BACKWARD_WINDOW)..anchor).step_by(4) {
             let insn = insn_at(code, offset)?;
@@ -628,7 +636,7 @@ pub mod arm64 {
                     walk.call();
                 }
                 Insn::B { .. } | Insn::Br { .. } | Insn::Ret => {
-                    walk = Walk::new();
+                    walk = Walk::new(got);
                     mutex = None;
                 }
                 _ => walk.step(insn),
@@ -672,7 +680,14 @@ pub mod arm64 {
                     walk.call();
                     continue;
                 }
-                Insn::Ret => break,
+                // GCC moves the queue growth past the producer's return; the
+                // engine stays in its callee-saved register, so neither the
+                // return nor the epilogue's restores before it end the walk.
+                Insn::Ret => {
+                    walk.call();
+                    continue;
+                }
+                Insn::LoadPair { rn: ZR_OR_SP, .. } => continue,
                 _ => {}
             }
             walk.step(insn);
@@ -707,13 +722,14 @@ pub mod arm64 {
     pub fn discover(
         code_base: usize,
         code: &[u8],
+        got: GotReader<'_>,
     ) -> Result<DiscoveredEngineWorkItemSite, &'static str> {
         let mut layouts: HashMap<EngineWorkItemSite, usize> = HashMap::new();
         for anchor in (0..code.len().saturating_sub(8)).step_by(4) {
-            if word_at(code, anchor) != Some(ALLOCATION_SIZE) {
+            if !word_at(code, anchor).is_some_and(|word| ALLOCATION_SIZES.contains(&word)) {
                 continue;
             }
-            if let Some(site) = producer(code, anchor) {
+            if let Some(site) = producer(code, anchor, got) {
                 *layouts.entry(site).or_default() += 1;
             }
         }
@@ -780,7 +796,7 @@ pub mod arm64 {
             producer(&mut words, 0x10);
             producer(&mut words, 0x40);
             words.resize(0x300, 0xD503_201F);
-            let discovered = discover(0x10_0000, &bytes(&words)).unwrap();
+            let discovered = discover(0x10_0000, &bytes(&words), &|_| None).unwrap();
             assert_eq!(discovered.agreeing_producers, 2);
             assert_eq!(
                 discovered.site,
@@ -800,7 +816,7 @@ pub mod arm64 {
             let mut words = Vec::new();
             producer(&mut words, 0x10);
             words.resize(0x300, 0xD503_201F);
-            assert!(discover(0, &bytes(&words)).is_err());
+            assert!(discover(0, &bytes(&words), &|_| None).is_err());
         }
     }
 }

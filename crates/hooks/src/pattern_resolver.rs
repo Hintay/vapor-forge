@@ -1,19 +1,50 @@
 use tracing::{debug, error, warn};
 use vapor_forge_patterns::registry::PatternLookup;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_arch = "aarch64"))]
 use vapor_forge_patterns::registry::{FollowMode, PatternVariantLookup};
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_arch = "aarch64"))]
 use vapor_forge_patterns::{
     find_prologue_upwards, follow_last_call_before_ret, follow_relative_call, Pattern,
 };
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_arch = "aarch64"))]
 const MAX_CALLSITE_MATCHES: usize = 256;
 
 pub(crate) struct CodeRegion {
     pub(crate) base: usize,
     pub(crate) bytes: &'static [u8],
 }
+
+/// Reader for relocated GOT entries of `module`, whose code is `code`: given
+/// an entry's offset from `code.base`, the offset of the global it points to.
+/// The entry must be an aligned slot in the module's data and point back
+/// into the module.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn got_reader(code: &CodeRegion, module: &str) -> impl Fn(usize) -> Option<usize> {
+    let ranges = vapor_forge_memory::find_proc_self_module_data(module, MAX_GOT_MAPPINGS)
+        .unwrap_or_default();
+    let base = code.base;
+    let end = ranges.iter().map(|range| range.end.0).max().unwrap_or(base);
+    move |entry: usize| {
+        let address = base.checked_add(entry)?;
+        let slot_size = std::mem::size_of::<usize>();
+        if address % slot_size != 0
+            || !ranges
+                .iter()
+                .any(|range| range.base.0 <= address && address + slot_size <= range.end.0)
+        {
+            return None;
+        }
+        // SAFETY: the slot is aligned and inside a mapped data range of the
+        // module, which stays loaded while hooks are installed.
+        let target = unsafe { (address as *const usize).read() };
+        (base..end).contains(&target).then(|| target - base)
+    }
+}
+
+/// Mappings read when collecting a module's data ranges for GOT reads.
+#[cfg(target_arch = "aarch64")]
+const MAX_GOT_MAPPINGS: usize = 64;
 
 pub(crate) fn validate_resolved_pattern(
     module: &str,
@@ -83,10 +114,49 @@ pub(crate) fn loaded_image_code(name: &str) -> Option<CodeRegion> {
     })
 }
 
-/// Resolve through the shared scan pipeline, which knows arm64 encodings and
-/// Mach-O function starts; several matches are settled by the entry's
-/// semantic validator, as in the offline scan.
+/// Function entries of `code`, as offsets from its base.
 #[cfg(target_os = "macos")]
+fn function_starts_of(code: &CodeRegion) -> Vec<usize> {
+    function_starts(code.base).to_vec()
+}
+
+/// Function entries of `code`, as offsets from its base: the image's first
+/// mapping starts with the ELF header (GCC/gold place text and read-only data
+/// in one segment from file offset 0), so the `.eh_frame_hdr` search table is
+/// read from memory.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn function_starts_of(code: &CodeRegion) -> Vec<usize> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some(starts) = cache.get(&code.base) {
+        return starts.clone();
+    }
+    let starts = vapor_forge_patterns::elf::ElfImage::parse(code.bytes)
+        .and_then(|image| image.eh_frame_function_starts())
+        .map(|starts| {
+            starts
+                .into_iter()
+                .filter_map(|address| usize::try_from(address).ok())
+                .filter(|&offset| offset < code.bytes.len())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_else(|error| {
+            warn!(%error, "pattern resolver: no function starts in the mapped image");
+            Vec::new()
+        });
+    cache.insert(code.base, starts.clone());
+    starts
+}
+
+/// Resolve through the shared scan pipeline, which knows arm64 encodings and
+/// the image's function starts; several matches are settled by the entry's
+/// semantic validator, as in the offline scan.
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn resolve_pattern_entry(
     code: &CodeRegion,
     name: &str,
@@ -112,7 +182,7 @@ pub(crate) fn resolve_pattern_entry(
     let view = CodeView {
         bytes: code.bytes,
         arch: CodeArch::CURRENT,
-        function_starts: function_starts(code.base).to_vec(),
+        function_starts: function_starts_of(code),
         file_offset: 0,
         vaddr: code.base as u64,
     };
@@ -138,7 +208,7 @@ pub(crate) fn resolve_pattern_entry(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_arch = "aarch64"))]
 pub(crate) fn resolve_pattern_entry(
     code: &CodeRegion,
     name: &str,
@@ -152,7 +222,7 @@ pub(crate) fn resolve_pattern_entry(
     None
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_arch = "aarch64"))]
 fn resolve_pattern_variant(
     code: &CodeRegion,
     name: &str,
@@ -185,7 +255,7 @@ fn resolve_pattern_variant(
 }
 
 /// Resolve a body match, then walk back over the entry's register saves.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_arch = "aarch64"))]
 fn resolve_entry_pushes(code: &CodeRegion, name: &str, pattern_str: &str) -> Option<usize> {
     let pattern = match Pattern::parse(pattern_str) {
         Ok(pattern) => pattern,
@@ -218,7 +288,7 @@ fn resolve_entry_pushes(code: &CodeRegion, name: &str, pattern_str: &str) -> Opt
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_arch = "aarch64"))]
 fn resolve_callee(code: &CodeRegion, name: &str, pattern_str: &str, follow: bool) -> Option<usize> {
     let pattern = match Pattern::parse(pattern_str) {
         Ok(pattern) => pattern,
@@ -270,7 +340,7 @@ fn resolve_callee(code: &CodeRegion, name: &str, pattern_str: &str, follow: bool
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_arch = "aarch64"))]
 fn resolve_prologue_upwards(
     code: &CodeRegion,
     name: &str,
@@ -310,7 +380,7 @@ fn resolve_prologue_upwards(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_arch = "aarch64"))]
 fn resolve_follow_call(
     code: &CodeRegion,
     name: &str,
@@ -375,7 +445,7 @@ fn resolve_follow_call(
     None
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_arch = "aarch64"))]
 fn find_pic_entry(code: &CodeRegion, prologue_addr: usize) -> Option<usize> {
     if !cfg!(target_pointer_width = "32") {
         return Some(prologue_addr);
@@ -403,7 +473,7 @@ fn find_pic_entry(code: &CodeRegion, prologue_addr: usize) -> Option<usize> {
     None
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_arch = "aarch64"))]
 fn is_pic_preamble(code: &[u8], offset: usize, len: usize) -> bool {
     let Some(bytes) = code.get(offset..offset + len) else {
         return false;

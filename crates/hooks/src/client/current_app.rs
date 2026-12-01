@@ -80,7 +80,12 @@ fn resolve_site(
     code: &CodeRegion,
     offset: usize,
 ) -> Option<vapor_forge_patterns::current_app::CurrentAppSite> {
-    vapor_forge_patterns::current_app::arm64::resolve(code.bytes, code.base as u64, offset)
+    vapor_forge_patterns::current_app::arm64::resolve(
+        code.bytes,
+        code.base as u64,
+        offset,
+        &crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
+    )
 }
 
 #[cfg(not(target_arch = "aarch64"))]

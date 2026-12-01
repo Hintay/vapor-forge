@@ -495,6 +495,8 @@ pub mod arm64 {
     use crate::arm64::{decode, Insn, ZR_OR_SP};
 
     const CONSUMER_WINDOW: usize = 0x80;
+    /// Instructions before the request load that may set up the buffer.
+    const LEAD_WINDOW: usize = 0x40;
     /// Range of the request pointer in the request handle; builds move it.
     const JOB_REQUEST_FIELDS: std::ops::Range<usize> = 0x58..0x90;
 
@@ -506,11 +508,13 @@ pub mod arm64 {
         pub response: usize,
     }
 
-    /// `ldr x?, [x1, #imm]` with the offset of a possible request field.
+    /// `ldr x?, [x?, #imm]` with the offset of a possible request field.
     fn request_load(word: u32) -> Option<usize> {
         let offset = ((word >> 10) & 0xFFF) as usize * 8;
-        (word & 0xFFC0_03E0 == 0xF940_0020 && JOB_REQUEST_FIELDS.contains(&offset))
-            .then_some(offset)
+        (word & 0xFFC0_0000 == 0xF940_0000
+            && (word >> 5) & 0x1F != u32::from(ZR_OR_SP)
+            && JOB_REQUEST_FIELDS.contains(&offset))
+        .then_some(offset)
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -538,6 +542,35 @@ pub mod arm64 {
     fn consumer(code: &[u8], start: usize, request: usize) -> Option<(usize, bool)> {
         use Value::*;
         let mut registers: HashMap<u8, Value> = HashMap::from([(1, Handle), (2, Buffer)]);
+        // GCC prepares the stack buffer copy before loading the request, so
+        // the walk starts a little earlier; calls there only clobber.
+        let lead = start.saturating_sub(LEAD_WINDOW);
+        for offset in (lead..start).step_by(4) {
+            let insn = insn_at(code, offset)?;
+            if matches!(insn, Insn::Bl { .. } | Insn::Blr { .. }) {
+                registers.retain(|register, _| *register >= 19);
+                continue;
+            }
+            if matches!(insn, Insn::B { .. } | Insn::Br { .. } | Insn::Ret) {
+                registers = HashMap::from([(1, Handle), (2, Buffer)]);
+                continue;
+            }
+            let value = match insn {
+                Insn::MovReg { rm, .. } if rm != ZR_OR_SP => registers.get(&rm).copied(),
+                Insn::AddImm { rn: ZR_OR_SP, .. } => Some(Buffer),
+                _ => None,
+            };
+            for written in insn.written().into_iter().flatten() {
+                registers.remove(&written);
+            }
+            if let (Some(value), Some(rd)) = (value, insn.written()[0]) {
+                registers.insert(rd, value);
+            }
+        }
+        // The request load's base is the handle, however it was reached.
+        if let Some(Insn::Load { rn, .. }) = insn_at(code, start) {
+            registers.insert(rn, Handle);
+        }
         for offset in (start..start.saturating_add(CONSUMER_WINDOW)).step_by(4) {
             let insn = insn_at(code, offset)?;
             match insn {

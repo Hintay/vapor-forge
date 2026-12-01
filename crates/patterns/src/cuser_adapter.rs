@@ -294,23 +294,36 @@ pub mod arm64 {
         Some(decode(word, offset as i64))
     }
 
-    /// The `this` adjustment at `offset` and the offset after it.
+    /// The `this` adjustment at `offset` and the offset after it: `sub x0,
+    /// x0, #adj`, or the adjustment in a scratch register, added negative
+    /// (clang) or subtracted (GCC).
     fn this_adjustment(code: &[u8], offset: usize) -> Option<usize> {
         match insn(code, offset)? {
             Insn::SubImm { rd: 0, rn: 0, .. } => Some(offset + 4),
-            Insn::MovImm { rd, value } if rd != 0 && (value as i64) < 0 => {
-                match insn(code, offset + 4)? {
-                    Insn::AddReg {
-                        rd: 0,
-                        rn: 0,
-                        rm,
-                        shift: 0,
-                    } if rm == rd => Some(offset + 8),
-                    _ => None,
-                }
-            }
+            Insn::MovImm { rd, value } if rd != 0 => match insn(code, offset + 4)? {
+                Insn::AddReg {
+                    rd: 0,
+                    rn: 0,
+                    rm,
+                    shift: 0,
+                } if rm == rd && (value as i64) < 0 => Some(offset + 8),
+                Insn::SubReg {
+                    rd: 0,
+                    rn: 0,
+                    rm,
+                    shift: 0,
+                } if rm == rd && (value as i64) > 0 => Some(offset + 8),
+                _ => None,
+            },
             _ => None,
         }
+    }
+
+    /// The implementation an IClientUser entry runs: the target of a
+    /// `this`-adjusting thunk, or the entry itself where GCC emits the body
+    /// there (adjusting `this` inside it, or not at all).
+    fn implementation(code: &[u8], entry: usize) -> usize {
+        adapter_thunk_target(code, entry).unwrap_or(entry)
     }
 
     /// Offset of the implementation behind a `this`-adjusting adapter thunk at
@@ -342,7 +355,8 @@ pub mod arm64 {
 
     /// `CUser::GetSteamID` returns one 64-bit member read through `this`:
     /// `ldr x0, [x0, #disp]; ret`, or with the secondary-base adjustment
-    /// folded in, `mov xN, #disp; ldr x0, [x0, xN]; ret`.
+    /// folded in, `mov xN, #disp; ldr x0, [x0, xN]; ret` (clang) or
+    /// `mov xN, #adj; add x0, x0, xN; ldur x0, [x0, #disp]; ret` (GCC).
     pub fn validate_get_steam_id(code: &[u8], offset: usize) -> bool {
         let (load, ret) = match insn(code, offset) {
             Some(Insn::MovImm { rd, .. }) if rd != 0 => match insn(code, offset + 4) {
@@ -353,6 +367,21 @@ pub mod arm64 {
                     size: 8,
                     ..
                 }) if rm == rd => (true, offset + 8),
+                Some(Insn::AddReg {
+                    rd: 0,
+                    rn: 0,
+                    rm,
+                    shift: 0,
+                }) if rm == rd => match insn(code, offset + 8) {
+                    Some(Insn::Load {
+                        rt: 0,
+                        rn: 0,
+                        size: 8,
+                        simd: false,
+                        ..
+                    }) => (true, offset + 12),
+                    _ => (false, 0),
+                },
                 _ => (false, 0),
             },
             Some(Insn::Load {
@@ -373,14 +402,14 @@ pub mod arm64 {
         code: &[u8],
         offset: usize,
     ) -> Option<usize> {
-        let target = adapter_thunk_target(code, offset).unwrap_or(offset);
+        let target = implementation(code, offset);
         validate_requires_legacy_cdkey(code, target).then_some(target)
     }
 
     /// Resolve the `CUser::GetSteamID` implementation behind the IClientUser
     /// vtable entry at `offset`.
     pub fn resolve_get_steam_id_implementation(code: &[u8], offset: usize) -> Option<usize> {
-        let target = adapter_thunk_target(code, offset).unwrap_or(offset);
+        let target = implementation(code, offset);
         validate_get_steam_id(code, target).then_some(target)
     }
 
@@ -407,7 +436,7 @@ pub mod arm64 {
     /// the adapter thunk at `entry`: it keeps the buffer, its size and all
     /// four out-parameters.
     pub fn resolve_ticket_ext_data(code: &[u8], entry: usize) -> Option<usize> {
-        let target = adapter_thunk_target(code, entry)?;
+        let target = implementation(code, entry);
         let steps = trace(code, target, 0x100);
         (2..=7)
             .all(|argument| retains(&steps, argument))
@@ -423,10 +452,10 @@ pub mod arm64 {
         entry: usize,
         check_ownership: usize,
     ) -> Option<usize> {
-        let target = adapter_thunk_target(code, entry)?;
+        let target = implementation(code, entry);
         let steps = trace(code, target, 0x200);
         let tests_flag = steps.iter().filter(|step| step.reachable).any(|step| {
-            matches!(step.insn, Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. }
+            matches!(step.insn, Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. } | Insn::TstImm { rn: rt, .. }
                 if step.origin(rt) == Some(Origin::Argument(2)))
         });
         // Asks CheckAppOwnership directly or through a helper it passes
@@ -445,7 +474,7 @@ pub mod arm64 {
     /// adapter thunk at `entry`: it rejects a null `used` pointer first and
     /// keeps all three arguments.
     pub fn resolve_get_encrypted_ticket(code: &[u8], entry: usize) -> Option<usize> {
-        let target = adapter_thunk_target(code, entry)?;
+        let target = implementation(code, entry);
         let steps = trace(code, target, 0x100);
         let null_check = steps
             .iter()
@@ -463,12 +492,16 @@ pub mod arm64 {
     /// forwards to `(this, steam_id, &game_id, app)`; that callee is the hook
     /// target, as on x86_64.
     pub fn resolve_is_subscribed(code: &[u8], entry: usize) -> Option<usize> {
-        let wrapper = adapter_thunk_target(code, entry)?;
+        let wrapper = implementation(code, entry);
         let steps = trace(code, wrapper, 0x100);
         let mut targets = calls(&steps)
             .filter(|(step, _)| {
-                step.origin(0) == Some(Origin::Argument(0))
-                    && step.origin(1) == Some(Origin::Argument(1))
+                // `this`, or (GCC, wrapper body in the adapter) `this`
+                // adjusted to the CUser.
+                matches!(
+                    step.origin(0),
+                    Some(Origin::Argument(0) | Origin::ArgumentPlus(0, _))
+                ) && step.origin(1) == Some(Origin::Argument(1))
                     && step.origin(3) == Some(Origin::Argument(2))
                     && matches!(step.origin(2), Some(Origin::Stack(_)))
             })
@@ -504,6 +537,31 @@ pub mod arm64 {
                 resolve_requires_legacy_cdkey_implementation(&code, 0),
                 Some(0x18)
             );
+        }
+
+        #[test]
+        fn follows_gcc_subtracting_thunks() {
+            let mut words = vec![
+                0xD283_F30D, // mov x13, #0x1f98
+                0xCB0D_0000, // sub x0, x0, x13
+                0x1400_0004, // b +0x10
+            ];
+            words.extend([0xD503_201F; 3]); // nop
+            words.extend([0x3900_005F, 0xD65F_03C0]); // strb wzr, [x2]; ret
+            assert_eq!(adapter_thunk_target(&code(&words), 0), Some(0x18));
+        }
+
+        #[test]
+        fn takes_gcc_adapter_bodies_as_the_implementation() {
+            // strb wzr, [x2]; ret
+            let cdkey = code(&[0x3900_005F, 0xD65F_03C0]);
+            assert_eq!(
+                resolve_requires_legacy_cdkey_implementation(&cdkey, 0),
+                Some(0)
+            );
+            // mov x1, #-0x1d48; add x0, x0, x1; ldur x0, [x0, #-0xe]; ret
+            let steam_id = code(&[0x9283_A8E1, 0x8B01_0000, 0xF85F_2000, 0xD65F_03C0]);
+            assert_eq!(resolve_get_steam_id_implementation(&steam_id, 0), Some(0));
         }
 
         #[test]

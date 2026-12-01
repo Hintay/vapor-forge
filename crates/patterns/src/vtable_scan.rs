@@ -227,17 +227,53 @@ pub fn config_store_uint64_wrapper_evidence_arm64(
         step.origin(register) == Some(Origin::Argument(argument))
     };
     let mut evidence = ConfigStoreUint64AbiEvidence::default();
+    // Registers holding a bool: a 0/1 constant, a CSET, an `and #1` or a
+    // byte load.
+    let mut booleans = std::collections::HashSet::new();
     for step in trace(bytes, 0, bytes.len())
         .iter()
         .filter(|step| step.reachable)
     {
+        let boolean = match step.insn {
+            Insn::MovImm { rd, value: 0 | 1 } => Some(rd),
+            Insn::AndImm { rd, imm: 1, .. } => Some(rd),
+            Insn::Load {
+                rt,
+                size: 1,
+                simd: false,
+                ..
+            } => Some(rt),
+            // CSET: CSINC rd, zr, zr, cond.
+            Insn::Other(word) if word & 0x7FFF_0FE0 == 0x1A9F_07E0 => Some((word & 0x1F) as u8),
+            _ => None,
+        };
+        if let Insn::MovReg { rd, rm } = step.insn {
+            if booleans.contains(&rm) {
+                booleans.insert(rd);
+            } else {
+                booleans.remove(&rd);
+            }
+        } else {
+            for written in step.insn.written().into_iter().flatten() {
+                booleans.remove(&written);
+            }
+        }
+        if let Some(register) = boolean {
+            booleans.insert(register);
+        }
         match step.insn {
             Insn::MovReg { rd, rm } => {
                 evidence.this_argument |= (19..=28).contains(&rd) && from(step, rm, 0);
                 evidence.key_argument |= rd == 1 && from(step, rm, 2);
-                evidence.return_value |= method == ConfigStoreUint64Method::Get
-                    && rd == 0
-                    && evidence.qword_serialization;
+                // The result copied into the return register after the value
+                // was serialized: the value for Get, a bool for Set.
+                let is_bool = booleans.contains(&rm);
+                evidence.return_value |= rd == 0
+                    && evidence.qword_serialization
+                    && match method {
+                        ConfigStoreUint64Method::Get => !is_bool,
+                        ConfigStoreUint64Method::Set => is_bool,
+                    };
             }
             Insn::Store { rt, size, .. } => {
                 evidence.store_argument |= size == 4 && from(step, rt, 1);
