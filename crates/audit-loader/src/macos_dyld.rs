@@ -27,6 +27,7 @@ extern "C" fn initialize() {
         return;
     }
     log_early("dyld: loaded into the Steam client");
+    super::macos_relaunch::remember_launcher();
     // SAFETY: registering a callback with the expected signature; it stays
     // valid for the process lifetime because this image is never unloaded.
     unsafe { _dyld_register_func_for_add_image(on_add_image) };
@@ -90,6 +91,7 @@ fn clear_insert_env_for_children() {
     if unsafe { libc::unsetenv(c"DYLD_INSERT_LIBRARIES".as_ptr()) } == 0 {
         log_early("dyld: cleared inherited DYLD_INSERT_LIBRARIES");
     }
+    super::macos_relaunch::clear_launcher_env();
 }
 
 fn is_steam_client_process() -> bool {

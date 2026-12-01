@@ -15,6 +15,8 @@ static STEAM_MODULES: Lazy<SteamModuleState> = Lazy::new(SteamModuleState::new);
 
 #[cfg(target_os = "macos")]
 mod macos_dyld;
+#[cfg(target_os = "macos")]
+mod macos_relaunch;
 
 #[cfg(target_os = "linux")]
 mod linux_audit {
