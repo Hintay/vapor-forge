@@ -30,8 +30,12 @@ pub(crate) type GetSteamIdFn = unsafe extern "C" fn(*mut c_void, *const c_char) 
 
 #[cfg(target_pointer_width = "32")]
 pub(crate) type CUserGetSteamIdFn = unsafe extern "C" fn(*mut c_void) -> CSteamId;
-#[cfg(target_pointer_width = "64")]
+#[cfg(all(target_pointer_width = "64", not(windows)))]
 pub(crate) type CUserGetSteamIdFn = unsafe extern "C" fn(*mut c_void) -> u64;
+/// MSVC returns the `CSteamID` class through a hidden pointer, passed after
+/// `this` and returned in rax.
+#[cfg(windows)]
+pub(crate) type CUserGetSteamIdFn = unsafe extern "C" fn(*mut c_void, *mut u64) -> *mut u64;
 
 pub(crate) static mut GET_STEAM_ID_DETOUR: Option<Detour<GetSteamIdFn>> = None;
 pub(crate) static mut CUSER_GET_STEAM_ID_DETOUR: Option<Detour<CUserGetSteamIdFn>> = None;
@@ -78,10 +82,19 @@ fn call_cuser_get_steam_id(function: CUserGetSteamIdFn, this: *mut c_void) -> u6
     unsafe { function(this) }.bits
 }
 
-#[cfg(target_pointer_width = "64")]
+#[cfg(all(target_pointer_width = "64", not(windows)))]
 fn call_cuser_get_steam_id(function: CUserGetSteamIdFn, this: *mut c_void) -> u64 {
     // SAFETY: function is the validated 64-bit CUser::GetSteamID entry.
     unsafe { function(this) }
+}
+
+#[cfg(windows)]
+fn call_cuser_get_steam_id(function: CUserGetSteamIdFn, this: *mut c_void) -> u64 {
+    let mut steam_id = 0u64;
+    // SAFETY: function is the located CUser::GetSteamID, which writes the
+    // SteamID into the slot it is given.
+    unsafe { function(this, &mut steam_id) };
+    steam_id
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -106,9 +119,22 @@ pub(crate) unsafe extern "C" fn hk_cuser_get_steam_id(this: *mut c_void) -> CSte
     }
 }
 
-#[cfg(target_pointer_width = "64")]
+#[cfg(all(target_pointer_width = "64", not(windows)))]
 pub(crate) unsafe extern "C" fn hk_cuser_get_steam_id(this: *mut c_void) -> u64 {
     presented_steam_id(this)
+}
+
+#[cfg(windows)]
+pub(crate) unsafe extern "C" fn hk_cuser_get_steam_id(
+    this: *mut c_void,
+    out: *mut u64,
+) -> *mut u64 {
+    let steam_id = presented_steam_id(this);
+    if !out.is_null() {
+        // SAFETY: Steam's caller passes its own CSteamID return slot.
+        unsafe { out.write_unaligned(steam_id) };
+    }
+    out
 }
 
 fn hooked_steam_id(this: *mut c_void, username: *const c_char) -> u64 {

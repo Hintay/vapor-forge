@@ -59,6 +59,18 @@ pub(crate) fn resolve(code: &CodeRegion) {
     }
 }
 
+/// Use the lookup located in steamclient64.dll: `helper(*engine_slot)`.
+#[cfg(windows)]
+pub(crate) fn set(engine_slot: usize, helper: usize) {
+    // SAFETY: the helper was located as the calling-pipe AppID lookup of this
+    // module, called with the engine pointer as its only argument.
+    let get_current_app_id = unsafe { std::mem::transmute::<usize, CurrentAppIdFn>(helper) };
+    let _ = RESOLVER.set(CurrentAppResolver {
+        engine_slot,
+        get_current_app_id,
+    });
+}
+
 pub(crate) fn is_ready() -> bool {
     RESOLVER.get().is_some()
 }

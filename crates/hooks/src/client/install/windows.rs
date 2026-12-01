@@ -20,6 +20,7 @@ const PORTED: &[Capability] = &[
     Capability::DepotInjection,
     Capability::PackageInjection,
     Capability::TicketOverrides,
+    Capability::SteamIdOverride,
 ];
 
 /// The whole mapped image of steamclient64.dll.
@@ -294,6 +295,25 @@ pub(super) fn do_install() {
         d_get_enc = None;
     }
 
+    if let Ok(site) = &targets.current_app {
+        super::super::current_app::set(
+            base + site.engine_slot as usize,
+            base + site.helper as usize,
+        );
+    }
+    let d_cuser_get_steam_id = hook(
+        super::super::user::CUSER_GET_STEAM_ID_NAME,
+        &targets.cuser_get_steam_id,
+    )
+    .and_then(|(name, address)| {
+        super::resolve_from_address(
+            &code,
+            name,
+            address,
+            super::super::user::hk_cuser_get_steam_id as super::super::user::CUserGetSteamIdFn,
+        )
+    });
+
     if d_get_pkg_info.is_none() || d_run_frame.is_none() {
         d_get_pkg_info = None;
         d_run_frame = None;
@@ -332,6 +352,10 @@ pub(super) fn do_install() {
         result("IClientUser::BUpdateAppOwnershipTicket", &d_update_ticket),
         result("IClientUser::IsUserSubscribedAppInTicket", &d_is_sub_ticket),
         result("IClientUser::GetEncryptedAppTicket", &d_get_enc),
+        result(
+            super::super::user::CUSER_GET_STEAM_ID_NAME,
+            &d_cuser_get_steam_id,
+        ),
     ];
 
     // SAFETY: each process-lifetime detour slot is written once here.
@@ -399,6 +423,11 @@ pub(super) fn do_install() {
             std::ptr::addr_of_mut!(super::super::eticket::GET_ENCRYPTED_DETOUR),
             d_get_enc,
         );
+        results[12].installed = detour::store_and_finalize(
+            results[12].name,
+            std::ptr::addr_of_mut!(super::super::user::CUSER_GET_STEAM_ID_DETOUR),
+            d_cuser_get_steam_id,
+        );
     }
     if results[7].installed {
         super::super::package::set_frame_hook_ready();
@@ -433,6 +462,13 @@ pub(super) fn do_install() {
                 "package callables",
                 super::super::package::all_functions_resolved(),
             ),
+        ],
+    );
+    crate::capability::set_from_requirements(
+        Capability::SteamIdOverride,
+        &[
+            (results[12].name, results[12].installed),
+            ("current IPC AppID", super::super::current_app::is_ready()),
         ],
     );
     crate::capability::set_from_requirements(
@@ -514,6 +550,15 @@ fn report_targets(targets: &WindowsTargets) {
         &targets.is_subscribed_in_ticket,
     );
     report("GetEncryptedAppTicket", &targets.get_encrypted_app_ticket);
+    report("CUser::GetSteamID", &targets.cuser_get_steam_id);
+    match &targets.current_app {
+        Ok(site) => info!(
+            engine_slot = format_args!("0x{:x}", site.engine_slot),
+            helper = format_args!("0x{:x}", site.helper),
+            "hook-install: current IPC AppID lookup located"
+        ),
+        Err(error) => warn!(%error, "hook-install: current IPC AppID lookup not located"),
+    }
     match &targets.cnet_packet_init {
         Ok((rva, fields)) => info!(
             rva = format_args!("0x{rva:x}"),
