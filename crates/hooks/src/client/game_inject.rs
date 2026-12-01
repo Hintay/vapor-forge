@@ -44,7 +44,9 @@ const HANDSHAKE_LEN: usize = 13;
 /// `CUtlBuffer`: data pointer, then get and put positions at 0x10 and 0x14.
 const UTL_BUFFER_GET: usize = 0x10;
 const UTL_BUFFER_PUT: usize = 0x14;
-const REMOTE_LOAD_TIMEOUT_MS: u32 = 10_000;
+/// How long one handshake may wait for all of its remote loads. The wait
+/// holds Steam's IPC dispatch, so it is shared by every library.
+const REMOTE_LOAD_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_ENVIRONMENT_BYTES: usize = 1 << 20;
 const STEAM_PROCESS_NAMES: [&str; 6] = [
     "steam.exe",
@@ -210,8 +212,9 @@ fn on_handshake(pid: u32) {
         );
         return;
     }
+    let deadline = std::time::Instant::now() + REMOTE_LOAD_BUDGET;
     for path in selected {
-        match inject_library(pid, architecture, &path) {
+        match inject_library(pid, architecture, &path, deadline) {
             Ok(()) => info!(
                 pid,
                 app = app.0,
@@ -431,19 +434,23 @@ impl Process {
             .chunks_exact(2)
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
-        Some(
-            units
-                .split(|&unit| unit == 0)
-                .take_while(|entry| !entry.is_empty())
-                .filter_map(|entry| {
-                    let entry = String::from_utf16_lossy(entry);
-                    // Names may start with '=' (per-drive directories).
-                    let split = entry[1..].find('=')? + 1;
-                    Some((entry[..split].to_owned(), entry[split + 1..].to_owned()))
-                })
-                .collect(),
-        )
+        Some(parse_environment(&units))
     }
+}
+
+/// `(name, value)` pairs of a UTF-16 environment block.
+fn parse_environment(units: &[u16]) -> Vec<(String, String)> {
+    units
+        .split(|&unit| unit == 0)
+        .take_while(|entry| !entry.is_empty())
+        .filter_map(|entry| {
+            let entry = String::from_utf16_lossy(entry);
+            // Names may start with '=' (per-drive directories).
+            let first = entry.chars().next()?.len_utf8();
+            let split = entry[first..].find('=')? + first;
+            Some((entry[..split].to_owned(), entry[split + 1..].to_owned()))
+        })
+        .collect()
 }
 
 impl Drop for Process {
@@ -611,7 +618,16 @@ fn pe_export(file: &[u8], symbol: &str) -> Option<Export> {
 }
 
 /// Load `path` into process `pid` through a remote `LoadLibraryW` thread.
-fn inject_library(pid: u32, architecture: Architecture, path: &Path) -> Result<(), &'static str> {
+fn inject_library(
+    pid: u32,
+    architecture: Architecture,
+    path: &Path,
+    deadline: std::time::Instant,
+) -> Result<(), &'static str> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err("the time for remote loads ran out");
+    }
     let access = PROCESS_CREATE_THREAD
         | PROCESS_QUERY_INFORMATION
         | PROCESS_VM_OPERATION
@@ -673,8 +689,9 @@ fn inject_library(pid: u32, architecture: Architecture, path: &Path) -> Result<(
         return Err("the remote thread was not created");
     }
     let thread = Process(thread);
+    let wait = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
     // SAFETY: the thread handle is owned and live.
-    if unsafe { WaitForSingleObject(thread.0, REMOTE_LOAD_TIMEOUT_MS) } != 0 {
+    if unsafe { WaitForSingleObject(thread.0, wait) } != 0 {
         // The thread may still read the path, so it stays allocated.
         return Err("the remote load did not finish in time");
     }
@@ -682,15 +699,44 @@ fn inject_library(pid: u32, architecture: Architecture, path: &Path) -> Result<(
     let mut module = 0u32;
     // SAFETY: the out pointer refers to a live u32.
     let ok = unsafe { GetExitCodeThread(thread.0, &mut module) };
-    if ok == 0 || module == 0 {
+    if ok == 0 {
+        return Err("the remote load result is unavailable");
+    }
+    // The exit code holds only the low 32 bits of the module handle, which
+    // can be zero for a loaded module, so a zero is checked against the
+    // process's module list.
+    if module == 0 && !is_loaded(pid, architecture, path) {
         return Err("LoadLibraryW failed in the process");
     }
     Ok(())
 }
 
+/// Whether `path` is among the modules loaded in process `pid`.
+fn is_loaded(pid: u32, architecture: Architecture, path: &Path) -> bool {
+    let wanted = path.to_string_lossy().to_ascii_lowercase();
+    remote_modules(pid, architecture)
+        .iter()
+        .any(|module| module.path.to_string_lossy().to_ascii_lowercase() == wanted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_names_may_start_with_any_character() {
+        let block: Vec<u16> = "=C:=C:\\games\0\u{e4}pfel=1\0SteamAppId=480\0\0"
+            .encode_utf16()
+            .collect();
+        assert_eq!(
+            parse_environment(&block),
+            pairs(&[
+                ("=C:", "C:\\games"),
+                ("\u{e4}pfel", "1"),
+                ("SteamAppId", "480")
+            ])
+        );
+    }
 
     fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
         entries
