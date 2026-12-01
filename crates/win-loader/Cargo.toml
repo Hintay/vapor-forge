@@ -6,8 +6,8 @@ license.workspace = true
 rust-version.workspace = true
 
 # Built as `version.dll`: steam.exe imports VERSION.dll, which is not a known
-# DLL, so a copy in the Steam directory is loaded first. Every export is
-# forwarded to the system library.
+# DLL, so a copy in the Steam directory is loaded first. Every export calls
+# through to the system library.
 [lib]
 name = "version"
 crate-type = ["cdylib"]
@@ -18,5 +18,6 @@ vapor-forge-hooks = { path = "../hooks" }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
 ] }

@@ -5,12 +5,14 @@ use std::sync::Mutex;
 
 use vapor_forge_diagnostics::log_early;
 use vapor_forge_hooks::{ensure_runtime_initialized, install_hook_batch, HookBatch};
-use windows_sys::Win32::Foundation::{HMODULE, TRUE, UNICODE_STRING};
+use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, TRUE, UNICODE_STRING};
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleA, GetModuleHandleW,
-    GetProcAddress,
+    GetProcAddress, LoadLibraryW,
 };
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+
+mod version;
 
 const STEAMCLIENT: &str = "steamclient64.dll";
 const STEAMUI: &str = "steamui.dll";
@@ -46,7 +48,7 @@ pub unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, _reserved: *
     if reason == DLL_PROCESS_ATTACH {
         // SAFETY: module is this DLL's handle, passed in by the loader.
         unsafe { DisableThreadLibraryCalls(module) };
-        let _ = std::panic::catch_unwind(on_process_attach);
+        on_process_attach();
     }
     TRUE
 }
@@ -130,13 +132,11 @@ unsafe extern "system" fn on_dll_notification(
     }
     // SAFETY: the loader passes valid notification data for the call.
     let name = unsafe { unicode_string((*data).base_dll_name) };
-    let _ = std::panic::catch_unwind(|| {
-        if name.eq_ignore_ascii_case(STEAMCLIENT) {
-            schedule(HookBatch::SteamClient);
-        } else if name.eq_ignore_ascii_case(STEAMUI) {
-            schedule(HookBatch::SteamUi);
-        }
-    });
+    if name.eq_ignore_ascii_case(STEAMCLIENT) {
+        schedule(HookBatch::SteamClient);
+    } else if name.eq_ignore_ascii_case(STEAMUI) {
+        schedule(HookBatch::SteamUi);
+    }
 }
 
 /// # Safety
@@ -176,6 +176,24 @@ fn schedule(batch: HookBatch) {
     }
 }
 
+/// The load notification arrives once the module is mapped, before its
+/// imports are bound and its initializers run. Loading it again goes through
+/// the loader lock, so it returns once that first load has finished.
+fn wait_until_initialized(batch: HookBatch) {
+    let name = match batch {
+        HookBatch::SteamClient => STEAMCLIENT,
+        HookBatch::SteamUi => STEAMUI,
+    };
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: wide is NUL-terminated; the module is already mapped, so this
+    // only waits for its load to finish and takes a reference.
+    let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if !module.is_null() {
+        // SAFETY: releases the reference taken just above.
+        unsafe { FreeLibrary(module) };
+    }
+}
+
 fn run_pending() {
     loop {
         let batches: Vec<HookBatch> = std::mem::take(
@@ -201,6 +219,7 @@ fn run_pending() {
             return;
         }
         for batch in batches {
+            wait_until_initialized(batch);
             install_hook_batch(batch);
         }
     }
