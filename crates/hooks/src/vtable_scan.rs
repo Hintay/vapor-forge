@@ -114,16 +114,27 @@ pub fn method_address(class: &str, slot: usize) -> Option<usize> {
         .map(|method| method.func_va)
 }
 
-/// Interfaces located in steamclient64.dll: name and IPC proxy vtable.
+/// Interfaces located in steamclient64.dll: name and IPC proxy vtable, with
+/// the slots of their named methods.
 #[cfg(windows)]
-pub fn install_windows(interfaces: &[(&str, usize)]) {
+pub fn install_windows(interfaces: &[(&str, usize)], methods: &[(&str, Vec<(String, usize)>)]) {
     let interfaces: Vec<Interface> = interfaces
         .iter()
         .map(|&(name, vtable_va)| Interface {
             name: name.to_owned(),
             vtable_va,
             candidate_count: 1,
-            methods: Vec::new(),
+            methods: methods
+                .iter()
+                .filter(|(interface, _)| *interface == name)
+                .flat_map(|(_, methods)| methods)
+                .map(|(method, slot)| Method {
+                    slot: *slot,
+                    name: method.clone(),
+                    func_va: 0,
+                    func_hash: 0,
+                })
+                .collect(),
         })
         .collect();
     let by_name = interfaces

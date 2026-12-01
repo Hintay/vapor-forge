@@ -328,11 +328,14 @@ pub(super) fn do_install() {
     // Callback events: Steam's API-call results, internal callback
     // registration, the user's owner object and the identity sources.
     if let Ok(vtables) = &targets.proxy_vtables {
-        crate::vtable_scan::install_windows(&[
-            ("IClientUser", base + vtables.user as usize),
-            ("IClientUserStats", base + vtables.stats as usize),
-            ("IClientConfigStore", base + vtables.config_store as usize),
-        ]);
+        crate::vtable_scan::install_windows(
+            &[
+                ("IClientUser", base + vtables.user as usize),
+                ("IClientUserStats", base + vtables.stats as usize),
+                ("IClientConfigStore", base + vtables.config_store as usize),
+            ],
+            &targets.proxy_methods,
+        );
     }
     if let (Ok(get), Ok(set)) = (
         &targets.config_store_get_uint64,
