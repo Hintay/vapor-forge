@@ -61,6 +61,16 @@ pub fn on_launch_app(app_id: AppId, libs: &[LibraryInjectEntry], launch_opts: &s
     evaluate(app_id, libs, false, launch_opts);
 }
 
+/// Whether `entry` applies to `app_id` launched with `launch_opts`: listed
+/// (or no list), not excluded, and its flag present when it has one.
+pub fn entry_applies(entry: &LibraryInjectEntry, app_id: AppId, launch_opts: &str) -> bool {
+    (entry.apps.is_empty() || entry.apps.contains(&app_id))
+        && !entry.exclude.contains(&app_id)
+        && (entry.flag.is_empty()
+            || (!launch_opts.is_empty()
+                && crate::launch_options::flag_appears_in(launch_opts, &entry.flag)))
+}
+
 fn evaluate(app_id: AppId, libs: &[LibraryInjectEntry], loader_fix: bool, launch_opts: &str) {
     // Clear any previous pending injection for this app before re-evaluating.
     if let Some(map) = PENDING.lock().unwrap().as_mut() {
@@ -71,19 +81,8 @@ fn evaluate(app_id: AppId, libs: &[LibraryInjectEntry], loader_fix: bool, launch
     let mut proton_dll: Option<String> = None;
 
     for lib in libs {
-        if !lib.apps.is_empty() && !lib.apps.contains(&app_id) {
+        if !entry_applies(lib, app_id, launch_opts) {
             continue;
-        }
-        if lib.exclude.contains(&app_id) {
-            continue;
-        }
-        if !lib.flag.is_empty() {
-            if launch_opts.is_empty() {
-                continue;
-            }
-            if !crate::launch_options::flag_appears_in(launch_opts, &lib.flag) {
-                continue;
-            }
         }
 
         if lib.path.ends_with(".dll") {
