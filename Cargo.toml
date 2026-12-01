@@ -22,6 +22,7 @@ members = [
     "crates/tool-support",
     "crates/hook-engine",
     "crates/proton-inject",
+    "crates/win-loader",
 ]
 default-members = [
     "crates/audit-loader",

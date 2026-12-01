@@ -1526,6 +1526,15 @@ name = "vapor-forge-tool-support"
 version = "0.1.0"
 
 [[package]]
+name = "vapor-forge-win-loader"
+version = "0.1.0"
+dependencies = [
+ "vapor-forge-diagnostics",
+ "vapor-forge-hooks",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

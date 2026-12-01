@@ -5,6 +5,10 @@ rustflags = ["-C", "link-arg=-m32"]
 [target.x86_64-unknown-linux-gnu]
 linker = "x86_64-linux-gnu-gcc"
 
+[target.x86_64-pc-windows-msvc]
+# Steam does not ship the Visual C++ runtime the loader would otherwise need.
+rustflags = ["-C", "target-feature=+crt-static"]
+
 [alias]
 build-main = "build -p vapor-forge-audit-loader --target i686-unknown-linux-gnu"
 build-main32 = "build -p vapor-forge-audit-loader --target i686-unknown-linux-gnu"
@@ -14,6 +18,7 @@ build-main-release = "build --release -p vapor-forge-audit-loader --target i686-
 build-main32-release = "build --release -p vapor-forge-audit-loader --target i686-unknown-linux-gnu"
 build-main64-release = "build --release -p vapor-forge-audit-loader --target x86_64-unknown-linux-gnu"
 build-inject-release = "build --release -p vapor-forge-proton-inject --target x86_64-unknown-linux-gnu"
+build-win-release = "build --release -p vapor-forge-win-loader --target x86_64-pc-windows-msvc"
 
 [env]
 VAPOR_FORGE_PROJECT = "vapor-forge"

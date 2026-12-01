@@ -115,10 +115,11 @@ pub fn install_hook_batch(batch: HookBatch) {
     if !steam_hook_batch_supported(batch) {
         warn!(
             batch = ?batch,
+            os = std::env::consts::OS,
             arch = current_hook_architecture(),
-            "hook-install: Steam hook batch skipped on unsupported process architecture"
+            "hook-install: Steam hook batch skipped on an unsupported platform"
         );
-        disable_hook_batch_capabilities(batch, "process architecture is unsupported");
+        disable_hook_batch_capabilities(batch, "platform is unsupported");
         mark_hook_batch_finished(batch);
         return;
     }

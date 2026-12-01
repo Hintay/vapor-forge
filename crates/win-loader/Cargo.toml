@@ -1,0 +1,22 @@
+[package]
+name = "vapor-forge-win-loader"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# Built as `version.dll`: steam.exe imports VERSION.dll, which is not a known
+# DLL, so a copy in the Steam directory is loaded first. Every export is
+# forwarded to the system library.
+[lib]
+name = "version"
+crate-type = ["cdylib"]
+
+[target.'cfg(windows)'.dependencies]
+vapor-forge-diagnostics = { path = "../diagnostics" }
+vapor-forge-hooks = { path = "../hooks" }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemServices",
+] }
