@@ -19,6 +19,7 @@ pub mod cuser_adapter;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod depot_key_loader;
 pub mod elf;
+pub mod elf_module;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod engine_work_item_site;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]

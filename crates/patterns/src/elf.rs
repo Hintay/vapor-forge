@@ -7,6 +7,7 @@ const DT_RELASZ: u64 = 8;
 const R_X86_64_RELATIVE: u32 = 8;
 const R_AARCH64_RELATIVE: u32 = 1027;
 const PF_X: u32 = 0x1;
+const PF_W: u32 = 0x2;
 /// `e_machine` of AArch64 objects.
 pub const EM_AARCH64: u16 = 183;
 /// `.eh_frame_hdr` pointer encodings this reader accepts: `eh_frame_ptr` as
@@ -54,6 +55,10 @@ pub struct LoadSegment {
 impl LoadSegment {
     pub fn is_executable(self) -> bool {
         self.flags & PF_X != 0
+    }
+
+    pub fn is_writable(self) -> bool {
+        self.flags & PF_W != 0
     }
 }
 
@@ -154,6 +159,25 @@ impl<'a> ElfImage<'a> {
             }
         }
         Ok(targets)
+    }
+
+    /// The image addressed by virtual address, as the loader maps it.
+    pub fn module(&self) -> crate::elf_module::ElfModule<'a> {
+        let segments = self
+            .loads
+            .iter()
+            .filter_map(|load| {
+                let start = usize::try_from(load.offset).ok()?;
+                let end = start.checked_add(usize::try_from(load.filesz).ok()?)?;
+                Some(crate::elf_module::ModuleSegment {
+                    vaddr: load.vaddr,
+                    bytes: self.data.get(start..end)?,
+                    executable: load.is_executable(),
+                    writable: load.is_writable(),
+                })
+            })
+            .collect();
+        crate::elf_module::ElfModule::new(segments, self.eh_frame_hdr.map(|(_, vaddr)| vaddr))
     }
 
     pub fn is_aarch64(&self) -> bool {

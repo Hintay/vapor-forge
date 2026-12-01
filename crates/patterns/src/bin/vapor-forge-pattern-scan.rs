@@ -337,6 +337,9 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
     if module == "steamclient" {
         failed |= scan_engine_work_item_layout(&data, &segment);
         failed |= scan_public_wrapper_collisions(path, segment.vaddr, &resolved);
+        if is_elf64 {
+            failed |= scan_appinfo_lookup(&data, &segment);
+        }
         failed |= if is_elf64 {
             scan_steamclient64_layouts(segment.bytes, segment.vaddr, &resolved)
         } else {
@@ -686,6 +689,36 @@ fn scan_engine_work_item_layout(data: &[u8], segment: &ExecutableSegment<'_>) ->
         site.allocate,
         site.grow,
         discovered.agreeing_producers
+    );
+    false
+}
+
+/// The app-info cache read through `MarkUnknownEntries`, as the 64-bit
+/// runtime reads it, on the engine slot the work-item queue uses.
+fn scan_appinfo_lookup(data: &[u8], segment: &ExecutableSegment<'_>) -> bool {
+    let label = "app-info lookup (MarkUnknownEntries)";
+    let located = ElfImage::parse(data)
+        .and_then(|image| vapor_forge_patterns::appinfo_cache::locate_by_scopes(&image.module()));
+    let lookup = match located {
+        Ok(lookup) => lookup,
+        Err(error) => {
+            println!("  FAIL {label:<58} required ({error})");
+            return true;
+        }
+    };
+    let engine = vapor_forge_patterns::engine_work_item_site::discover(
+        u32::from(segment.elf_class.bits()),
+        segment.vaddr as usize,
+        segment.bytes,
+    )
+    .map(|discovered| discovered.site.engine_slot);
+    if engine.ok() != lookup.engine_slot {
+        println!("  FAIL {label:<58} required (the cache is not on the work-item engine slot)");
+        return true;
+    }
+    println!(
+        "  OK   {label:<58} lookup=0x{:x} cache=0x{:x} flag=0x{:x} tree={:?}",
+        lookup.get_app_info, lookup.cache_offset, lookup.unknown_flag, lookup.tree
     );
     false
 }

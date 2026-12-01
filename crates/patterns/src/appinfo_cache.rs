@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Steam's app-info cache lookup, read from the license cache rebuild.
+//! Steam's app-info cache lookup. 32-bit Linux builds read it from the
+//! license cache rebuild; 64-bit builds from `MarkUnknownEntries`
+//! ([`locate_by_scopes`]).
 //!
 //! `CUser::RemoveSiteLicenses` ends with `RebuildLicensesCache(this)` followed
 //! by the license notice call and `return 1`. The rebuild looks each licensed
@@ -14,6 +16,8 @@
 //! The runtime and the offline scan both decode through here.
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
+
+use crate::elf_module::ElfModule;
 
 const SITE_LICENSE_WINDOW: usize = 0x240;
 const REBUILD_WINDOW: usize = 0x1800;
@@ -46,6 +50,8 @@ impl TreeLayout {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AppInfoLookup {
+    /// The function the lookup was read from: the license cache rebuild on
+    /// 32-bit Linux, `MarkUnknownEntries` elsewhere.
     pub rebuild: usize,
     pub get_app_info: usize,
     /// Cache offset in the engine object.
@@ -151,11 +157,10 @@ pub fn decode_tree(
     window: usize,
 ) -> Option<TreeLayout> {
     let instructions = decode_window(bitness, code_base, code, entry, window)?;
-    // MSVC x64 code keeps no frame pointer, so RBP holds ordinary values.
+    // These lookups keep no frame pointer, so RBP holds ordinary values.
     tree_search(bitness, &instructions, Frame::None).map(|(tree, _)| tree)
 }
 
-/// The tree layout, and the index of the record pointer load.
 /// Whether RBP addresses the stack frame.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Frame {
@@ -163,6 +168,7 @@ enum Frame {
     None,
 }
 
+/// The tree layout, and the index of the record pointer load.
 fn tree_search(
     bitness: u32,
     instructions: &[Instruction],
@@ -181,11 +187,8 @@ fn tree_search(
         .rev()
         .find(|&index| writes_register(&instructions[index], compared))?;
     let (cache_register, root) = field_load(&instructions[root_load], 4, frame)?;
-
-    let nodes_load = (root_load + 1..instructions.len()).find(|&index| {
-        field_load(&instructions[index], pointer_size, frame)
-            .is_some_and(|(base, _)| base == cache_register)
-    })?;
+    let nodes_load =
+        cache_field_load(instructions, root_load, cache_register, pointer_size, frame)?;
     let (_, nodes) = field_load(&instructions[nodes_load], pointer_size, frame)?;
     if nodes == root {
         return None;
@@ -306,6 +309,75 @@ fn engine_slot(lookback: &[Instruction]) -> Option<usize> {
 
 /// `(base, offset)` of `mov reg, [base + offset]` reading `width` bytes from
 /// a field of a register-held object.
+/// The first pointer-sized field load after `root_load` whose base holds the
+/// same value `cache_register` held at `root_load`. Values are followed in
+/// order through plain register copies; any other write gives a register a
+/// new value.
+fn cache_field_load(
+    instructions: &[Instruction],
+    root_load: usize,
+    cache_register: Register,
+    pointer_size: usize,
+    frame: Frame,
+) -> Option<usize> {
+    let mut factory = iced_x86::InstructionInfoFactory::new();
+    let mut values = RegisterValues::default();
+    let mut cache = None;
+    for (index, instruction) in instructions.iter().enumerate() {
+        if index == root_load {
+            cache = Some(values.of(cache_register));
+        } else if index > root_load {
+            if let Some((base, _)) = field_load(instruction, pointer_size, frame) {
+                if cache == Some(values.of(base)) {
+                    return Some(index);
+                }
+            }
+        }
+        let copy = instruction.mnemonic() == Mnemonic::Mov
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op0_register().size() == pointer_size;
+        if copy {
+            values.copy(instruction.op0_register(), instruction.op1_register());
+            continue;
+        }
+        for register in written_registers(&mut factory, instruction) {
+            values.overwrite(register);
+        }
+    }
+    None
+}
+
+/// Which registers hold the same value: equal numbers, equal values.
+#[derive(Default)]
+struct RegisterValues {
+    values: std::collections::HashMap<Register, usize>,
+    next: usize,
+}
+
+impl RegisterValues {
+    fn of(&mut self, register: Register) -> usize {
+        let next = &mut self.next;
+        *self
+            .values
+            .entry(register.full_register())
+            .or_insert_with(|| {
+                *next += 1;
+                *next
+            })
+    }
+
+    fn copy(&mut self, destination: Register, source: Register) {
+        let value = self.of(source);
+        self.values.insert(destination.full_register(), value);
+    }
+
+    fn overwrite(&mut self, register: Register) {
+        self.next += 1;
+        self.values.insert(register.full_register(), self.next);
+    }
+}
+
 fn field_load(instruction: &Instruction, width: usize, frame: Frame) -> Option<(Register, usize)> {
     if !matches!(instruction.mnemonic(), Mnemonic::Mov | Mnemonic::Movsxd)
         || instruction.op0_kind() != OpKind::Register
@@ -369,6 +441,217 @@ fn is_immediate(instruction: &Instruction, operand: u32, value: u64) -> bool {
 fn direct_call_target(instruction: &Instruction) -> Option<usize> {
     (instruction.flow_control() == FlowControl::Call)
         .then(|| instruction.near_branch_target() as usize)
+}
+
+/// Scope names `MarkUnknownEntries` and its lookup open in 64-bit Linux builds.
+pub const MARK_UNKNOWN_SCOPE: &str = "MarkUnknownEntries";
+pub const GET_OR_ADD_SCOPE: &str = "GetOrAddAppData";
+/// The flag store follows the lookup within this many instructions.
+const FLAG_STORE_WINDOW: usize = 8;
+
+/// What a register holds while `MarkUnknownEntries` builds the cache pointer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Held {
+    /// The address of the engine pointer slot.
+    Slot(u64),
+    /// The engine pointer read from that slot.
+    Engine(u64),
+    /// The engine pointer plus the cache offset.
+    Cache(u64, u64),
+}
+
+/// Locate the app-info cache in a 64-bit ELF module through
+/// `MarkUnknownEntries`. For each app the server reports unknown it calls
+/// `GetOrAddAppData(cache, app_id)`, with the cache at `*engine_slot +
+/// cache_offset`, and sets the unknown flag byte in the record returned. Both
+/// functions are found by the profiling scope names they open; of the
+/// functions opening `GetOrAddAppData`, the lookup is the one whose result is
+/// flagged. The tree layout is read from that lookup.
+pub fn locate_by_scopes(module: &ElfModule<'_>) -> Result<AppInfoLookup, String> {
+    let functions = module.functions()?;
+    let code = module.code().ok_or("the module has no code segment")?;
+    let opening = |scope: &str| {
+        let mut found: Vec<(u64, u64)> = module
+            .rip_lea_references(&module.string_vaddrs(scope))
+            .into_iter()
+            .filter_map(|reference| functions.containing(module, reference))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    };
+    let (mark, mark_end) = match opening(MARK_UNKNOWN_SCOPE)[..] {
+        [function] => function,
+        ref found => {
+            return Err(format!(
+                "{} functions open the {MARK_UNKNOWN_SCOPE} scope",
+                found.len()
+            ))
+        }
+    };
+    let lookups = opening(GET_OR_ADD_SCOPE);
+    let instructions = decode_window(
+        64,
+        code.vaddr as usize,
+        code.bytes,
+        mark as usize,
+        (mark_end - mark) as usize,
+    )
+    .ok_or("MarkUnknownEntries is outside the code segment")?;
+
+    let mut factory = iced_x86::InstructionInfoFactory::new();
+    let mut held: std::collections::HashMap<Register, Held> = std::collections::HashMap::new();
+    let mut sites: Vec<((u64, u64), u64, u64, usize)> = Vec::new();
+    for (index, instruction) in instructions.iter().enumerate() {
+        if instruction.flow_control() == FlowControl::Call {
+            if let (Some(target), Some(Held::Cache(slot, offset))) = (
+                direct_call_target(instruction),
+                held.get(&Register::RDI).copied(),
+            ) {
+                let offset_valid =
+                    (MIN_CACHE_OFFSET as u64..MAX_CACHE_OFFSET as u64).contains(&offset);
+                let lookup = lookups
+                    .iter()
+                    .copied()
+                    .find(|&(start, _)| start == target as u64);
+                if let (true, Some(lookup)) = (offset_valid, lookup) {
+                    if let Some(flag) = flag_store(&instructions[index + 1..]) {
+                        sites.push((lookup, slot, offset, flag));
+                    }
+                }
+            }
+            for register in [
+                Register::RAX,
+                Register::RCX,
+                Register::RDX,
+                Register::RSI,
+                Register::RDI,
+                Register::R8,
+                Register::R9,
+                Register::R10,
+                Register::R11,
+            ] {
+                held.remove(&register);
+            }
+            continue;
+        }
+        let next = held_after(instruction, &held);
+        for register in written_registers(&mut factory, instruction) {
+            held.remove(&register);
+        }
+        if let Some((register, value)) = next {
+            held.insert(register, value);
+        }
+    }
+    sites.sort_unstable();
+    sites.dedup();
+    let (lookup, engine_slot, cache_offset, unknown_flag) = match sites[..] {
+        [site] => site,
+        [] => return Err("MarkUnknownEntries flags no looked-up record".to_owned()),
+        _ => return Err("MarkUnknownEntries flags records of different lookups".to_owned()),
+    };
+    let (lookup, lookup_end) = lookup;
+    let tree = decode_tree(
+        64,
+        code.vaddr as usize,
+        code.bytes,
+        lookup as usize,
+        (lookup_end - lookup) as usize,
+    )
+    .ok_or("GetOrAddAppData has no tree search")?;
+    Ok(AppInfoLookup {
+        rebuild: mark as usize,
+        get_app_info: lookup as usize,
+        cache_offset: cache_offset as usize,
+        engine_slot: Some(engine_slot as usize),
+        tree,
+        unknown_flag,
+    })
+}
+
+/// The value `instruction` puts in a register, if it builds the cache pointer.
+fn held_after(
+    instruction: &Instruction,
+    held: &std::collections::HashMap<Register, Held>,
+) -> Option<(Register, Held)> {
+    if instruction.op_count() != 2 || instruction.op0_kind() != OpKind::Register {
+        return None;
+    }
+    let destination = instruction.op0_register();
+    if destination.size() != 8 {
+        return None;
+    }
+    let memory = instruction.op1_kind() == OpKind::Memory;
+    let plain = memory && instruction.memory_index() == Register::None;
+    match instruction.mnemonic() {
+        Mnemonic::Lea if instruction.is_ip_rel_memory_operand() => {
+            Some((destination, Held::Slot(instruction.ip_rel_memory_address())))
+        }
+        Mnemonic::Mov if memory && instruction.is_ip_rel_memory_operand() => Some((
+            destination,
+            Held::Engine(instruction.ip_rel_memory_address()),
+        )),
+        Mnemonic::Mov if plain && instruction.memory_displacement64() == 0 => {
+            match held.get(&instruction.memory_base()) {
+                Some(&Held::Slot(slot)) => Some((destination, Held::Engine(slot))),
+                _ => None,
+            }
+        }
+        Mnemonic::Lea if plain => match held.get(&instruction.memory_base()) {
+            Some(&Held::Engine(slot)) => Some((
+                destination,
+                Held::Cache(slot, instruction.memory_displacement64()),
+            )),
+            _ => None,
+        },
+        Mnemonic::Mov if instruction.op1_kind() == OpKind::Register => held
+            .get(&instruction.op1_register())
+            .map(|&value| (destination, value)),
+        _ => None,
+    }
+}
+
+/// `mov byte [rax + flag], 1` within the first instructions after a call,
+/// before anything else writes `rax`.
+fn flag_store(after: &[Instruction]) -> Option<usize> {
+    let mut factory = iced_x86::InstructionInfoFactory::new();
+    for instruction in after.iter().take(FLAG_STORE_WINDOW) {
+        if instruction.mnemonic() == Mnemonic::Mov
+            && instruction.op0_kind() == OpKind::Memory
+            && instruction.memory_base() == Register::RAX
+            && instruction.memory_index() == Register::None
+            && instruction.memory_size().size() == 1
+            && is_immediate(instruction, 1, 1)
+        {
+            let flag = instruction.memory_displacement64() as usize;
+            return (flag < MAX_FIELD_OFFSET).then_some(flag);
+        }
+        if written_registers(&mut factory, instruction).contains(&Register::RAX) {
+            return None;
+        }
+    }
+    None
+}
+
+fn written_registers(
+    factory: &mut iced_x86::InstructionInfoFactory,
+    instruction: &Instruction,
+) -> Vec<Register> {
+    factory
+        .info(instruction)
+        .used_registers()
+        .iter()
+        .filter(|used| {
+            matches!(
+                used.access(),
+                iced_x86::OpAccess::Write
+                    | iced_x86::OpAccess::ReadWrite
+                    | iced_x86::OpAccess::CondWrite
+                    | iced_x86::OpAccess::ReadCondWrite
+            )
+        })
+        .map(|used| used.register().full_register())
+        .collect()
 }
 
 fn decode_window(
@@ -882,6 +1165,235 @@ mod tests {
             lookup: result.label_ip(&lookup).unwrap(),
             code: result.inner.code_buffer,
         }
+    }
+
+    const EH_FRAME_HDR: u64 = 0x20_0000;
+
+    struct ScopeModule {
+        code: Vec<u8>,
+        data_start: u64,
+        functions: Vec<(u64, u64)>,
+        mark: u64,
+        lookup: u64,
+        slot: u64,
+    }
+
+    /// `MarkUnknownEntries`, the `GetOrAddAppData` it flags the result of, a
+    /// second function opening that scope, and the scope names and engine slot.
+    fn scope_module(flags_result: bool) -> ScopeModule {
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut labels: Vec<CodeLabel> = (0..14).map(|_| a.create_label()).collect();
+        let [mark, mark_end, lookup, lookup_end, other, other_end, profile, lock, mark_scope, get_scope, slot, data, none, done] =
+            &mut labels[..]
+        else {
+            unreachable!()
+        };
+        let mut node = a.create_label();
+        let mut walk_left = a.create_label();
+        let mut found = a.create_label();
+        let mut lookup_profile = a.create_label();
+
+        a.set_label(mark).unwrap();
+        a.push(rbx).unwrap();
+        a.push(r12).unwrap();
+        a.push(r13).unwrap();
+        a.lea(r12, ptr(*slot)).unwrap();
+        a.mov(rax, qword_ptr(r12)).unwrap();
+        a.lea(r13, qword_ptr(rax + 0x13d8)).unwrap();
+        a.mov(rdi, r13).unwrap();
+        a.call(*lock).unwrap();
+        a.mov(esi, ebx).unwrap();
+        a.mov(rdi, r13).unwrap();
+        a.call(*lookup).unwrap();
+        a.test(rax, rax).unwrap();
+        a.je(*done).unwrap();
+        if flags_result {
+            a.mov(byte_ptr(rax + 0x14), 1).unwrap();
+        }
+        a.set_label(done).unwrap();
+        a.pop(r13).unwrap();
+        a.pop(r12).unwrap();
+        a.pop(rbx).unwrap();
+        a.ret().unwrap();
+        // The profiling scope is opened out of line, after the body.
+        a.lea(rdi, ptr(*mark_scope)).unwrap();
+        a.call(*profile).unwrap();
+        a.jmp(*done).unwrap();
+        a.set_label(mark_end).unwrap();
+        a.int3().unwrap();
+
+        a.set_label(lookup).unwrap();
+        a.push(rbp).unwrap();
+        a.mov(rbp, rdi).unwrap();
+        a.movsxd(rax, dword_ptr(rdi + 0x28)).unwrap();
+        a.cmp(eax, -1).unwrap();
+        a.je(*none).unwrap();
+        a.mov(r8, qword_ptr(rbp + 0x40)).unwrap();
+        a.jmp(node).unwrap();
+        a.set_label(&mut walk_left).unwrap();
+        a.movsxd(rax, dword_ptr(rdx)).unwrap();
+        a.cmp(eax, -1).unwrap();
+        a.je(*none).unwrap();
+        a.set_label(&mut node).unwrap();
+        a.shl(rax, 5).unwrap();
+        a.lea(rdx, qword_ptr(r8 + rax)).unwrap();
+        a.mov(ecx, dword_ptr(rdx + 0x10)).unwrap();
+        a.cmp(esi, ecx).unwrap();
+        a.jb(walk_left).unwrap();
+        a.jae(found).unwrap();
+        a.movsxd(rax, dword_ptr(rdx + 4)).unwrap();
+        a.cmp(eax, -1).unwrap();
+        a.jne(node).unwrap();
+        a.set_label(none).unwrap();
+        a.xor(eax, eax).unwrap();
+        a.pop(rbp).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut found).unwrap();
+        a.mov(rax, qword_ptr(r8 + rax + 0x18)).unwrap();
+        a.pop(rbp).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut lookup_profile).unwrap();
+        a.lea(rdi, ptr(*get_scope)).unwrap();
+        a.call(*profile).unwrap();
+        a.jmp(*none).unwrap();
+        a.set_label(lookup_end).unwrap();
+        a.int3().unwrap();
+
+        // Another function opening the same scope, whose result nobody flags.
+        a.set_label(other).unwrap();
+        a.lea(rdi, ptr(*get_scope)).unwrap();
+        a.call(*profile).unwrap();
+        a.xor(eax, eax).unwrap();
+        a.ret().unwrap();
+        a.set_label(other_end).unwrap();
+        a.int3().unwrap();
+
+        a.set_label(profile).unwrap();
+        a.ret().unwrap();
+        a.set_label(lock).unwrap();
+        a.ret().unwrap();
+        a.int3().unwrap();
+
+        a.set_label(data).unwrap();
+        a.db(b"\0").unwrap();
+        a.set_label(mark_scope).unwrap();
+        a.db(b"MarkUnknownEntries\0").unwrap();
+        a.set_label(get_scope).unwrap();
+        a.db(b"GetOrAddAppData\0").unwrap();
+        a.set_label(slot).unwrap();
+        a.dq(&[0]).unwrap();
+
+        let result = a
+            .assemble_options(BASE, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)
+            .unwrap();
+        let ip = |label: &CodeLabel| result.label_ip(label).unwrap();
+        ScopeModule {
+            data_start: ip(data),
+            functions: vec![
+                (ip(mark), ip(mark_end)),
+                (ip(lookup), ip(lookup_end)),
+                (ip(other), ip(other_end)),
+            ],
+            mark: ip(mark),
+            lookup: ip(lookup),
+            slot: ip(slot),
+            code: result.inner.code_buffer,
+        }
+    }
+
+    /// `.eh_frame_hdr` with its table, followed by one FDE per function.
+    fn eh_frame(functions: &[(u64, u64)]) -> Vec<u8> {
+        let fdes = 0x100u64;
+        let mut bytes = vec![1, 0x1b, 0x03, 0x3b];
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&(functions.len() as u32).to_le_bytes());
+        for (index, &(start, _)) in functions.iter().enumerate() {
+            let fde = EH_FRAME_HDR + fdes + index as u64 * 16;
+            bytes.extend_from_slice(&((start as i64 - EH_FRAME_HDR as i64) as i32).to_le_bytes());
+            bytes.extend_from_slice(&((fde - EH_FRAME_HDR) as i32).to_le_bytes());
+        }
+        bytes.resize(fdes as usize, 0);
+        for (index, &(start, end)) in functions.iter().enumerate() {
+            let begin_field = EH_FRAME_HDR + fdes + index as u64 * 16 + 8;
+            bytes.extend_from_slice(&12u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&((start as i64 - begin_field as i64) as i32).to_le_bytes());
+            bytes.extend_from_slice(&((end - start) as u32).to_le_bytes());
+        }
+        bytes
+    }
+
+    fn module<'a>(assembled: &'a ScopeModule, eh: &'a [u8]) -> ElfModule<'a> {
+        use crate::elf_module::ModuleSegment;
+        let split = (assembled.data_start - BASE) as usize;
+        ElfModule::new(
+            vec![
+                ModuleSegment {
+                    vaddr: BASE,
+                    bytes: &assembled.code[..split],
+                    executable: true,
+                    writable: false,
+                },
+                ModuleSegment {
+                    vaddr: assembled.data_start,
+                    bytes: &assembled.code[split..],
+                    executable: false,
+                    writable: false,
+                },
+                ModuleSegment {
+                    vaddr: EH_FRAME_HDR,
+                    bytes: eh,
+                    executable: false,
+                    writable: false,
+                },
+            ],
+            Some(EH_FRAME_HDR),
+        )
+    }
+
+    #[test]
+    fn scopes_locate_the_flagged_lookup_and_its_cache() {
+        let assembled = scope_module(true);
+        let eh = eh_frame(&assembled.functions);
+        let lookup = locate_by_scopes(&module(&assembled, &eh)).unwrap();
+        assert_eq!(lookup.rebuild, assembled.mark as usize);
+        assert_eq!(lookup.get_app_info, assembled.lookup as usize);
+        assert_eq!(lookup.engine_slot, Some(assembled.slot as usize));
+        assert_eq!(lookup.cache_offset, 0x13d8);
+        assert_eq!(lookup.unknown_flag, 0x14);
+        assert_eq!(
+            lookup.tree,
+            TreeLayout {
+                root: 0x28,
+                nodes: 0x40,
+                stride: 0x20,
+                key: 0x10,
+                value: 0x18,
+            }
+        );
+    }
+
+    #[test]
+    fn scopes_require_a_flagged_lookup() {
+        let assembled = scope_module(false);
+        let eh = eh_frame(&assembled.functions);
+        let error = locate_by_scopes(&module(&assembled, &eh)).unwrap_err();
+        assert!(error.contains("flags no looked-up record"), "{error}");
+    }
+
+    #[test]
+    fn function_bounds_come_from_the_fde_ranges() {
+        let assembled = scope_module(true);
+        let eh = eh_frame(&assembled.functions);
+        let module = module(&assembled, &eh);
+        let functions = module.functions().unwrap();
+        for &(start, end) in &assembled.functions {
+            assert_eq!(functions.containing(&module, start), Some((start, end)));
+            assert_eq!(functions.containing(&module, end - 1), Some((start, end)));
+        }
+        // Padding after the last function lies in no function.
+        let (_, last_end) = assembled.functions[2];
+        assert_eq!(functions.containing(&module, last_end), None);
     }
 
     /// The i686 shape: 24-byte nodes, a byte flag read with `movzx`, and the
