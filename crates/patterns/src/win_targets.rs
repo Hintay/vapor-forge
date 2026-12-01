@@ -128,6 +128,8 @@ pub struct WindowsTargets {
     /// Proxy vtables of `IClientUser`, `IClientUserStats` and
     /// `IClientConfigStore`, the members `CUserInterface` owns.
     pub proxy_vtables: Result<ProxyVtables, String>,
+    /// `(name, slot)` of every named method of those three interfaces.
+    pub proxy_methods: Vec<(&'static str, Vec<(String, usize)>)>,
     /// IPC proxy wrappers VF hooks the way it does on Linux.
     pub is_app_dlc_installed: Result<u32, String>,
     pub b_is_dlc_enabled: Result<u32, String>,
@@ -305,6 +307,7 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         config_store_get_uint64: context.config_store_uint64("GetUint64", 3),
         config_store_set_uint64: context.config_store_uint64("SetUint64", 11),
         proxy_vtables: context.proxy_vtables(),
+        proxy_methods: context.proxy_methods(),
         is_app_dlc_installed: context.proxy_method_reading(
             "IClientAppManager",
             "IsAppDlcInstalled",
@@ -1069,6 +1072,21 @@ impl Context<'_, '_> {
         interface_layout(self.image, self.vtables, interface)
             .map(|layout| layout.proxy_vtable_rva)
             .ok_or_else(|| format!("{interface} proxy vtable not found"))
+    }
+
+    fn proxy_methods(&self) -> Vec<(&'static str, Vec<(String, usize)>)> {
+        ["IClientUser", "IClientUserStats", "IClientConfigStore"]
+            .into_iter()
+            .filter_map(|interface| {
+                let layout = interface_layout(self.image, self.vtables, interface)?;
+                let methods = layout
+                    .methods
+                    .into_iter()
+                    .map(|method| (method.name, method.slot))
+                    .collect();
+                Some((interface, methods))
+            })
+            .collect()
     }
 
     fn proxy_vtables(&self) -> Result<ProxyVtables, String> {
