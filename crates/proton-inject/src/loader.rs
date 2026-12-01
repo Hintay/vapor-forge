@@ -78,6 +78,7 @@ pub fn install_trigger() -> bool {
     crate::ipc::try_connect();
 
     if crate::loader_fix::enabled() {
+        crate::loader_compat::initialize(pe_base, &pe_bytes);
         crate::suspend_guard::install(pe_base, &pe_bytes);
     }
 
@@ -113,6 +114,7 @@ pub fn on_ldr_load_dll(name: &[u16], base_address: *mut core::ffi::c_void, scope
     }
 
     // Runs on this PE thread, where the TEB is available.
+    crate::loader_compat::after_load();
     crate::loader_fix::on_module_loaded();
 
     let trigger_seen = trigger::is_trigger_name(name);
@@ -227,6 +229,7 @@ unsafe extern "win64" fn hook_ldr_load_dll(
     // SAFETY: TRAMPOLINE is written by Detour::install with a valid
     // LdrLoadDll-compatible trampoline address before this hook is active.
     let orig: LdrLoadDllFn = unsafe { std::mem::transmute(tramp) };
+    crate::loader_compat::before_load();
     // SAFETY: The hook receives LdrLoadDll's original arguments and forwards
     // them unchanged to the original trampoline with the same ABI.
     let status = unsafe { orig(search_path, dll_characteristics, dll_name, base_address) };

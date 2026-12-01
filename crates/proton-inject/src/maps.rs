@@ -81,10 +81,6 @@ fn parse_line(line: &str) -> Option<MapEntry> {
     let base = usize::from_str_radix(start_hex, 16).ok()?;
     let end = usize::from_str_radix(end_hex, 16).ok()?;
 
-    if path.is_empty() || path.starts_with('[') {
-        return None;
-    }
-
     Some(MapEntry {
         base,
         end,
@@ -110,9 +106,12 @@ mod tests {
     }
 
     #[test]
-    fn skips_anonymous_mappings() {
-        assert!(parse_line("7f000000-7f001000 rw-p 00000000 00:00 0").is_none());
-        assert!(parse_line("7f000000-7f001000 rw-p 00000000 00:00 0 [heap]").is_none());
+    fn preserves_anonymous_mappings() {
+        let anonymous = parse_line("7f000000-7f001000 rw-p 00000000 00:00 0").unwrap();
+        assert!(anonymous.path.is_empty());
+        assert_eq!(anonymous.end - anonymous.base, 0x1000);
+        let heap = parse_line("7f000000-7f001000 rw-p 00000000 00:00 0 [heap]").unwrap();
+        assert_eq!(heap.path, "[heap]");
     }
 
     #[test]

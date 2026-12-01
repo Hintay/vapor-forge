@@ -11,11 +11,19 @@ compile_error!("vapor-forge-proton-inject only supports 64-bit Linux targets");
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod detour;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod forwarding;
+#[cfg(any(all(target_os = "linux", target_pointer_width = "64"), test))]
+mod forwarding_state;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod ipc;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod loader;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod loader_compat;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod loader_fix;
+#[cfg(any(all(target_os = "linux", target_pointer_width = "64"), test))]
+mod loader_state;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod mapping_event;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]

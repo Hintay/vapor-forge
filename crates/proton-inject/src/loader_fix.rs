@@ -400,7 +400,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
-fn read<T: Copy>(addr: usize) -> Option<T> {
+pub(crate) fn read<T: Copy>(addr: usize) -> Option<T> {
     let mut value = core::mem::MaybeUninit::<T>::uninit();
     let len = core::mem::size_of::<T>();
     let local = libc::iovec {
@@ -422,7 +422,7 @@ fn read<T: Copy>(addr: usize) -> Option<T> {
     }
 }
 
-fn read_into<T: Copy>(addr: usize, out: &mut [T]) -> bool {
+pub(crate) fn read_into<T: Copy>(addr: usize, out: &mut [T]) -> bool {
     let len = core::mem::size_of_val(out);
     if len == 0 {
         return true;
@@ -440,7 +440,7 @@ fn read_into<T: Copy>(addr: usize, out: &mut [T]) -> bool {
     copied == len as isize
 }
 
-fn write<T: Copy>(addr: usize, value: &T) -> bool {
+pub(crate) fn write<T: Copy>(addr: usize, value: &T) -> bool {
     let len = core::mem::size_of::<T>();
     let local = libc::iovec {
         iov_base: (value as *const T).cast_mut().cast(),
