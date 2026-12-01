@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use tracing::{debug, error, info, warn};
+#[cfg(not(target_os = "macos"))]
 use vapor_forge_memory::{find_proc_self_maps_targets, ProcMapsEntry};
 use vapor_forge_patterns::registry::{
     PatternArchitecture, PatternRegistry, PatternTarget, SteamBinaryFamily,
@@ -145,29 +146,98 @@ fn mark_hook_batch_finished(batch: HookBatch) {
 
 fn steam_hook_batch_supported(batch: HookBatch) -> bool {
     match batch {
-        HookBatch::SteamClient => cfg!(target_os = "linux"),
+        HookBatch::SteamClient => cfg!(any(target_os = "linux", target_os = "macos")),
         HookBatch::SteamUi => steamui_hooks_supported(),
     }
 }
 
 fn package_injection_supported() -> bool {
-    cfg!(target_os = "linux")
+    cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
 fn vmt_scanner_supported() -> bool {
-    cfg!(target_os = "linux")
+    cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
 fn env_hooks_supported() -> bool {
-    cfg!(target_os = "linux")
+    cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
 fn steamui_hooks_supported() -> bool {
-    cfg!(target_os = "linux") && std::env::var_os("VAPOR_FORGE_SKIP_STEAMUI_HOOKS").is_none()
+    cfg!(any(target_os = "linux", target_os = "macos"))
+        && std::env::var_os("VAPOR_FORGE_SKIP_STEAMUI_HOOKS").is_none()
+}
+
+/// Steam functions whose hooks and helpers have been checked against the
+/// arm64 build: the pattern, its semantic validator, the hook's own reads and
+/// the function signature. Everything else stays off on arm64 until ported,
+/// rather than running x86-derived layouts against arm64 code.
+#[cfg(target_arch = "aarch64")]
+const ARM64_PORTED: &[&str] = &[
+    "CCMConnection::RecvPkt",
+    "CWebSocketConnection::BBuildAndAsyncSendFrame",
+    "CNetPacket::Alloc",
+    "CNetPacket::Init",
+    "CNetPacket::Release",
+    "CWorkThreadPool::AddWorkItem",
+    "CUser::CheckAppOwnership",
+    "CUser::GetSubscribedApps",
+    "CShaderCacheManager::GetShaderCacheDepot",
+    "CFamilySharing::GetLockingAccount",
+    "CSteamEngine::SetAPICallResult",
+    "CSteamEngine::RegisterInternalCallback",
+    "IClientUser::GetSteamID",
+    "IClientConfigStore::SetUint64",
+    "CUserInterface::Init",
+    "CUserInterface::~CUserInterface",
+    "IClientAppManager::IsAppDlcInstalled",
+    "IClientAppManager::BIsDlcEnabled",
+    "IClientRemoteStorage::IsCloudEnabledForApp",
+    "IClientRemoteStorage::SetCloudEnabledForApp",
+    "IClientRemoteStorage::IsCloudEnabledForAccount",
+    "CConfigStore::WriteVdfFile",
+    "IClientUser::RequiresLegacyCDKey",
+    "CUser::GetSteamID",
+    "current IPC AppID resolver",
+    "IClientUser::GetAppOwnershipTicketExtendedData",
+    "IClientUser::BUpdateAppOwnershipTicket",
+    "IClientUser::IsUserSubscribedAppInTicket",
+    "IClientUser::GetEncryptedAppTicket",
+    "CWebSocketConnection::PostDelayedCloseWorkItem",
+    "BuildDepotDependency",
+    "LoadDepotDecryptionKey",
+    "CUser::MarkLicenseAsChanged",
+    "CUser::RemoveSiteLicenses",
+    "CUtlMemory::Grow",
+    "CPackageInfo::GetPackageInfo",
+    "CHTTPRequestJob layout",
+    "CHTTPRequestJob::Start",
+    "CUser::SpawnProcess",
+    "CUser::BuildSpawnEnvBlock",
+    "SetEnvString",
+];
+
+/// Whether `name` may be resolved and hooked on this architecture.
+pub(crate) fn ported_to_this_architecture(name: &str) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let ported = ARM64_PORTED.contains(&name);
+        if !ported {
+            info!(hook = name, "hook-install: not ported to arm64, left off");
+        }
+        ported
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = name;
+        true
+    }
 }
 
 fn current_hook_architecture() -> &'static str {
-    if cfg!(target_pointer_width = "64") {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_pointer_width = "64") {
         "x86_64"
     } else if cfg!(target_pointer_width = "32") {
         "x86"
@@ -310,6 +380,17 @@ fn validate_live_hotfix(
 /// dozens of them.
 pub(crate) const MAX_TARGET_MAPPINGS: usize = 4096;
 
+/// macOS ships one build of each library; its patterns have no steamrt
+/// variants.
+#[cfg(target_os = "macos")]
+fn current_pattern_target(_module: &str, _code: &CodeRegion) -> Option<PatternTarget> {
+    Some(PatternTarget {
+        architecture: PatternArchitecture::current()?,
+        binary_family: SteamBinaryFamily::Ordinary,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
 fn current_pattern_target(module: &str, code: &CodeRegion) -> Option<PatternTarget> {
     let architecture = PatternArchitecture::current()?;
     let entries = find_proc_self_maps_targets(MAX_TARGET_MAPPINGS).ok()?;
@@ -322,6 +403,7 @@ fn current_pattern_target(module: &str, code: &CodeRegion) -> Option<PatternTarg
 
 /// The family of the module file whose executable mappings cover `code`. The
 /// mappings are adjacent and of one file; patched pages split them.
+#[cfg(not(target_os = "macos"))]
 fn binary_family_for_code_region(
     entries: &[ProcMapsEntry],
     module: &str,
@@ -349,6 +431,7 @@ fn binary_family_for_code_region(
     steam_binary_family_from_path(std::path::Path::new(&first.path))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn steam_binary_family_from_path(path: &std::path::Path) -> Option<SteamBinaryFamily> {
     let mut ordinary = false;
     for component in path
@@ -384,6 +467,9 @@ pub(crate) fn resolve_address_from_registry(
     code: &CodeRegion,
     name: &str,
 ) -> Option<usize> {
+    if !ported_to_this_architecture(name) {
+        return None;
+    }
     let entry = registry.get(name).or_else(|| {
         warn!(hook = name, "pattern not found in registry");
         None
@@ -399,6 +485,9 @@ fn resolve_from_address<F: vapor_forge_hook_engine::detour::HookFn>(
     addr: usize,
     replacement: F,
 ) -> Option<PendingDetour<F>> {
+    if !ported_to_this_architecture(name) {
+        return None;
+    }
     // SAFETY: F is a function pointer type; its bit pattern is the address.
     let replacement_addr: usize = unsafe { std::mem::transmute_copy(&replacement) };
 
@@ -420,26 +509,12 @@ fn resolve_set_api_call_result(
 ) -> Option<PendingDetour<super::callback_notify::SetApiCallResultFn>> {
     const NAME: &str = "CSteamEngine::SetAPICallResult";
     let addr = resolve_address_from_registry(registry, code, NAME)?;
-    let offset = addr.checked_sub(code.base)?;
-    let evidence = vapor_forge_patterns::semantic::set_api_call_result_evidence(
-        code.bytes,
-        offset,
-        std::mem::size_of::<usize>(),
-    )?;
-    if !evidence.is_complete() {
-        error!(
-            hook = NAME,
-            addr = format_args!("0x{addr:x}"),
-            ?evidence,
-            "hook semantic validation failed"
-        );
+    // On arm64 the pattern's semantic validator already checked the
+    // seven-argument shape the replacement uses.
+    #[cfg(not(target_arch = "aarch64"))]
+    if !set_api_call_result_abi_holds(code, addr) {
         return None;
     }
-    debug!(
-        hook = NAME,
-        addr = format_args!("0x{addr:x}"),
-        "hook semantic validation passed"
-    );
     resolve_from_address(
         code,
         NAME,
@@ -447,6 +522,36 @@ fn resolve_set_api_call_result(
         super::callback_notify::hk_set_api_call_result
             as super::callback_notify::SetApiCallResultFn,
     )
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn set_api_call_result_abi_holds(code: &CodeRegion, addr: usize) -> bool {
+    const NAME: &str = "CSteamEngine::SetAPICallResult";
+    let Some(offset) = addr.checked_sub(code.base) else {
+        return false;
+    };
+    let Some(evidence) = vapor_forge_patterns::semantic::set_api_call_result_evidence(
+        code.bytes,
+        offset,
+        std::mem::size_of::<usize>(),
+    ) else {
+        return false;
+    };
+    if !evidence.is_complete() {
+        error!(
+            hook = NAME,
+            addr = format_args!("0x{addr:x}"),
+            ?evidence,
+            "hook semantic validation failed"
+        );
+        return false;
+    }
+    debug!(
+        hook = NAME,
+        addr = format_args!("0x{addr:x}"),
+        "hook semantic validation passed"
+    );
+    true
 }
 
 fn resolve_interface_method<F: vapor_forge_hook_engine::detour::HookFn>(
@@ -466,6 +571,9 @@ fn resolve_interface_method_address(
     interface: &str,
     method: &str,
 ) -> Option<usize> {
+    if !ported_to_this_architecture(name) {
+        return None;
+    }
     if interface == "IClientConfigStore" {
         let method_kind = match method {
             "GetUint64" => vapor_forge_patterns::vtable_scan::ConfigStoreUint64Method::Get,
@@ -543,6 +651,9 @@ fn resolve_cuser_adapter<F: vapor_forge_hook_engine::detour::HookFn>(
     check_ownership: Option<usize>,
     replacement: F,
 ) -> Option<PendingDetour<F>> {
+    if !ported_to_this_architecture(name) {
+        return None;
+    }
     let slots = crate::vtable_scan::slots_of("IClientUser", public_method);
     if slots.len() != 1 {
         error!(
@@ -580,14 +691,8 @@ fn resolve_cuser_adapter<F: vapor_forge_hook_engine::detour::HookFn>(
                 check_ownership,
                 candidate.offset_to_top.unsigned_abs(),
             );
-            // The IsUserSubscribedAppInTicket wrapper takes fewer arguments
-            // than the implementation the hook is typed for, so the wrapper
-            // itself is never a fallback target.
-            let implementation = match implementation {
-                Some(implementation) => implementation,
-                None if name == super::ticket::IS_SUBSCRIBED_IN_TICKET_NAME => return None,
-                None => candidate.func_va,
-            };
+            let implementation =
+                adapter_target_or_fallback(name, candidate.func_va, implementation)?;
             Some((candidate, implementation))
         })
         .collect::<Vec<_>>();
@@ -617,6 +722,33 @@ fn resolve_cuser_adapter<F: vapor_forge_hook_engine::detour::HookFn>(
         "CUser adapter resolved from vtable"
     );
     resolve_from_address(code, name, implementation, replacement)
+}
+
+fn adapter_target_or_fallback(
+    name: &str,
+    func_va: usize,
+    implementation: Option<usize>,
+) -> Option<usize> {
+    // IsUserSubscribedAppInTicket's wrapper has a different ABI than the
+    // implementation, and GetSteamID depends on its validated return
+    // convention, so neither falls back to an unvalidated entry. On arm64 the
+    // entry is a bare thunk that receives the IClientUser pointer, while the
+    // ticket hooks pass their receiver to each other as `CUser`, so no hook
+    // falls back there.
+    if cfg!(target_arch = "aarch64") {
+        return implementation;
+    }
+    match implementation {
+        Some(implementation) => Some(implementation),
+        None if matches!(
+            name,
+            super::ticket::IS_SUBSCRIBED_IN_TICKET_NAME | super::user::CUSER_GET_STEAM_ID_NAME
+        ) =>
+        {
+            None
+        }
+        None => Some(func_va),
+    }
 }
 
 fn vtable_slot_count(
@@ -795,7 +927,9 @@ fn do_install() {
         "BIsDlcEnabled",
         super::dlc::hk_b_is_dlc_enabled as super::dlc::BIsDlcEnabledFn,
     );
-    super::current_app::resolve(&code);
+    if ported_to_this_architecture("current IPC AppID resolver") {
+        super::current_app::resolve(&code);
+    }
     let d_get_pkg_info = if package_injection_supported() {
         package_info::create_detour()
     } else {
@@ -837,7 +971,7 @@ fn do_install() {
         check_ownership,
         super::legacy_cdkey::hk_requires_legacy_cdkey as super::legacy_cdkey::RequiresLegacyCdKeyFn,
     );
-    let d_cuser_get_steam_id = resolve_cuser_adapter(
+    let mut d_cuser_get_steam_id = resolve_cuser_adapter(
         &code,
         super::user::CUSER_GET_STEAM_ID_NAME,
         "GetSteamID",
@@ -907,7 +1041,9 @@ fn do_install() {
     vapor_forge_features::inject_wake::set_injection_router(Box::new(|source| {
         crate::netpacket::wake_source(source)
     }));
-    super::cloud_http::resolve_layout(&code);
+    if ported_to_this_architecture("CHTTPRequestJob layout") {
+        super::cloud_http::resolve_layout(&code);
+    }
     let d_http_job_start = resolve_from_registry(
         &registry,
         &code,
@@ -1035,6 +1171,9 @@ fn do_install() {
     {
         d_build_spawn_env = None;
         d_spawn_process = None;
+    }
+    if !super::current_app::is_ready() {
+        d_cuser_get_steam_id = None;
     }
 
     macro_rules! hr {
@@ -1447,11 +1586,11 @@ fn do_install() {
         ],
     );
 
-    log_drift_summary("steamclient.so", &hook_results);
-    store_results("steamclient.so", &hook_results);
+    log_drift_summary(vapor_forge_memory::STEAMCLIENT_MODULE, &hook_results);
+    store_results(vapor_forge_memory::STEAMCLIENT_MODULE, &hook_results);
 
     if config().runtime.diagnostics {
-        log_hook_details("steamclient.so", &hook_results);
+        log_hook_details(vapor_forge_memory::STEAMCLIENT_MODULE, &hook_results);
     }
 
     // Background fetch of online pattern updates
@@ -1469,6 +1608,16 @@ fn do_install() {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn get_steamclient_code() -> Option<CodeRegion> {
+    let code = crate::pattern_resolver::loaded_image_code(vapor_forge_memory::STEAMCLIENT_MODULE);
+    if code.is_none() {
+        error!("hook-install: steamclient.dylib is not loaded");
+    }
+    code
+}
+
+#[cfg(not(target_os = "macos"))]
 fn get_steamclient_code() -> Option<CodeRegion> {
     let entries = match find_proc_self_maps_targets(16) {
         Ok(e) => e,
@@ -1521,6 +1670,7 @@ pub(crate) unsafe fn read_vtable_slot(this: *mut c_void, slot: usize) -> Option<
     Some(unsafe { *vtable.add(slot) })
 }
 
+#[cfg(not(target_os = "macos"))]
 fn find_steamclient_exec_mapping(entries: &[ProcMapsEntry]) -> Option<&ProcMapsEntry> {
     entries.iter().find(|e| {
         e.permissions.contains('x')
@@ -1528,7 +1678,7 @@ fn find_steamclient_exec_mapping(entries: &[ProcMapsEntry]) -> Option<&ProcMapsE
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_os = "macos")))]
 mod pattern_target_tests {
     use super::*;
     use vapor_forge_core::Address;
@@ -1671,5 +1821,33 @@ pattern = "C3 C2 C1 C0"
                 .unwrap_err();
 
         assert!(error.contains("semantic validation failed"));
+    }
+
+    #[test]
+    fn adapter_target_rejects_unvalidated_get_steam_id_and_is_subscribed() {
+        assert_eq!(
+            adapter_target_or_fallback(crate::client::user::CUSER_GET_STEAM_ID_NAME, 0x1000, None),
+            None
+        );
+        assert_eq!(
+            adapter_target_or_fallback(
+                crate::client::user::CUSER_GET_STEAM_ID_NAME,
+                0x1000,
+                Some(0x2000),
+            ),
+            Some(0x2000)
+        );
+        assert_eq!(
+            adapter_target_or_fallback(
+                crate::client::ticket::IS_SUBSCRIBED_IN_TICKET_NAME,
+                0x1000,
+                None,
+            ),
+            None
+        );
+        assert_eq!(
+            adapter_target_or_fallback(crate::client::ticket::TICKET_EXT_DATA_NAME, 0x1000, None),
+            Some(0x1000)
+        );
     }
 }

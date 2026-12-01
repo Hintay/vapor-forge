@@ -1437,6 +1437,7 @@ dependencies = [
 name = "vapor-forge-packet-capture"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "prost",
  "serde_json",
  "vapor-forge-cloud-rpc",

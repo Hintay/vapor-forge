@@ -413,10 +413,10 @@ pub fn install(
     if !all_found {
         warn!("steamui: hook capabilities are incomplete");
     }
-    log_drift_summary("steamui.so", &hook_results);
-    store_results("steamui.so", &hook_results);
+    log_drift_summary(vapor_forge_memory::STEAMUI_MODULE, &hook_results);
+    store_results(vapor_forge_memory::STEAMUI_MODULE, &hook_results);
     if crate::client::install::config().runtime.diagnostics {
-        log_hook_details("steamui.so", &hook_results);
+        log_hook_details(vapor_forge_memory::STEAMUI_MODULE, &hook_results);
     }
 
     // SAFETY: single-threaded init reads the resolver slot after install attempt.
@@ -437,7 +437,28 @@ pub fn install(
     library_ready || conflict_bridge_installed
 }
 
+/// macOS inlines `RepeatedField<uint32>::Add` into every caller, so the
+/// removed IDs are written into the capacity Reserve grows; the Reserve
+/// address stands in for the append.
+#[cfg(target_arch = "aarch64")]
+fn resolve_repeated_field_add(
+    steamui_code: &CodeRegion,
+    registry: &vapor_forge_patterns::registry::PatternRegistry,
+) -> Option<usize> {
+    let reserve = resolve_repeated_field_reserve_address(steamui_code, registry)?;
+    // SAFETY: reserve passed the live semantic validator for this ABI.
+    let f: RepeatedFieldReserveFn = unsafe { std::mem::transmute(reserve) };
+    // SAFETY: single-threaded init writes the resolver slot once.
+    unsafe { std::ptr::addr_of_mut!(REPEATED_FIELD_RESERVE).write(Some(f)) };
+    info!(
+        addr = format_args!("{:#x}", reserve),
+        "steamui: RepeatedField<uint32>::Reserve resolved, appending in place"
+    );
+    Some(reserve)
+}
+
 /// Resolve RepeatedField<uint32>::Add from steamui.so.
+#[cfg(not(target_arch = "aarch64"))]
 fn resolve_repeated_field_add(
     steamui_code: &CodeRegion,
     registry: &vapor_forge_patterns::registry::PatternRegistry,
@@ -544,6 +565,18 @@ pub(crate) fn resolve_repeated_field_reserve_address(
         error!("steamui: RepeatedField<uint32>::Reserve pattern not in registry");
         return None;
     };
+    // arm64 patterns follow to the function entry, where the validator picks
+    // among the template's equivalent copies.
+    if cfg!(target_arch = "aarch64") {
+        let address = resolve_pattern_entry(steamui_code, NAME, &entry)?;
+        return crate::pattern_resolver::validate_resolved_pattern(
+            "steamui",
+            steamui_code,
+            NAME,
+            address,
+        )
+        .then_some(address);
+    }
     for variant in entry.variants() {
         let pattern = match Pattern::parse(variant.pattern()) {
             Ok(pattern) => pattern,
@@ -592,7 +625,14 @@ fn is_repeated_field_u32_add_abi(code: &CodeRegion, addr: usize) -> bool {
         && bytes.windows(4).any(|w| w == [0x41, 0x89, 0x14, 0x80])
 }
 
+/// Resolve the steamui code region from dyld.
+#[cfg(target_os = "macos")]
+pub fn get_steamui_code() -> Option<CodeRegion> {
+    crate::pattern_resolver::loaded_image_code(vapor_forge_memory::STEAMUI_MODULE)
+}
+
 /// Resolve steamui.so code region from /proc/self/maps.
+#[cfg(not(target_os = "macos"))]
 pub fn get_steamui_code() -> Option<CodeRegion> {
     use vapor_forge_memory::find_proc_self_maps_targets;
 

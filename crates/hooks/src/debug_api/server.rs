@@ -22,7 +22,7 @@ pub fn start() {
         }
 
         let Some(socket_path) = default_socket_path() else {
-            warn!("debug-api: XDG_RUNTIME_DIR is not set");
+            warn!("debug-api: socket user is unknown (XDG_RUNTIME_DIR is not set)");
             return;
         };
 
@@ -124,11 +124,27 @@ pub(crate) fn default_socket_path() -> Option<String> {
         }
     }
 
+    Some(format!(
+        "/tmp/vapor-forge-{}/{SOCK_FILE_NAME}",
+        socket_user()?
+    ))
+}
+
+/// The user the socket directory is named after: the UID in
+/// `XDG_RUNTIME_DIR` on Linux, which macOS does not set.
+#[cfg(not(target_os = "macos"))]
+fn socket_user() -> Option<String> {
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok()?;
-    let uid = runtime_dir.rsplit('/').next().filter(|part| {
-        !part.is_empty() && part.as_bytes().iter().all(|byte| byte.is_ascii_digit())
-    })?;
-    Some(format!("/tmp/vapor-forge-{uid}/{SOCK_FILE_NAME}"))
+    runtime_dir
+        .rsplit('/')
+        .next()
+        .filter(|part| !part.is_empty() && part.as_bytes().iter().all(|byte| byte.is_ascii_digit()))
+        .map(str::to_owned)
+}
+
+#[cfg(target_os = "macos")]
+fn socket_user() -> Option<String> {
+    Some(crate::platform::user_id().to_string())
 }
 
 fn remove_stale_socket(socket_path: &str) -> bool {
@@ -152,10 +168,18 @@ fn remove_stale_socket(socket_path: &str) -> bool {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn current_process_is_steam() -> bool {
     std::fs::read_to_string("/proc/self/comm")
         .map(|comm| comm.trim() == "steam")
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn current_process_is_steam() -> bool {
+    std::env::current_exe()
+        .ok()
+        .is_some_and(|path| path.file_name().is_some_and(|name| name == "steam_osx"))
 }
 
 #[cfg(test)]

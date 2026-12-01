@@ -247,8 +247,13 @@ unsafe fn write_key(out: *mut c_void, calls: &KeyBufferCalls, key: &[u8; DEPOT_K
 /// Decode the loader's buffer calls; without them the key cannot be served,
 /// so the caller does not install the hook.
 pub(crate) fn resolve_key_buffer_calls(code: &CodeRegion, loader: usize) -> bool {
-    match vapor_forge_patterns::depot_key_loader::decode(usize::BITS, code.base, code.bytes, loader)
-    {
+    #[cfg(target_arch = "aarch64")]
+    let decoded =
+        vapor_forge_patterns::depot_key_loader::arm64::decode(code.base, code.bytes, loader);
+    #[cfg(not(target_arch = "aarch64"))]
+    let decoded =
+        vapor_forge_patterns::depot_key_loader::decode(usize::BITS, code.base, code.bytes, loader);
+    match decoded {
         Ok(calls) => {
             info!(
                 ensure_capacity = format_args!("0x{:x}", calls.ensure_capacity),

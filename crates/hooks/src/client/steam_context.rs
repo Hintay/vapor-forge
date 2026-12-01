@@ -429,7 +429,7 @@ struct ReadableMapping {
 }
 
 fn readable_mappings() -> Option<Vec<ReadableMapping>> {
-    let contents = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let contents = vapor_forge_memory::read_self_maps().ok()?;
     let mut mappings = Vec::new();
     for line in contents.lines() {
         if line.len() > MAX_MAPS_LINE_LEN {

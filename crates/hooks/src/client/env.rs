@@ -65,7 +65,20 @@ pub(crate) static mut SET_ENV_STRING_SEP_FN: Option<SetEnvStringSepFn> = None;
 pub(crate) static mut SET_ENV_STRING_DETOUR: Option<Detour<SetEnvStringFn>> = None;
 pub(crate) static mut SET_ENV_STRING_SEP_DETOUR: Option<Detour<SetEnvStringSepFn>> = None;
 
-// Native libraries to merge into the LD_PRELOAD value Steam writes while the
+/// The variable the dynamic loader preloads libraries from.
+#[cfg(not(target_os = "macos"))]
+const PRELOAD_KEY: &std::ffi::CStr = c"LD_PRELOAD";
+#[cfg(target_os = "macos")]
+const PRELOAD_KEY: &std::ffi::CStr = c"DYLD_INSERT_LIBRARIES";
+
+/// Mode of the writer call that stores Steam's own preload list: a plain
+/// write on Linux, the separator-joined mode for the overlay on macOS.
+#[cfg(not(target_os = "macos"))]
+const PRELOAD_WRITE_MODE: u32 = 0;
+#[cfg(target_os = "macos")]
+const PRELOAD_WRITE_MODE: u32 = 3;
+
+// Native libraries to merge into the preload value Steam writes while the
 // tagged env map's BuildSpawnEnvBlock call is active.
 static PENDING_PRELOAD: std::sync::Mutex<Option<(usize, Vec<String>)>> =
     std::sync::Mutex::new(None);
@@ -150,7 +163,7 @@ unsafe fn merged_preload(
         return None;
     }
     // SAFETY: Steam passes NUL-terminated strings for the duration of the call.
-    let is_preload = unsafe { std::ffi::CStr::from_ptr(key) }.to_bytes() == b"LD_PRELOAD";
+    let is_preload = unsafe { std::ffi::CStr::from_ptr(key) } == PRELOAD_KEY;
     if !is_preload {
         return None;
     }
@@ -167,7 +180,11 @@ unsafe fn merged_preload(
         .into_owned();
     let merged = vapor_forge_features::library_inject::merge_ld_preload(&libs, &steam_value);
     let merged = std::ffi::CString::new(merged).ok()?;
-    info!(value = %merged.to_string_lossy(), "library_inject: LD_PRELOAD merged with Steam's");
+    info!(
+        key = %PRELOAD_KEY.to_string_lossy(),
+        value = %merged.to_string_lossy(),
+        "library_inject: preload list merged with Steam's"
+    );
     Some(merged)
 }
 
@@ -193,9 +210,9 @@ pub(crate) unsafe extern "C" fn hk_set_env_string_sep(
     separator: u32,
 ) {
     let original = detour_or_return!("SetEnvString", SET_ENV_STRING_SEP_DETOUR);
-    // Steam writes LD_PRELOAD with the plain mode (flag 0). The other mode's
-    // meaning is unknown, so it is forwarded untouched.
-    let merged = if flag == 0 {
+    // Steam writes its preload list in one mode; other writes of the key are
+    // forwarded untouched.
+    let merged = if flag == PRELOAD_WRITE_MODE {
         // SAFETY: Steam's strings stay valid for this call.
         unsafe { merged_preload(env_map, key, value) }
     } else {
@@ -288,15 +305,20 @@ unsafe fn inject_spawn_environment(
         return None;
     };
 
-    // Native .so injection via LD_PRELOAD
+    // Native library injection through the loader's preload variable.
     let mut native_libs = None;
     if let Some(ref inj) = injection {
         if !inj.native_libs.is_empty() {
-            let ld_preload = inj.native_libs.join(":");
-            if let Ok(value) = std::ffi::CString::new(ld_preload.as_str()) {
+            let preload = inj.native_libs.join(":");
+            if let Ok(value) = std::ffi::CString::new(preload.as_str()) {
                 /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
-                unsafe { set_env.write(env_map, c"LD_PRELOAD".as_ptr(), value.as_ptr()) };
-                info!(app = app_id.0, paths = %ld_preload, "library_inject: LD_PRELOAD set");
+                unsafe { set_env.write(env_map, PRELOAD_KEY.as_ptr(), value.as_ptr()) };
+                info!(
+                    app = app_id.0,
+                    key = %PRELOAD_KEY.to_string_lossy(),
+                    paths = %preload,
+                    "library_inject: preload list set"
+                );
                 native_libs = Some(inj.native_libs.clone());
             }
         }
@@ -583,6 +605,9 @@ pub(crate) fn resolve_set_env_string(registry: &PatternRegistry, code: &CodeRegi
     // Builds differ in whether the writer takes a mode flag and a separator,
     // so the convention is read from the function itself. Calling it with the wrong one would hand a
     // five-parameter callee three arguments.
+    #[cfg(target_arch = "aarch64")]
+    let abi = vapor_forge_patterns::env_writer::arm64::decode_abi(code.bytes, offset);
+    #[cfg(not(target_arch = "aarch64"))]
     let abi = vapor_forge_patterns::env_writer::decode_abi(usize::BITS, code.bytes, offset);
     match abi {
         Some(vapor_forge_patterns::env_writer::EnvWriterAbi::KeyValue) => {

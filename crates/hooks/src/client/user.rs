@@ -203,11 +203,20 @@ pub(crate) fn validate_cuser_get_steam_id(code: &CodeRegion, address: usize) -> 
     let Some(offset) = address.checked_sub(code.base) else {
         return false;
     };
+    #[cfg(target_arch = "aarch64")]
+    return vapor_forge_patterns::cuser_adapter::arm64::validate_get_steam_id(code.bytes, offset);
+    #[cfg(not(target_arch = "aarch64"))]
     vapor_forge_patterns::cuser_adapter::validate_get_steam_id(code.bytes, offset, bitness())
 }
 
 pub(crate) fn resolve_cuser_implementation(code: &CodeRegion, entry: usize) -> Option<usize> {
     let offset = entry.checked_sub(code.base)?;
+    #[cfg(target_arch = "aarch64")]
+    let implementation =
+        vapor_forge_patterns::cuser_adapter::arm64::resolve_get_steam_id_implementation(
+            code.bytes, offset,
+        )?;
+    #[cfg(not(target_arch = "aarch64"))]
     let implementation = vapor_forge_patterns::cuser_adapter::resolve_get_steam_id_implementation(
         code.bytes,
         code.base as u64,
@@ -217,6 +226,7 @@ pub(crate) fn resolve_cuser_implementation(code: &CodeRegion, entry: usize) -> O
     code.base.checked_add(implementation)
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 const fn bitness() -> u32 {
     if cfg!(target_pointer_width = "64") {
         64

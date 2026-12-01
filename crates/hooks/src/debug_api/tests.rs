@@ -352,6 +352,21 @@ fn debug_target_can_be_parsed_from_comm() {
     assert_eq!(debug_target_from_comm("steamwebhelper\n"), None);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn default_socket_path_uses_the_process_user() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    std::env::remove_var("VAPOR_FORGE_DEBUG_SOCKET");
+    assert_eq!(
+        default_socket_path(),
+        Some(format!(
+            "/tmp/vapor-forge-{}/debug.sock",
+            crate::platform::user_id()
+        ))
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn default_socket_path_uses_shared_tmp() {
     let _guard = TEST_LOCK.lock().unwrap();

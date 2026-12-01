@@ -100,12 +100,24 @@ pub(super) fn default_socket_path() -> Result<String, String> {
         }
     }
 
+    Ok(format!("/tmp/vapor-forge-{}/debug.sock", socket_user()?))
+}
+
+/// The UID in `XDG_RUNTIME_DIR` on Linux; macOS does not set it.
+#[cfg(not(target_os = "macos"))]
+fn socket_user() -> Result<String, String> {
     let runtime_dir =
         std::env::var("XDG_RUNTIME_DIR").map_err(|_| "XDG_RUNTIME_DIR is not set".to_owned())?;
-    let uid = runtime_dir
+    runtime_dir
         .rsplit('/')
         .next()
         .filter(|part| !part.is_empty() && part.as_bytes().iter().all(|byte| byte.is_ascii_digit()))
-        .ok_or_else(|| "could not derive uid from XDG_RUNTIME_DIR".to_owned())?;
-    Ok(format!("/tmp/vapor-forge-{uid}/debug.sock"))
+        .map(str::to_owned)
+        .ok_or_else(|| "could not derive uid from XDG_RUNTIME_DIR".to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn socket_user() -> Result<String, String> {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    Ok(unsafe { libc::getuid() }.to_string())
 }

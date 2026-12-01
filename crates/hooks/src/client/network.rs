@@ -92,8 +92,8 @@ pub(crate) fn resolve_native_packet_functions(registry: &PatternRegistry, code: 
     // Injection allocates, fills and frees its own packets, so Alloc and Release
     // must describe the same object Init fills in before any of them is used.
     if let (Some(alloc), Some(init), Some(release)) = (packet_alloc, packet_init, packet_release) {
-        match vapor_forge_patterns::cnet_packet::decode_api(
-            usize::BITS,
+        match vapor_forge_patterns::cnet_packet::decode_api_for(
+            vapor_forge_patterns::scan::CodeArch::CURRENT,
             code.bytes,
             alloc - code.base,
             init - code.base,
@@ -132,8 +132,8 @@ pub(crate) fn resolve_native_packet_functions(registry: &PatternRegistry, code: 
 /// Read the packet field offsets from `CNetPacket::Init`, the one place this
 /// build states them.
 fn decode_packet_layout(code: &CodeRegion, init: usize) -> Option<cnet_packet::Layout> {
-    let fields = match vapor_forge_patterns::cnet_packet::decode_init(
-        usize::BITS,
+    let fields = match vapor_forge_patterns::cnet_packet::decode_init_for(
+        vapor_forge_patterns::scan::CodeArch::CURRENT,
         code.bytes,
         init - code.base,
     ) {
@@ -201,8 +201,11 @@ fn resolve_work_item_site(
     // anything dereferences it. That is the failure a pinned RVA produced
     // before these values were inferred. The pool slot lives in .bss, so the
     // check has to reach past the module's named segments.
-    let data = vapor_forge_memory::find_proc_self_module_data("steamclient.so", MAX_MAPS_ENTRIES)
-        .unwrap_or_default();
+    let data = vapor_forge_memory::find_proc_self_module_data(
+        vapor_forge_memory::STEAMCLIENT_MODULE,
+        MAX_MAPS_ENTRIES,
+    )
+    .unwrap_or_default();
     let is_data = |address: usize| {
         address % std::mem::align_of::<usize>() == 0
             && data
@@ -219,6 +222,11 @@ fn resolve_work_item_site(
             offset,
         )
         .ok()?;
+        #[cfg(target_arch = "aarch64")]
+        let decoded =
+            vapor_forge_patterns::work_item_site::arm64::decode(code.base, code.bytes, site)
+                .ok()?;
+        #[cfg(not(target_arch = "aarch64"))]
         let decoded =
             vapor_forge_patterns::work_item_site::decode(usize::BITS, code.base, code.bytes, site)
                 .ok()?;
@@ -257,8 +265,18 @@ fn resolve_work_item_site(
     let _ = WORK_ITEM_SITE.set(decoded);
 }
 
+/// arm64 site patterns match inside the function and follow to its entry,
+/// which the shared resolver picks with the semantic validator.
+#[cfg(target_arch = "aarch64")]
+fn work_item_site_candidates(registry: &PatternRegistry, code: &CodeRegion) -> Vec<usize> {
+    super::install::resolve_address_from_registry(registry, code, WORK_ITEM_SITE_NAME)
+        .into_iter()
+        .collect()
+}
+
 /// Every address the site's pattern shapes for this build match, before any
 /// semantic or decode check.
+#[cfg(not(target_arch = "aarch64"))]
 fn work_item_site_candidates(registry: &PatternRegistry, code: &CodeRegion) -> Vec<usize> {
     use vapor_forge_patterns::registry::FollowMode;
 

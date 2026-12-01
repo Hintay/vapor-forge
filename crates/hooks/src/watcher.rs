@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use inotify::{Inotify, WatchDescriptor, WatchMask};
 use tracing::{debug, info, warn};
 use vapor_forge_config::RuntimeConfig;
 use vapor_forge_scripting::{ManifestCodeProvider, RegistryHandle, ScriptRuntime};
 
 use crate::client::install::RuntimeSnapshot;
+use crate::platform::{DirEvent, DirWatcher, WatchId};
 
 #[derive(Debug, Clone, Copy)]
 enum LuaChange {
@@ -28,9 +28,9 @@ struct WatchTarget {
 
 #[derive(Default)]
 struct WatchSet {
-    paths: HashMap<PathBuf, WatchDescriptor>,
-    dirs: HashMap<WatchDescriptor, PathBuf>,
-    targets: HashMap<WatchDescriptor, WatchTarget>,
+    paths: HashMap<PathBuf, WatchId>,
+    dirs: HashMap<WatchId, PathBuf>,
+    targets: HashMap<WatchId, WatchTarget>,
 }
 
 pub(crate) fn start(
@@ -49,24 +49,22 @@ fn watch_loop(
     base_config_store: &'static ArcSwap<RuntimeConfig>,
     runtime_store: &'static ArcSwap<RuntimeSnapshot>,
 ) {
-    let mut inotify = match Inotify::init() {
-        Ok(inotify) => inotify,
+    let mut watcher = match DirWatcher::new() {
+        Ok(watcher) => watcher,
         Err(error) => {
-            warn!(%error, "watcher: inotify init failed");
+            warn!(%error, "watcher: init failed");
             return;
         }
     };
     let mut watches = WatchSet::default();
-    register_config_watch(&mut inotify, &mut watches, &path);
-    refresh_script_watches(&mut inotify, &mut watches, &base_config_store.load());
+    register_config_watch(&mut watcher, &mut watches, &path);
+    refresh_script_watches(&mut watcher, &mut watches, &base_config_store.load());
 
-    let mut buf = [0u8; 16 * 1024];
     loop {
-        let events = match inotify.read_events_blocking(&mut buf) {
+        let events = match watcher.wait() {
             Ok(events) => events,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => {
-                warn!(%error, "watcher: read_events failed");
+                warn!(%error, "watcher: wait failed");
                 return;
             }
         };
@@ -88,26 +86,20 @@ fn watch_loop(
 
         if config_changed || !lua_changes.is_empty() || script_dirs_changed {
             std::thread::sleep(std::time::Duration::from_millis(50));
-            loop {
-                match inotify.read_events(&mut buf) {
-                    Ok(events) => {
-                        for event in events {
-                            classify_event(
-                                &watches,
-                                &event,
-                                &mut config_changed,
-                                &mut lua_changes,
-                                &mut lua_order,
-                                &mut script_dirs_changed,
-                            );
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(error) => {
-                        warn!(%error, "watcher: failed to drain debounced events");
-                        break;
+            match watcher.drain() {
+                Ok(events) => {
+                    for event in events {
+                        classify_event(
+                            &watches,
+                            &event,
+                            &mut config_changed,
+                            &mut lua_changes,
+                            &mut lua_order,
+                            &mut script_dirs_changed,
+                        );
                     }
                 }
+                Err(error) => warn!(%error, "watcher: failed to drain debounced events"),
             }
             if config_changed {
                 if reload_config(&path, |base_config| {
@@ -118,11 +110,11 @@ fn watch_loop(
                         "config and Lua scripts reloaded",
                     );
                 }) {
-                    refresh_script_watches(&mut inotify, &mut watches, &base_config_store.load());
+                    refresh_script_watches(&mut watcher, &mut watches, &base_config_store.load());
                 }
             } else {
                 if script_dirs_changed {
-                    refresh_script_watches(&mut inotify, &mut watches, &base_config_store.load());
+                    refresh_script_watches(&mut watcher, &mut watches, &base_config_store.load());
                 }
                 if !lua_changes.is_empty() {
                     apply_lua_changes(&lua_order, &lua_changes, base_config_store, runtime_store);
@@ -177,29 +169,25 @@ fn apply_lua_changes(
 
 fn classify_event(
     watches: &WatchSet,
-    event: &inotify::Event<&OsStr>,
+    event: &DirEvent,
     config_changed: &mut bool,
     lua_changes: &mut HashMap<PathBuf, LuaChange>,
     lua_order: &mut Vec<PathBuf>,
     script_dirs_changed: &mut bool,
 ) {
-    let Some(target) = watches.targets.get(&event.wd) else {
+    let Some(target) = watches.targets.get(&event.watch) else {
         return;
     };
-    let Some(name) = event.name else {
-        return;
-    };
+    let name = event.name.as_os_str();
     if target.config_names.contains(name) {
         *config_changed = true;
     }
     if target.scripts && Path::new(name).extension() == Some(OsStr::new("lua")) {
-        let Some(dir) = watches.dirs.get(&event.wd) else {
+        let Some(dir) = watches.dirs.get(&event.watch) else {
             return;
         };
         let full = dir.join(name);
-        let action = if event.mask.contains(inotify::EventMask::DELETE)
-            || event.mask.contains(inotify::EventMask::MOVED_FROM)
-        {
+        let action = if event.removed {
             LuaChange::Remove
         } else {
             LuaChange::Upsert
@@ -213,7 +201,7 @@ fn classify_event(
     }
 }
 
-fn register_config_watch(inotify: &mut Inotify, watches: &mut WatchSet, path: &Path) {
+fn register_config_watch(watcher: &mut DirWatcher, watches: &mut WatchSet, path: &Path) {
     let Some(filename) = path.file_name() else {
         return;
     };
@@ -221,7 +209,7 @@ fn register_config_watch(inotify: &mut Inotify, watches: &mut WatchSet, path: &P
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    if let Some(wd) = add_watch(inotify, watches, dir) {
+    if let Some(wd) = add_watch(watcher, watches, dir) {
         watches
             .targets
             .entry(wd)
@@ -232,16 +220,20 @@ fn register_config_watch(inotify: &mut Inotify, watches: &mut WatchSet, path: &P
     }
 }
 
-fn refresh_script_watches(inotify: &mut Inotify, watches: &mut WatchSet, config: &RuntimeConfig) {
+fn refresh_script_watches(
+    watcher: &mut DirWatcher,
+    watches: &mut WatchSet,
+    config: &RuntimeConfig,
+) {
     let desired = crate::client::install::build_script_dirs(config)
         .into_iter()
         .map(|dir| absolute_path(expand_dir(&dir)))
         .collect::<HashSet<_>>();
-    refresh_script_watches_for_paths(inotify, watches, desired);
+    refresh_script_watches_for_paths(watcher, watches, desired);
 }
 
 fn refresh_script_watches_for_paths(
-    inotify: &mut Inotify,
+    watcher: &mut DirWatcher,
     watches: &mut WatchSet,
     desired: impl IntoIterator<Item = PathBuf>,
 ) {
@@ -252,7 +244,7 @@ fn refresh_script_watches_for_paths(
 
     for path in desired {
         if let Some((parent, name)) = script_watch_anchor(&path) {
-            if let Some(wd) = add_watch(inotify, watches, &parent) {
+            if let Some(wd) = add_watch(watcher, watches, &parent) {
                 let inserted = watches
                     .targets
                     .entry(wd)
@@ -266,7 +258,7 @@ fn refresh_script_watches_for_paths(
         }
 
         if path.is_dir() {
-            if let Some(wd) = add_watch(inotify, watches, &path) {
+            if let Some(wd) = add_watch(watcher, watches, &path) {
                 let target = watches.targets.entry(wd).or_default();
                 if !target.scripts {
                     info!(path = %path.display(), "watcher: watching Lua scripts");
@@ -282,12 +274,10 @@ fn refresh_script_watches_for_paths(
         .filter(|(_, target)| {
             !target.scripts && target.config_names.is_empty() && target.script_dir_names.is_empty()
         })
-        .map(|(wd, _)| wd.clone())
+        .map(|(wd, _)| *wd)
         .collect::<Vec<_>>();
     for wd in stale {
-        if let Err(error) = inotify.watches().remove(wd.clone()) {
-            warn!(%error, "watcher: remove stale Lua watch failed");
-        }
+        watcher.remove(wd);
         watches.targets.remove(&wd);
         watches.dirs.remove(&wd);
         watches.paths.retain(|_, existing| existing != &wd);
@@ -319,24 +309,15 @@ fn script_watch_anchor(path: &Path) -> Option<(PathBuf, OsString)> {
     }
 }
 
-fn add_watch(
-    inotify: &mut Inotify,
-    watches: &mut WatchSet,
-    path: &Path,
-) -> Option<WatchDescriptor> {
+fn add_watch(watcher: &mut DirWatcher, watches: &mut WatchSet, path: &Path) -> Option<WatchId> {
     if let Some(wd) = watches.paths.get(path) {
-        return Some(wd.clone());
+        return Some(*wd);
     }
-    let mask = WatchMask::CLOSE_WRITE
-        | WatchMask::MOVED_TO
-        | WatchMask::MOVED_FROM
-        | WatchMask::CREATE
-        | WatchMask::DELETE;
-    match inotify.watches().add(path, mask) {
+    match watcher.add(path) {
         Ok(wd) => {
-            watches.paths.insert(path.to_path_buf(), wd.clone());
-            watches.dirs.insert(wd.clone(), path.to_path_buf());
-            watches.targets.entry(wd.clone()).or_default();
+            watches.paths.insert(path.to_path_buf(), wd);
+            watches.dirs.insert(wd, path.to_path_buf());
+            watches.targets.entry(wd).or_default();
             Some(wd)
         }
         Err(error) => {
@@ -468,7 +449,6 @@ fn finalize_snapshot(
 mod tests {
     use super::*;
     use std::fs;
-    use std::io;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir() -> PathBuf {
@@ -482,42 +462,27 @@ mod tests {
         ))
     }
 
-    /// Classify every event the kernel has already queued, without waiting.
+    /// Classify every change already observable, without waiting.
     ///
-    /// The kernel queues an inotify event before the syscall that caused it returns, so
-    /// a change this thread just made is readable the moment the call comes back. That
-    /// makes draining the right way to assert an event did *not* happen: an empty queue
-    /// is the answer, not a symptom of having asked too early, so no timeout has to be
-    /// spent proving it.
-    fn drain_flags(inotify: &mut Inotify, watches: &WatchSet) -> (bool, bool, bool) {
-        let mut buf = [0u8; 4096];
+    /// Both backends see a change this thread just made as soon as the call that
+    /// made it returns: inotify queues the event before the syscall returns, and the
+    /// snapshot comparison reads the directory now. That makes draining the right
+    /// way to assert an event did *not* happen.
+    fn drain_flags(watcher: &mut DirWatcher, watches: &WatchSet) -> (bool, bool, bool) {
         let mut config_changed = false;
         let mut lua_changes: HashMap<PathBuf, LuaChange> = HashMap::new();
         let mut lua_order: Vec<PathBuf> = Vec::new();
         let mut script_dirs_changed = false;
 
-        loop {
-            match inotify.read_events(&mut buf) {
-                Ok(events) => {
-                    let mut seen = false;
-                    for event in events {
-                        seen = true;
-                        classify_event(
-                            watches,
-                            &event,
-                            &mut config_changed,
-                            &mut lua_changes,
-                            &mut lua_order,
-                            &mut script_dirs_changed,
-                        );
-                    }
-                    if !seen {
-                        break;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) => panic!("failed to read inotify events: {error}"),
-            }
+        for event in watcher.drain().expect("drain watched directories") {
+            classify_event(
+                watches,
+                &event,
+                &mut config_changed,
+                &mut lua_changes,
+                &mut lua_order,
+                &mut script_dirs_changed,
+            );
         }
 
         (config_changed, !lua_changes.is_empty(), script_dirs_changed)
@@ -527,10 +492,10 @@ mod tests {
     ///
     /// Only a change made by another thread or process can be genuinely pending here,
     /// so the limit is a hang detector rather than a budget the happy path spends.
-    fn wait_for_flags(inotify: &mut Inotify, watches: &WatchSet) -> (bool, bool, bool) {
+    fn wait_for_flags(watcher: &mut DirWatcher, watches: &WatchSet) -> (bool, bool, bool) {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let flags = drain_flags(inotify, watches);
+            let flags = drain_flags(watcher, watches);
             if flags.0 || flags.1 || flags.2 || Instant::now() >= deadline {
                 return flags;
             }
@@ -543,23 +508,23 @@ mod tests {
         let root = unique_temp_dir();
         fs::create_dir_all(&root).unwrap();
         let scripts = root.join("missing").join("lua");
-        let mut inotify = Inotify::init().unwrap();
+        let mut watcher = DirWatcher::new().unwrap();
         let mut watches = WatchSet::default();
 
-        refresh_script_watches_for_paths(&mut inotify, &mut watches, [scripts.clone()]);
+        refresh_script_watches_for_paths(&mut watcher, &mut watches, [scripts.clone()]);
         fs::create_dir_all(&scripts).unwrap();
 
-        let (_, lua_changed, script_dirs_changed) = wait_for_flags(&mut inotify, &watches);
+        let (_, lua_changed, script_dirs_changed) = wait_for_flags(&mut watcher, &watches);
         assert!(!lua_changed);
         assert!(script_dirs_changed);
 
-        refresh_script_watches_for_paths(&mut inotify, &mut watches, [scripts.clone()]);
+        refresh_script_watches_for_paths(&mut watcher, &mut watches, [scripts.clone()]);
         fs::write(scripts.join("736260.lua"), "addappid(736260)\n").unwrap();
 
-        let (_, lua_changed, _) = wait_for_flags(&mut inotify, &watches);
+        let (_, lua_changed, _) = wait_for_flags(&mut watcher, &watches);
         assert!(lua_changed);
 
-        drop(inotify);
+        drop(watcher);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -571,9 +536,9 @@ mod tests {
         let contents = "[runtime]\ndiagnostics = true\n";
         fs::write(&path, contents).unwrap();
 
-        let mut inotify = Inotify::init().unwrap();
+        let mut watcher = DirWatcher::new().unwrap();
         let mut watches = WatchSet::default();
-        register_config_watch(&mut inotify, &mut watches, &path);
+        register_config_watch(&mut watcher, &mut watches, &path);
 
         let mut rebuilds = 0;
         assert!(reload_config(&path, |config| {
@@ -584,12 +549,12 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), contents);
 
         let (config_changed, lua_changed, script_dirs_changed) =
-            drain_flags(&mut inotify, &watches);
+            drain_flags(&mut watcher, &watches);
         assert!(!config_changed);
         assert!(!lua_changed);
         assert!(!script_dirs_changed);
 
-        drop(inotify);
+        drop(watcher);
         fs::remove_dir_all(root).unwrap();
     }
 }

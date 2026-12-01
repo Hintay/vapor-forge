@@ -10,12 +10,16 @@ use super::user_stats::{
     AchievementSnapshot, AchievementState, SnapshotLayout, SnapshotStatKind, StatState,
     WorkerShared,
 };
+use std::ffi::CStr;
 use vapor_forge_features::playtime::{PlaytimeGame, PlaytimeSnapshot};
 
-const TIER0_SONAME: &[u8] = b"libtier0_s.so\0";
-const CREATE_SIMPLE_THREAD: &[u8] = b"_ZN16SteamThreadTools18CreateSimpleThreadEPFjPvES0_Pjj\0";
-const RELEASE_THREAD_HANDLE: &[u8] = b"ReleaseThreadHandle\0";
-const THREAD_SET_DEBUG_NAME: &[u8] = b"ThreadSetDebugName\0";
+#[cfg(target_os = "linux")]
+const TIER0_SONAME: &CStr = c"libtier0_s.so";
+#[cfg(target_os = "macos")]
+const TIER0_SONAME: &CStr = c"libtier0_s.dylib";
+const CREATE_SIMPLE_THREAD: &CStr = c"_ZN16SteamThreadTools18CreateSimpleThreadEPFjPvES0_Pjj";
+const RELEASE_THREAD_HANDLE: &CStr = c"ReleaseThreadHandle";
+const THREAD_SET_DEBUG_NAME: &CStr = c"ThreadSetDebugName";
 const THREAD_NAME: &[u8] = b"vapor-user-stats\0";
 const MAX_ACHIEVEMENTS: u32 = 10_000;
 const MAX_STATS: u32 = 10_000;
@@ -113,7 +117,7 @@ struct SteamThreadContext {
 
 /// Run `entry` on a SteamThreadTools thread. `name` must be NUL-terminated.
 fn spawn_steam_thread(name: &'static [u8], entry: impl FnOnce() + Send + 'static) -> bool {
-    let Some(module) = LoadedModule::open(TIER0_SONAME) else {
+    let Some(module) = crate::platform::LoadedModule::open(TIER0_SONAME) else {
         return false;
     };
     // SAFETY: these are exported SteamThreadTools functions with the declared ABI.
@@ -775,35 +779,6 @@ impl SteamUserStatsSession {
 impl Drop for SteamUserStatsSession {
     fn drop(&mut self) {
         callback_notify::clear_session(self.captured.revision);
-    }
-}
-
-struct LoadedModule(*mut c_void);
-
-impl LoadedModule {
-    fn open(name: &'static [u8]) -> Option<Self> {
-        // SAFETY: LM_ID_BASE selects Steam's namespace and RTLD_NOLOAD only
-        // obtains a reference to an already-loaded module.
-        let module = unsafe {
-            libc::dlmopen(
-                libc::LM_ID_BASE,
-                name.as_ptr().cast(),
-                libc::RTLD_NOW | libc::RTLD_NOLOAD,
-            )
-        };
-        (!module.is_null()).then_some(Self(module))
-    }
-
-    fn symbol(&self, name: &'static [u8]) -> *mut c_void {
-        // SAFETY: self owns a live module reference and name is NUL-terminated.
-        unsafe { libc::dlsym(self.0, name.as_ptr().cast()) }
-    }
-}
-
-impl Drop for LoadedModule {
-    fn drop(&mut self) {
-        // SAFETY: self.0 is the handle acquired by dlmopen.
-        unsafe { libc::dlclose(self.0) };
     }
 }
 

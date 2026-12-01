@@ -436,7 +436,9 @@ impl<'de> serde::Deserialize<'de> for SteamIdSection {
     }
 }
 
-/// Native .so injection via LD_PRELOAD, applied at BuildSpawnEnvBlock time.
+/// Native library injection through the loader's preload variable (`.so`
+/// via LD_PRELOAD on Linux, `.dylib` via DYLD_INSERT_LIBRARIES on macOS),
+/// applied at BuildSpawnEnvBlock time.
 ///
 /// Each entry lists a library path plus optional app/flag filters, mirroring
 /// the AppAvatar rule shape. Rules are evaluated at SpawnProcess; matching paths
@@ -470,8 +472,10 @@ pub struct LibraryInjectSection {
 /// user32, which otherwise makes wine run that DllMain twice per thread attach
 /// and exit. It also keeps NtSuspendThread from stopping a thread while that
 /// thread holds Wine's PEB lock or loader lock, which deadlocks code that
-/// suspends every other thread and then opens files or loads modules. Both are
-/// only applied where asked for:
+/// suspends every other thread and then opens files or loads modules. Copied
+/// PEB loader heads are restored only when all three lists share the same
+/// module nodes; independent module views are preserved. Missing process-heap
+/// arrays are populated through RtlGetProcessHeaps. All fixes are opt-in:
 ///
 /// ```toml
 /// [library_inject.loader_fix]

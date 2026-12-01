@@ -47,6 +47,68 @@ pub(crate) fn resolve_adapter_implementation(
     check_ownership: Option<usize>,
     this_adjust: usize,
 ) -> Option<usize> {
+    if cfg!(target_arch = "aarch64") {
+        resolve_arm64_adapter_implementation(code, name, entry, check_ownership)
+    } else {
+        resolve_x86_adapter_implementation(code, name, entry, check_ownership, this_adjust)
+    }
+}
+
+/// arm64 adapters are bare `this`-adjusting thunks; each hook goes on the
+/// `CUser` implementation behind it, like the x86 hooks, after checking how
+/// that implementation uses its arguments.
+#[cfg(not(target_arch = "aarch64"))]
+fn resolve_arm64_adapter_implementation(
+    _code: &CodeRegion,
+    _name: &str,
+    _entry: usize,
+    _check_ownership: Option<usize>,
+) -> Option<usize> {
+    None
+}
+
+/// arm64 adapters are bare `this`-adjusting thunks; each hook goes on the
+/// `CUser` implementation behind it, like the x86 hooks, after checking how
+/// that implementation uses its arguments.
+#[cfg(target_arch = "aarch64")]
+fn resolve_arm64_adapter_implementation(
+    code: &CodeRegion,
+    name: &str,
+    entry: usize,
+    check_ownership: Option<usize>,
+) -> Option<usize> {
+    use vapor_forge_patterns::cuser_adapter::arm64;
+
+    if name == super::legacy_cdkey::REQUIRES_LEGACY_CDKEY_NAME {
+        return super::legacy_cdkey::resolve_implementation(code, entry);
+    }
+    if name == super::user::CUSER_GET_STEAM_ID_NAME {
+        return super::user::resolve_cuser_implementation(code, entry);
+    }
+    let offset = entry.checked_sub(code.base)?;
+    let implementation = match name {
+        TICKET_EXT_DATA_NAME => arm64::resolve_ticket_ext_data(code.bytes, offset),
+        UPDATE_TICKET_NAME => {
+            let check = check_ownership?.checked_sub(code.base)?;
+            arm64::resolve_update_ticket(code.bytes, offset, check)
+        }
+        IS_SUBSCRIBED_IN_TICKET_NAME => arm64::resolve_is_subscribed(code.bytes, offset),
+        super::eticket::GET_ENCRYPTED_NAME => {
+            arm64::resolve_get_encrypted_ticket(code.bytes, offset)
+        }
+        _ => None,
+    }?;
+    code.base.checked_add(implementation)
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn resolve_x86_adapter_implementation(
+    code: &CodeRegion,
+    name: &str,
+    entry: usize,
+    check_ownership: Option<usize>,
+    this_adjust: usize,
+) -> Option<usize> {
     if name == IS_SUBSCRIBED_IN_TICKET_NAME
         && !validate_is_subscribed_wrapper_abi(code, entry, this_adjust)
     {
@@ -81,6 +143,7 @@ pub(crate) fn resolve_adapter_implementation(
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn resolve_get_enc_implementation(
     code: &CodeRegion,
     entry: usize,
@@ -91,17 +154,20 @@ fn resolve_get_enc_implementation(
     validate_get_enc(code.bytes, offset).then_some(target)
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 /// Little-endian `this_adjust`, as the immediate of a `sub`.
 fn adjust_imm(this_adjust: usize) -> [u8; 4] {
     (this_adjust as u32).to_le_bytes()
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 /// Little-endian `-this_adjust`, as the displacement of a `lea`.
 #[cfg(target_pointer_width = "64")]
 fn adjust_disp(this_adjust: usize) -> [u8; 4] {
     (this_adjust as u32).wrapping_neg().to_le_bytes()
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 /// `sub eax, this_adjust` (x86) or `lea rdi, [r12/rbx - this_adjust]`
 /// (x86_64): the adapter rewriting the IClientUser pointer into `CUser`.
 fn this_adjustments(this_adjust: usize) -> Vec<Vec<u8>> {
@@ -119,6 +185,7 @@ fn this_adjustments(this_adjust: usize) -> Vec<Vec<u8>> {
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn has_this_adjustment(bytes: &[u8], this_adjust: usize) -> bool {
     this_adjustments(this_adjust)
         .iter()
@@ -132,6 +199,7 @@ fn get_enc_thunk_target(code: &CodeRegion, entry: usize, this_adjust: usize) -> 
     relative_tail_jump_after(code, entry, &adjust_this)
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[cfg(target_pointer_width = "64")]
 fn get_enc_thunk_target(code: &CodeRegion, entry: usize, this_adjust: usize) -> Option<usize> {
     // sub rdi, this_adjust
@@ -139,6 +207,7 @@ fn get_enc_thunk_target(code: &CodeRegion, entry: usize, this_adjust: usize) -> 
     relative_tail_jump_after(code, entry, &adjust_this)
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn relative_tail_jump_after(code: &CodeRegion, entry: usize, prefix: &[u8]) -> Option<usize> {
     let offset = entry.checked_sub(code.base)?;
     let jump = offset.checked_add(prefix.len())?;
@@ -177,6 +246,7 @@ fn validate_is_subscribed_wrapper_abi(code: &CodeRegion, entry: usize, this_adju
             .any(|window| window[0..3] == [0x8d, 0x44, 0x24])
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[cfg(target_pointer_width = "64")]
 fn validate_is_subscribed_wrapper_abi(code: &CodeRegion, entry: usize, this_adjust: usize) -> bool {
     use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
@@ -232,6 +302,7 @@ fn validate_is_subscribed_wrapper_abi(code: &CodeRegion, entry: usize, this_adju
     forwards_app_id && constructs_game_id && adjusts_this
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 pub(crate) fn validate_direct_adapter_entry(
     code: &CodeRegion,
     name: &str,
@@ -255,6 +326,7 @@ pub(crate) fn validate_direct_adapter_entry(
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn ticket_ext_semantics_are_reachable(
     code: &CodeRegion,
     target: usize,
@@ -329,6 +401,7 @@ fn ticket_ext_semantics_are_reachable(
         && register_self_tests >= 2
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn reachable_instruction_offsets(bytes: &[u8], ip: usize) -> std::collections::HashSet<usize> {
     use iced_x86::{Decoder, DecoderOptions, FlowControl};
 
@@ -378,6 +451,7 @@ fn reachable_instruction_offsets(bytes: &[u8], ip: usize) -> std::collections::H
     reachable
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn direct_branch_targets(code: &CodeRegion, entry: usize, max_len: usize) -> Vec<usize> {
     use iced_x86::{Decoder, DecoderOptions, FlowControl};
 
@@ -421,6 +495,7 @@ fn direct_branch_targets(code: &CodeRegion, entry: usize, max_len: usize) -> Vec
     targets
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn validate_ticket_ext_data(code: &[u8], offset: usize, this_adjust: usize) -> bool {
     let window = if cfg!(target_pointer_width = "64") {
         0x100
@@ -455,6 +530,7 @@ fn validate_update_ticket(
         && has_relative_call_to(code, offset, bytes.len(), check_ownership)
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[cfg(target_pointer_width = "64")]
 fn validate_update_ticket(
     code: &[u8],
@@ -489,6 +565,7 @@ fn validate_is_subscribed(code: &[u8], offset: usize) -> bool {
         && !has_seq(bytes, &[0x89, 0x81, 0x84, 0x18, 0x00, 0x00])
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[cfg(target_pointer_width = "64")]
 fn validate_is_subscribed(code: &[u8], offset: usize) -> bool {
     let Some(bytes) = bounded_tail(code, offset, 0x140) else {
@@ -523,6 +600,7 @@ fn validate_get_enc(code: &[u8], offset: usize) -> bool {
         })
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[cfg(target_pointer_width = "64")]
 fn validate_get_enc(code: &[u8], offset: usize) -> bool {
     let Some(bytes) = bounded_tail(code, offset, 0x160) else {
@@ -545,6 +623,7 @@ fn validate_get_enc(code: &[u8], offset: usize) -> bool {
         })
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 /// The encrypted-ticket map's root and storage reads, `distance` apart. Builds
 /// move the map inside `CUser` (x86 0x4814, 0x4950, 0x49b0; x86_64 0x6140,
 /// 0x62d0, 0x6370 so far) but keep that distance, so each root read found in
@@ -577,6 +656,7 @@ fn ticket_map_reads(
         .collect()
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn ordered_reachable_sequences(bytes: &[u8], ip: usize, needles: &[&[u8]]) -> bool {
     let reachable = reachable_instruction_offsets(bytes, ip);
     let mut cursor = 0usize;
@@ -596,20 +676,24 @@ fn ordered_reachable_sequences(bytes: &[u8], ip: usize, needles: &[&[u8]]) -> bo
     true
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn bounded_tail(code: &[u8], offset: usize, len: usize) -> Option<&[u8]> {
     code.get(offset..code.len().min(offset.saturating_add(len)))
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn has_seq(bytes: &[u8], needle: &[u8]) -> bool {
     bytes.windows(needle.len()).any(|window| window == needle)
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn has_call_after_mode4_push(bytes: &[u8]) -> bool {
     bytes.windows(2).enumerate().any(|(index, window)| {
         window == [0x6a, 0x04] && bytes[index + 2..bytes.len().min(index + 0x30)].contains(&0xe8)
     })
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn has_relative_call_to(
     code: &[u8],
     function_offset: usize,
@@ -853,14 +937,16 @@ unsafe { copy_ticket_to_buffer(
     0
 }
 
-/// Extract the SteamID embedded in a raw ownership ticket, using the
-/// standard `TICKET_STEAMID_OFFSET` (byte 8, little-endian u64). Returns
-/// `None` if the ticket is too small to contain a SteamID field.
+/// Extract the individual SteamID embedded in a raw ownership ticket, using
+/// the standard `TICKET_STEAMID_OFFSET` (byte 8, little-endian u64). Returns
+/// `None` if the ticket is too short or does not hold a valid individual
+/// SteamID64.
 pub(crate) fn extract_steamid_from_ticket(ticket: &[u8]) -> Option<u64> {
     const STEAMID_OFFSET: usize = 8;
     let end = STEAMID_OFFSET.checked_add(8)?;
     let bytes: [u8; 8] = ticket.get(STEAMID_OFFSET..end)?.try_into().ok()?;
-    Some(u64::from_le_bytes(bytes))
+    let steam_id = u64::from_le_bytes(bytes);
+    vapor_forge_features::identity::is_valid_individual_steam_id(steam_id).then_some(steam_id)
 }
 
 pub(crate) struct TicketLayout {
@@ -1270,11 +1356,30 @@ mod tests {
     fn cached_layout_rejects_invalid_header() {
         assert!(cached_ticket_layout(&vec![0xAA; 256]).is_none());
     }
+
+    #[test]
+    fn extract_steamid_accepts_individual_and_rejects_invalid_values() {
+        assert_eq!(super::extract_steamid_from_ticket(&[0u8; 15]), None);
+
+        let mut ticket = vec![0u8; 32];
+        assert_eq!(super::extract_steamid_from_ticket(&ticket), None);
+
+        // Clan account type in the public universe.
+        ticket[8..16].copy_from_slice(&103582791429521412u64.to_le_bytes());
+        assert_eq!(super::extract_steamid_from_ticket(&ticket), None);
+
+        let individual = 76561197960285355u64;
+        ticket[8..16].copy_from_slice(&individual.to_le_bytes());
+        assert_eq!(
+            super::extract_steamid_from_ticket(&ticket),
+            Some(individual)
+        );
+    }
 }
 
 #[cfg(test)]
 mod eticket_lowering_tests {
-    use super::{resolve_adapter_implementation, validate_get_enc};
+    use super::{resolve_x86_adapter_implementation, validate_get_enc};
     use crate::pattern_resolver::CodeRegion;
 
     const BASE: usize = 0x10_0000;
@@ -1326,8 +1431,8 @@ mod eticket_lowering_tests {
     #[cfg(target_pointer_width = "64")]
     mod x64 {
         use super::{
-            body, call_region, get_thunk_region, resolve_adapter_implementation, validate_get_enc,
-            BASE, IMPL_OFFSET,
+            body, call_region, get_thunk_region, resolve_x86_adapter_implementation,
+            validate_get_enc, BASE, IMPL_OFFSET,
         };
 
         const NODE_STRIDE: &[u8] = &[0x48, 0x8d, 0x14, 0x52, 0x48, 0xc1, 0xe2, 0x05];
@@ -1406,7 +1511,7 @@ mod eticket_lowering_tests {
             let implementation = public_get_body();
             let code = get_thunk_region(GET_THUNK_ADJUST, &implementation);
             assert_eq!(
-                resolve_adapter_implementation(
+                resolve_x86_adapter_implementation(
                     &code,
                     super::super::super::eticket::GET_ENCRYPTED_NAME,
                     BASE,
@@ -1416,7 +1521,7 @@ mod eticket_lowering_tests {
                 Some(BASE + IMPL_OFFSET)
             );
             assert_eq!(
-                resolve_adapter_implementation(
+                resolve_x86_adapter_implementation(
                     &code,
                     super::super::super::eticket::GET_ENCRYPTED_NAME,
                     BASE + 0x20,
@@ -1428,7 +1533,7 @@ mod eticket_lowering_tests {
 
             let call = call_region(&implementation);
             assert_eq!(
-                resolve_adapter_implementation(
+                resolve_x86_adapter_implementation(
                     &call,
                     super::super::super::eticket::GET_ENCRYPTED_NAME,
                     BASE,
@@ -1447,7 +1552,7 @@ mod eticket_lowering_tests {
             let code =
                 get_thunk_region(&[0x48, 0x81, 0xef, 0x88, 0x1f, 0x00, 0x00], &implementation);
             let resolve = |this_adjust| {
-                resolve_adapter_implementation(
+                resolve_x86_adapter_implementation(
                     &code,
                     super::super::super::eticket::GET_ENCRYPTED_NAME,
                     BASE,
@@ -1463,8 +1568,8 @@ mod eticket_lowering_tests {
     #[cfg(target_pointer_width = "32")]
     mod x86 {
         use super::{
-            body, call_region, get_thunk_region, resolve_adapter_implementation, validate_get_enc,
-            BASE, IMPL_OFFSET,
+            body, call_region, get_thunk_region, resolve_x86_adapter_implementation,
+            validate_get_enc, BASE, IMPL_OFFSET,
         };
 
         const NODE_STRIDE: &[u8] = &[0x6b, 0xd2, 0x44];
@@ -1542,7 +1647,7 @@ mod eticket_lowering_tests {
             let implementation = public_get_body();
             let code = get_thunk_region(GET_THUNK_ADJUST, &implementation);
             assert_eq!(
-                resolve_adapter_implementation(
+                resolve_x86_adapter_implementation(
                     &code,
                     super::super::super::eticket::GET_ENCRYPTED_NAME,
                     BASE,
@@ -1552,7 +1657,7 @@ mod eticket_lowering_tests {
                 Some(BASE + IMPL_OFFSET)
             );
             assert_eq!(
-                resolve_adapter_implementation(
+                resolve_x86_adapter_implementation(
                     &code,
                     super::super::super::eticket::GET_ENCRYPTED_NAME,
                     BASE + 0x20,
@@ -1564,7 +1669,7 @@ mod eticket_lowering_tests {
 
             let call = call_region(&implementation);
             assert_eq!(
-                resolve_adapter_implementation(
+                resolve_x86_adapter_implementation(
                     &call,
                     super::super::super::eticket::GET_ENCRYPTED_NAME,
                     BASE,
@@ -1585,7 +1690,7 @@ mod eticket_lowering_tests {
                 &implementation,
             );
             let resolve = |this_adjust| {
-                resolve_adapter_implementation(
+                resolve_x86_adapter_implementation(
                     &code,
                     super::super::super::eticket::GET_ENCRYPTED_NAME,
                     BASE,

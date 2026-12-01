@@ -67,19 +67,29 @@ pub(crate) unsafe extern "C" fn hk_requires_legacy_cdkey(
 /// covers Steam's direct internal callers.
 pub(crate) fn resolve_implementation(code: &CodeRegion, entry: usize) -> Option<usize> {
     let offset = entry.checked_sub(code.base)?;
+    #[cfg(target_arch = "aarch64")]
+    let implementation =
+        vapor_forge_patterns::cuser_adapter::arm64::resolve_requires_legacy_cdkey_implementation(
+            code.bytes, offset,
+        )?;
+    #[cfg(not(target_arch = "aarch64"))]
+    let implementation = resolve_x86_implementation(code, offset)?;
+    code.base.checked_add(implementation)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn resolve_x86_implementation(code: &CodeRegion, offset: usize) -> Option<usize> {
     let bitness = if cfg!(target_pointer_width = "64") {
         64
     } else {
         32
     };
-    let implementation =
-        vapor_forge_patterns::cuser_adapter::resolve_requires_legacy_cdkey_implementation(
-            code.bytes,
-            code.base as u64,
-            offset,
-            bitness,
-        )?;
-    code.base.checked_add(implementation)
+    vapor_forge_patterns::cuser_adapter::resolve_requires_legacy_cdkey_implementation(
+        code.bytes,
+        code.base as u64,
+        offset,
+        bitness,
+    )
 }
 
 #[cfg(test)]
@@ -91,7 +101,12 @@ mod tests {
 
     const BASE: usize = 0x10_0000;
 
-    #[cfg(target_pointer_width = "64")]
+    #[cfg(target_arch = "aarch64")]
+    const IMPLEMENTATION: &[u8] = &[
+        0x5f, 0x00, 0x00, 0x39, // strb wzr, [x2]
+        0xc0, 0x03, 0x5f, 0xd6, // ret
+    ];
+    #[cfg(all(target_pointer_width = "64", not(target_arch = "aarch64")))]
     const IMPLEMENTATION: &[u8] = &[
         0x41, 0x55, // push r13
         0x49, 0x89, 0xd4, // mov r12, rdx

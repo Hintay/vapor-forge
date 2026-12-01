@@ -43,7 +43,7 @@ impl IpcServer {
         }
 
         // Set directory permissions to 0700.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::unix::fs::PermissionsExt;
             if let Err(error) =
@@ -69,7 +69,7 @@ impl IpcServer {
                 return None;
             }
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::unix::fs::PermissionsExt;
             if let Err(error) =

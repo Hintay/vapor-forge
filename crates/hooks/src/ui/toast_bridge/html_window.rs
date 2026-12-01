@@ -85,9 +85,22 @@ fn resolve_html_window_vtable(maps: &[MapsEntry]) -> Option<usize> {
     Some(vtable)
 }
 
+/// Values a type_info's name pointer may hold for the name at `name_addr`.
+/// Apple arm64 sets the top bit when the name is not unique across images.
+fn type_name_pointers(name_addr: usize) -> Vec<usize> {
+    let mut values = vec![name_addr];
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        values.push(name_addr | 1 << (usize::BITS - 1));
+    }
+    values
+}
+
 fn find_primary_vtable_for_name(name_addr: usize, maps: &[MapsEntry]) -> Option<(usize, usize)> {
     let word = std::mem::size_of::<usize>();
-    for hit in find_readable_ptrs(name_addr, maps) {
+    let hits = type_name_pointers(name_addr)
+        .into_iter()
+        .flat_map(|value| find_readable_ptrs(value, maps));
+    for hit in hits {
         let Some(typeinfo) = hit.checked_sub(word) else {
             continue;
         };
@@ -130,12 +143,17 @@ fn find_primary_vtable(typeinfo: usize, maps: &[MapsEntry]) -> Option<usize> {
     None
 }
 
+fn is_steamui(entry: &MapsEntry) -> bool {
+    entry
+        .path
+        .strip_suffix(vapor_forge_memory::STEAMUI_MODULE)
+        .is_some_and(|directory| directory.ends_with('/'))
+}
+
 fn find_steamui_bytes(needle: &[u8], maps: &[MapsEntry]) -> Option<usize> {
     maps.iter()
         .filter(|entry| {
-            entry.path.ends_with("/steamui.so")
-                && entry.perms.starts_with('r')
-                && entry.end >= entry.start
+            is_steamui(entry) && entry.perms.starts_with('r') && entry.end >= entry.start
         })
         .find_map(|entry| find_bytes_in_range(entry.start, entry.end, needle))
 }
@@ -143,34 +161,33 @@ fn find_steamui_bytes(needle: &[u8], maps: &[MapsEntry]) -> Option<usize> {
 fn find_readable_ptrs(value: usize, maps: &[MapsEntry]) -> Vec<usize> {
     let mut out = Vec::new();
     for entry in maps.iter().filter(|entry| {
-        entry.path.ends_with("/steamui.so")
-            && entry.perms.starts_with('r')
-            && entry.end > entry.start
+        is_steamui(entry) && entry.perms.starts_with('r') && entry.end > entry.start
     }) {
         find_ptrs_in_entry(value, entry, &mut out);
     }
     out
 }
 
+/// Bytes read per step while scanning a mapping, so the scan never holds a
+/// copy of a whole image.
+const SCAN_CHUNK: usize = 1 << 20;
+
 fn find_ptrs_in_entry(value: usize, entry: &MapsEntry, out: &mut Vec<usize>) {
-    let len = entry.end.saturating_sub(entry.start);
-    if len < std::mem::size_of::<usize>() {
-        return;
-    }
-
-    let mut bytes = vec![0u8; len];
-    if !read_process_bytes(entry.start, &mut bytes) {
-        return;
-    }
-
     let word = std::mem::size_of::<usize>();
-    let first = align_up(entry.start, word) - entry.start;
-    let mut offset = first;
-    while offset.saturating_add(word) <= bytes.len() {
-        if read_usize_from_bytes(&bytes[offset..offset + word]) == value {
-            out.push(entry.start + offset);
+    let mut chunk = vec![0u8; SCAN_CHUNK];
+    let mut address = align_up(entry.start, word);
+    while address.saturating_add(word) <= entry.end {
+        let len = SCAN_CHUNK.min(entry.end - address) / word * word;
+        let bytes = &mut chunk[..len];
+        if !read_process_bytes(address, bytes) {
+            return;
         }
-        offset = offset.saturating_add(word);
+        for (index, candidate) in bytes.chunks_exact(word).enumerate() {
+            if read_usize_from_bytes(candidate) == value {
+                out.push(address + index * word);
+            }
+        }
+        address += len;
     }
 }
 
@@ -178,15 +195,26 @@ fn find_bytes_in_range(start: usize, end: usize, needle: &[u8]) -> Option<usize>
     if needle.is_empty() || end.saturating_sub(start) < needle.len() {
         return None;
     }
-    let len = end - start;
-    let mut haystack = vec![0u8; len];
-    if !read_process_bytes(start, &mut haystack) {
-        return None;
+    // Consecutive chunks overlap by one byte less than the needle, so a match
+    // straddling a boundary is still found.
+    let step = SCAN_CHUNK - (needle.len() - 1);
+    let mut chunk = vec![0u8; SCAN_CHUNK];
+    let mut address = start;
+    while address.saturating_add(needle.len()) <= end {
+        let len = SCAN_CHUNK.min(end - address);
+        let haystack = &mut chunk[..len];
+        if !read_process_bytes(address, haystack) {
+            return None;
+        }
+        if let Some(offset) = haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+        {
+            return Some(address + offset);
+        }
+        address += step;
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|offset| start + offset)
+    None
 }
 
 fn read_usize(addr: usize, maps: &[MapsEntry]) -> Option<usize> {
@@ -218,31 +246,7 @@ fn read_usize_from_bytes(bytes: &[u8]) -> usize {
 }
 
 fn read_process_bytes(addr: usize, out: &mut [u8]) -> bool {
-    if out.is_empty() {
-        return true;
-    }
-
-    let local = libc::iovec {
-        iov_base: out.as_mut_ptr().cast(),
-        iov_len: out.len(),
-    };
-    let remote = libc::iovec {
-        iov_base: addr as *mut c_void,
-        iov_len: out.len(),
-    };
-    // SAFETY: process_vm_readv copies from this process into an owned buffer.
-    // Invalid or stale remote mappings report an error instead of trapping here.
-    let read = unsafe {
-        libc::process_vm_readv(
-            libc::getpid(),
-            &local,
-            1,
-            &remote as *const libc::iovec,
-            1,
-            0,
-        )
-    };
-    read == out.len() as isize
+    out.is_empty() || crate::platform::read_memory(addr, out) == out.len()
 }
 
 fn is_readable_addr(addr: usize, maps: &[MapsEntry]) -> bool {
@@ -261,18 +265,25 @@ fn is_executable_addr(addr: usize, maps: &[MapsEntry]) -> bool {
 }
 
 fn read_maps() -> Option<Vec<MapsEntry>> {
-    let text = std::fs::read_to_string("/proc/self/maps").ok()?;
+    let text = vapor_forge_memory::read_self_maps().ok()?;
     Some(text.lines().filter_map(parse_maps_line).collect())
 }
 
+/// The path is the rest of the line, so a directory with spaces survives.
 fn parse_maps_line(line: &str) -> Option<MapsEntry> {
-    let mut parts = line.split_whitespace();
-    let range = parts.next()?;
-    let perms = parts.next()?.to_owned();
-    parts.next()?;
-    parts.next()?;
-    parts.next()?;
-    let path = parts.next().unwrap_or("").to_owned();
+    let mut rest = line.trim_start();
+    let mut field = || {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let (value, tail) = rest.split_at(end);
+        rest = tail.trim_start();
+        Some(value).filter(|value| !value.is_empty())
+    };
+    let range = field()?;
+    let perms = field()?.to_owned();
+    field()?;
+    field()?;
+    field()?;
+    let path = rest.trim_end().to_owned();
     let mut bounds = range.splitn(2, '-');
     let start = usize::from_str_radix(bounds.next()?, 16).ok()?;
     let end = usize::from_str_radix(bounds.next()?, 16).ok()?;
@@ -300,6 +311,9 @@ mod tests {
         assert_eq!(entry.end, 0x2000);
         assert_eq!(entry.perms, "rw-p");
         assert_eq!(entry.path, "/tmp/steamui.so");
+        let line = "1000-2000 r-xp 00000000 00:00 0 /Users/u/Application Support/steamui.dylib";
+        let entry = parse_maps_line(line).expect("entry");
+        assert_eq!(entry.path, "/Users/u/Application Support/steamui.dylib");
     }
 
     #[test]
@@ -315,13 +329,13 @@ mod tests {
                 start: base,
                 end,
                 perms: "r--p".to_owned(),
-                path: "/tmp/steamui.so".to_owned(),
+                path: format!("/tmp/{}", vapor_forge_memory::STEAMUI_MODULE),
             },
             MapsEntry {
                 start: executable.saturating_sub(0x10),
                 end: executable.saturating_add(0x10),
                 perms: "r-xp".to_owned(),
-                path: "/tmp/steamui.so".to_owned(),
+                path: format!("/tmp/{}", vapor_forge_memory::STEAMUI_MODULE),
             },
         ];
 
@@ -353,13 +367,13 @@ mod tests {
                 start: base,
                 end: base + std::mem::size_of_val(&*words),
                 perms: "r--p".to_owned(),
-                path: "/tmp/steamui.so".to_owned(),
+                path: format!("/tmp/{}", vapor_forge_memory::STEAMUI_MODULE),
             },
             MapsEntry {
                 start: executable,
                 end: executable.saturating_add(1),
                 perms: "r-xp".to_owned(),
-                path: "/tmp/steamui.so".to_owned(),
+                path: format!("/tmp/{}", vapor_forge_memory::STEAMUI_MODULE),
             },
         ];
 
@@ -381,13 +395,13 @@ mod tests {
                 start: vtable,
                 end: vtable + std::mem::size_of_val(&*methods),
                 perms: "r--p".to_owned(),
-                path: "/tmp/steamui.so".to_owned(),
+                path: format!("/tmp/{}", vapor_forge_memory::STEAMUI_MODULE),
             },
             MapsEntry {
                 start: executable,
                 end: executable.saturating_add(1),
                 perms: "r-xp".to_owned(),
-                path: "/tmp/steamui.so".to_owned(),
+                path: format!("/tmp/{}", vapor_forge_memory::STEAMUI_MODULE),
             },
         ];
 

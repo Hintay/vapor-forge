@@ -2,8 +2,10 @@
 //! resolved paths to the BuildSpawnEnvBlock hook.
 //!
 //! Two injection modes:
-//!   - Native .so: written as LD_PRELOAD
-//!   - Proton .dll: written as LD_AUDIT (64-bit helper) + VAPOR_FORGE_INJECT_DLL
+//!   - Native library (.so on Linux, .dylib on macOS): written as the loader's
+//!     preload variable (LD_PRELOAD, DYLD_INSERT_LIBRARIES)
+//!   - Proton .dll (Linux only): written as LD_AUDIT (64-bit helper) +
+//!     VAPOR_FORGE_INJECT_DLL
 //!
 //! The unsafe SetEnvString call lives in the hooks crate, not here.
 
@@ -15,7 +17,7 @@ use vapor_forge_config::{AppId, LibraryInjectEntry, LibraryInjectSection};
 
 /// Resolved injection for a single game launch.
 pub struct PendingInjection {
-    pub native_libs: Vec<String>,   // .so paths for LD_PRELOAD
+    pub native_libs: Vec<String>, // native library paths for the preload variable
     pub proton_dll: Option<String>, // .dll path for Proton helper
     /// Load the Proton helper with its loader fixes (see `LoaderFixSection`).
     pub loader_fix: bool,
@@ -47,7 +49,9 @@ pub fn section_is_active(section: &LibraryInjectSection) -> bool {
 
 /// Evaluate every rule of the section for an app launch.
 pub fn on_launch_section(app_id: AppId, section: &LibraryInjectSection, launch_opts: &str) {
-    let loader_fix = loader_fix_requested(section, app_id, launch_opts);
+    // The loader fix is applied by the Proton helper, which macOS has no use for.
+    let loader_fix =
+        !cfg!(target_os = "macos") && loader_fix_requested(section, app_id, launch_opts);
     evaluate(app_id, &section.libs, loader_fix, launch_opts);
 }
 
@@ -83,12 +87,14 @@ fn evaluate(app_id: AppId, libs: &[LibraryInjectEntry], loader_fix: bool, launch
         }
 
         if lib.path.ends_with(".dll") {
-            if proton_dll.is_none() {
+            if cfg!(target_os = "macos") {
+                debug!(path = %lib.path, "library_inject: no Proton on macOS, skipping DLL");
+            } else if proton_dll.is_none() {
                 proton_dll = Some(lib.path.clone());
             } else {
                 debug!(path = %lib.path, "library_inject: only one DLL per launch supported");
             }
-        } else if lib.path.ends_with(".so") || lib.path.contains(".so.") {
+        } else if is_native_library(&lib.path) {
             native_libs.push(lib.path.clone());
         } else {
             debug!(path = %lib.path, "library_inject: unrecognized extension, skipping");
@@ -120,7 +126,16 @@ fn evaluate(app_id: AppId, libs: &[LibraryInjectEntry], loader_fix: bool, launch
     }
 }
 
-/// Merge the native libraries into the `LD_PRELOAD` value Steam is about to
+/// A library the platform's loader can preload.
+fn is_native_library(path: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        path.ends_with(".dylib")
+    } else {
+        path.ends_with(".so") || path.contains(".so.")
+    }
+}
+
+/// Merge the native libraries into the preload value Steam is about to
 /// write for the child process.
 ///
 /// Steam composes that value from its own environment plus the overlay
@@ -182,6 +197,30 @@ mod tests {
         assert!(take_pending(app).is_none());
     }
 
+    /// A library the platform's loader preloads.
+    #[cfg(not(target_os = "macos"))]
+    const NATIVE: &str = "/opt/mylib.so";
+    #[cfg(target_os = "macos")]
+    const NATIVE: &str = "/opt/mylib.dylib";
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_keeps_dylibs_and_skips_linux_and_proton_entries() {
+        let app = AppId(999013);
+        let libs = vec![
+            entry("/opt/a.dylib", "", vec![], vec![]),
+            entry("/opt/b.so", "", vec![], vec![]),
+            entry("/opt/c.dll", "", vec![], vec![]),
+        ];
+        on_launch_app(app, &libs, "");
+        let p = take_pending(app).unwrap();
+        assert_eq!(p.native_libs, vec!["/opt/a.dylib".to_owned()]);
+        assert!(p.proton_dll.is_none());
+        let fix = AppId(999106);
+        on_launch_section(fix, &section(vec![fix.0], ""), "");
+        assert!(take_pending(fix).is_none());
+    }
+
     fn section(apps: Vec<u32>, flag: &str) -> LibraryInjectSection {
         section_with_exclude(apps, Vec::new(), flag)
     }
@@ -206,6 +245,7 @@ mod tests {
         assert!(take_pending(app).is_none());
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn loader_fix_app_list_sets_pending_without_libraries() {
         let app = AppId(999101);
@@ -218,6 +258,7 @@ mod tests {
         assert!(p.proton_dll.is_none());
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn loader_fix_flag_requires_the_launch_option() {
         let app = AppId(999102);
@@ -262,10 +303,10 @@ mod tests {
     #[test]
     fn unconditional_so_sets_pending() {
         let app = AppId(999002);
-        let libs = vec![entry("/opt/mylib.so", "", vec![], vec![])];
+        let libs = vec![entry(NATIVE, "", vec![], vec![])];
         on_launch_app(app, &libs, "");
         let p = take_pending(app).unwrap();
-        assert_eq!(p.native_libs, vec!["/opt/mylib.so".to_owned()]);
+        assert_eq!(p.native_libs, vec![NATIVE.to_owned()]);
         assert!(p.proton_dll.is_none());
         assert!(take_pending(app).is_none());
     }
@@ -274,7 +315,7 @@ mod tests {
     fn app_filter_restricts() {
         let app = AppId(999003);
         let other = AppId(999004);
-        let libs = vec![entry("/opt/mylib.so", "", vec![other.0], vec![])];
+        let libs = vec![entry(NATIVE, "", vec![other.0], vec![])];
         on_launch_app(app, &libs, "");
         assert!(take_pending(app).is_none());
     }
@@ -282,7 +323,7 @@ mod tests {
     #[test]
     fn exclude_wins_over_apps() {
         let app = AppId(999005);
-        let libs = vec![entry("/opt/mylib.so", "", vec![app.0], vec![app.0])];
+        let libs = vec![entry(NATIVE, "", vec![app.0], vec![app.0])];
         on_launch_app(app, &libs, "");
         assert!(take_pending(app).is_none());
     }
@@ -290,13 +331,13 @@ mod tests {
     #[test]
     fn flag_filter_requires_match() {
         let app = AppId(999006);
-        let libs = vec![entry("/opt/mylib.so", "-onlinefix", vec![], vec![])];
+        let libs = vec![entry(NATIVE, "-onlinefix", vec![], vec![])];
         on_launch_app(app, &libs, "");
         assert!(take_pending(app).is_none());
 
         on_launch_app(app, &libs, "-onlinefix");
         let p = take_pending(app).unwrap();
-        assert_eq!(p.native_libs, vec!["/opt/mylib.so".to_owned()]);
+        assert_eq!(p.native_libs, vec![NATIVE.to_owned()]);
     }
 
     #[test]
@@ -307,6 +348,7 @@ mod tests {
         assert!(take_pending(app).is_none());
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn versioned_so_paths_are_kept() {
         let app = AppId(999008);
@@ -316,6 +358,7 @@ mod tests {
         assert_eq!(p.native_libs, vec!["/opt/mylib.so.1.2".to_owned()]);
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn dll_path_sets_proton_dll() {
         let app = AppId(999011);
@@ -326,6 +369,7 @@ mod tests {
         assert_eq!(p.proton_dll.as_deref(), Some("/opt/mymod.dll"));
     }
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn mixed_so_and_dll() {
         let app = AppId(999012);
@@ -342,7 +386,7 @@ mod tests {
     #[test]
     fn has_pending_reflects_state() {
         let app = AppId(999010);
-        let libs = vec![entry("/opt/mylib.so", "", vec![], vec![])];
+        let libs = vec![entry(NATIVE, "", vec![], vec![])];
         on_launch_app(app, &libs, "");
         assert!(has_pending());
         take_pending(app);

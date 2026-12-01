@@ -21,7 +21,17 @@ const EVENT_CAPACITY: usize = 256;
 // the pending bit. A new account reuses stale-generation slots.
 const APP_EVENT_CAPACITY: usize = 64 * 1024;
 
+/// Linux reaches registration through a wrapper that loads the global engine.
+#[cfg(not(target_os = "macos"))]
 pub(crate) type RegisterInternalCallbackFn = unsafe extern "C" fn(*mut InternalCallback);
+/// macOS inlines that wrapper, so the hook sits on the engine method itself.
+#[cfg(target_os = "macos")]
+pub(crate) type RegisterInternalCallbackFn =
+    unsafe extern "C" fn(*mut c_void, *mut InternalCallback);
+
+/// The engine Steam registers its own handlers with, reused for ours.
+#[cfg(target_os = "macos")]
+static ENGINE: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) static mut REGISTER_INTERNAL_CALLBACK_DETOUR: Option<
     Detour<RegisterInternalCallbackFn>,
@@ -285,19 +295,65 @@ fn event_hash(event: &CallbackEvent, app_id: u32) -> usize {
 }
 
 /// Observe concrete Steam users while Steam registers its own handlers.
+#[cfg(not(target_os = "macos"))]
 pub(crate) unsafe extern "C" fn hk_register_internal_callback(handler: *mut InternalCallback) {
-    let observed = if handler.is_null() {
-        0
-    } else {
-        // SAFETY: Steam passed its live internal callback object to this ABI.
-        unsafe { (*handler).steam_user }
-    };
-
+    let observed = observed_user(handler);
     if let Some(original) = original_register() {
         // SAFETY: forwards the untouched handler to Steam's registration wrapper.
         unsafe { original(handler) };
     }
+    note_observed_user(observed);
+}
 
+/// Observe concrete Steam users while Steam registers its own handlers.
+#[cfg(target_os = "macos")]
+pub(crate) unsafe extern "C" fn hk_register_internal_callback(
+    engine: *mut c_void,
+    handler: *mut InternalCallback,
+) {
+    let observed = observed_user(handler);
+    if !engine.is_null() {
+        ENGINE.store(engine as usize, Ordering::Release);
+    }
+    if let Some(original) = original_register() {
+        // SAFETY: forwards the untouched engine and handler to Steam.
+        unsafe { original(engine, handler) };
+    }
+    note_observed_user(observed);
+}
+
+fn observed_user(handler: *mut InternalCallback) -> i32 {
+    if handler.is_null() {
+        0
+    } else {
+        // SAFETY: Steam passed its live internal callback object to this ABI.
+        unsafe { (*handler).steam_user }
+    }
+}
+
+/// Registers `handler` through the original function.
+///
+/// # Safety
+/// `handler` must stay pinned for the process lifetime.
+unsafe fn register(original: RegisterInternalCallbackFn, handler: *mut InternalCallback) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let engine = ENGINE.load(Ordering::Acquire);
+        if engine == 0 {
+            return false;
+        }
+        // SAFETY: the engine was observed in Steam's own registration call.
+        unsafe { original(engine as *mut c_void, handler) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: forwarded under the caller's pinning contract.
+    unsafe {
+        original(handler)
+    };
+    true
+}
+
+fn note_observed_user(observed: i32) {
     if crate::capability::is_ready(crate::capability::Capability::CallbackEvents) && observed != 0 {
         observe_user(observed);
     }
@@ -328,7 +384,9 @@ pub(super) fn register_observed_handlers() {
             // not moved and remains owned by `HANDLERS` for process lifetime.
             let raw = unsafe { Pin::as_mut(&mut handler).get_unchecked_mut() as *mut _ };
             // SAFETY: handler is pinned and remains owned below for process life.
-            unsafe { original(raw) };
+            if !unsafe { register(original, raw) } {
+                return;
+            }
             if handler.manager.is_null() {
                 continue;
             }
@@ -417,7 +475,8 @@ fn handlers() -> std::sync::MutexGuard<'static, Vec<Pin<Box<InternalCallback>>>>
 fn original_register() -> Option<RegisterInternalCallbackFn> {
     // SAFETY: installation writes the detour before enabling the hook.
     let detour = unsafe { &*std::ptr::addr_of!(REGISTER_INTERNAL_CALLBACK_DETOUR) }.as_ref()?;
-    // SAFETY: the trampoline has the validated one-argument wrapper ABI.
+    // SAFETY: the trampoline has the validated registration ABI for this
+    // platform.
     Some(unsafe {
         std::mem::transmute::<*const (), RegisterInternalCallbackFn>(
             detour.trampoline() as *const ()

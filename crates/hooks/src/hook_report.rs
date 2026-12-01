@@ -2,7 +2,7 @@
 
 use std::sync::Mutex;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tracing::{debug, info};
 
 pub(crate) struct HookResult {
@@ -70,7 +70,21 @@ pub(crate) fn clear_stored_results() {
 // Logging helpers
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "linux")]
+/// The ELF build ID, read from the file's headers and notes.
+#[cfg(not(target_os = "macos"))]
+fn module_build_id(_module_name: &str, path: &str) -> Option<String> {
+    vapor_forge_memory::elf_build_id(path).ok().flatten()
+}
+
+/// The Mach-O `LC_UUID` of the loaded image, read from its mapped header
+/// instead of the file.
+#[cfg(target_os = "macos")]
+fn module_build_id(module_name: &str, _path: &str) -> Option<String> {
+    let uuid = vapor_forge_memory::loaded_image_text(module_name)?.uuid?;
+    Some(uuid.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn log_drift_summary(module_name: &str, hook_results: &[HookResult]) {
     let entries = match vapor_forge_memory::find_proc_self_maps_targets(
         crate::client::install::MAX_TARGET_MAPPINGS,
@@ -82,12 +96,7 @@ pub(crate) fn log_drift_summary(module_name: &str, hook_results: &[HookResult]) 
         .iter()
         .find(|e| e.path.ends_with(&format!("/{module_name}")))
     {
-        let build_id = vapor_forge_memory::summarize_elf_file(
-            &entry.path,
-            vapor_forge_memory::ElfMetadataLimits::default(),
-        )
-        .ok()
-        .and_then(|m| m.build_id);
+        let build_id = module_build_id(module_name, &entry.path);
         info!(
             module = module_name,
             build_id = build_id.as_deref().unwrap_or("unknown"),
@@ -115,7 +124,7 @@ pub(crate) fn log_drift_summary(module_name: &str, hook_results: &[HookResult]) 
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn log_hook_details(module_name: &str, hook_results: &[HookResult]) {
     for r in hook_results {
         debug!(

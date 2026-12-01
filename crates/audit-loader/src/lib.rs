@@ -1,15 +1,20 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use once_cell::sync::Lazy;
 #[cfg(target_os = "linux")]
-use vapor_forge_core::{Lifecycle, SteamModuleState};
+use vapor_forge_core::Lifecycle;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use vapor_forge_core::SteamModuleState;
 
 #[cfg(target_os = "linux")]
 static LIFECYCLE: Lazy<Lifecycle> = Lazy::new(Lifecycle::new);
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 static STEAM_MODULES: Lazy<SteamModuleState> = Lazy::new(SteamModuleState::new);
+
+#[cfg(target_os = "macos")]
+mod macos_dyld;
 
 #[cfg(target_os = "linux")]
 mod linux_audit {
@@ -239,7 +244,7 @@ mod linux_audit {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod host_stub {
     #[allow(dead_code)]
     pub fn audit_loader_host_stub() {}

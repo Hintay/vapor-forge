@@ -279,42 +279,20 @@ pub(super) fn epoch() -> u32 {
 #[inline]
 pub(super) fn notify() {
     WAKE_EPOCH.fetch_add(1, Ordering::Release);
-    futex_wake();
+    crate::platform::wake_one(&WAKE_EPOCH);
 }
 
 pub(super) fn wait(observed: u32) {
     if epoch() != observed {
         return;
     }
-    // SAFETY: Linux futex reads this process-lifetime aligned AtomicU32.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            std::ptr::addr_of!(WAKE_EPOCH).cast::<u32>(),
-            libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
-            observed,
-            std::ptr::null::<libc::timespec>(),
-        );
-    }
+    crate::platform::wait_on(&WAKE_EPOCH, observed);
 }
 
 fn api_calls() -> MutexGuard<'static, ApiCallState> {
     API_CALLS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-#[inline]
-fn futex_wake() {
-    // SAFETY: waking a process-lifetime futex with no waiter is allowed.
-    unsafe {
-        libc::syscall(
-            libc::SYS_futex,
-            std::ptr::addr_of!(WAKE_EPOCH).cast::<u32>(),
-            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
-            1,
-        );
-    }
 }
 
 unsafe fn prepare_registered_api_result(

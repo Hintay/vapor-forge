@@ -45,7 +45,28 @@ struct HttpLayout {
 
 static HTTP_LAYOUT: std::sync::OnceLock<HttpLayout> = std::sync::OnceLock::new();
 
-#[cfg(target_pointer_width = "64")]
+/// The request handle's request and response pointers move between macOS
+/// builds, so the consumers that read them report their offsets too.
+#[cfg(target_arch = "aarch64")]
+fn decode_layout(code: &[u8]) -> Result<HttpLayout, &'static str> {
+    let (request, job) = vapor_forge_patterns::http::arm64::decode_request64(code)?;
+    info!(?request, ?job, "cloud-http: decoded request layout");
+    Ok(HttpLayout {
+        request_host: request.host,
+        request_path: request.path,
+        request_body_data: request.body_data,
+        request_body_size: request.body_size,
+        request_download_handler: request.download_handler,
+        job_complete: 0x22,
+        job_success: 0x23,
+        job_request: job.request,
+        job_response: job.response,
+        response_status: 0x0c,
+        download_body_vtable: 0x38,
+    })
+}
+
+#[cfg(all(target_pointer_width = "64", not(target_arch = "aarch64")))]
 fn decode_layout(code: &[u8]) -> Result<HttpLayout, &'static str> {
     let request = vapor_forge_patterns::http::decode_request64(code)?;
     info!(?request, "cloud-http: decoded request layout");
@@ -552,18 +573,11 @@ fn read_process_value<T: ProcessValue>(address: usize) -> Option<T> {
         return None;
     }
     let mut value = MaybeUninit::<T>::uninit();
-    let local = libc::iovec {
-        iov_base: value.as_mut_ptr().cast::<c_void>(),
-        iov_len: std::mem::size_of::<T>(),
+    // SAFETY: the storage is exactly size_of::<T>() bytes and only written.
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), std::mem::size_of::<T>())
     };
-    let remote = libc::iovec {
-        iov_base: address as *mut c_void,
-        iov_len: std::mem::size_of::<T>(),
-    };
-    // SAFETY: the local iovec points to writable MaybeUninit storage. The kernel
-    // validates the remote current-process address and reports failure/short read.
-    let read = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
-    if read != std::mem::size_of::<T>() as isize {
+    if crate::platform::read_memory(address, bytes) != bytes.len() {
         return None;
     }
     // SAFETY: an exact read initialized every byte of T and T: Copy.
@@ -582,19 +596,6 @@ fn read_process_bytes(address: usize, len: usize) -> Option<Vec<u8>> {
 }
 
 fn read_process_into(address: usize, destination: &mut [u8]) -> Option<usize> {
-    if address == 0 || destination.is_empty() {
-        return None;
-    }
-    let local = libc::iovec {
-        iov_base: destination.as_mut_ptr().cast::<c_void>(),
-        iov_len: destination.len(),
-    };
-    let remote = libc::iovec {
-        iov_base: address as *mut c_void,
-        iov_len: destination.len(),
-    };
-    // SAFETY: destination is writable for its full length; the kernel validates
-    // the remote range instead of letting Rust dereference it.
-    let read = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
-    (read > 0).then_some(read as usize)
+    let read = crate::platform::read_memory(address, destination);
+    (read > 0).then_some(read)
 }

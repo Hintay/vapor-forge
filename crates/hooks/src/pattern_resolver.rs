@@ -1,9 +1,13 @@
 use tracing::{debug, error, warn};
-use vapor_forge_patterns::registry::{FollowMode, PatternLookup, PatternVariantLookup};
+use vapor_forge_patterns::registry::PatternLookup;
+#[cfg(not(target_os = "macos"))]
+use vapor_forge_patterns::registry::{FollowMode, PatternVariantLookup};
+#[cfg(not(target_os = "macos"))]
 use vapor_forge_patterns::{
     find_prologue_upwards, follow_last_call_before_ret, follow_relative_call, Pattern,
 };
 
+#[cfg(not(target_os = "macos"))]
 const MAX_CALLSITE_MATCHES: usize = 256;
 
 pub(crate) struct CodeRegion {
@@ -39,6 +43,102 @@ pub(crate) fn validate_resolved_pattern(
     }
 }
 
+/// Function entries of each code region, by region base. Mach-O images carry
+/// them in `LC_FUNCTION_STARTS`; arm64 `entry` patterns resolve through them.
+#[cfg(target_os = "macos")]
+static FUNCTION_STARTS: std::sync::Mutex<Vec<(usize, &'static [usize])>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "macos")]
+pub(crate) fn register_function_starts(base: usize, starts: Vec<usize>) {
+    let mut table = FUNCTION_STARTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if table.iter().all(|(existing, _)| *existing != base) {
+        table.push((base, Vec::leak(starts)));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn function_starts(base: usize) -> &'static [usize] {
+    FUNCTION_STARTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(existing, _)| *existing == base)
+        .map_or(&[], |(_, starts)| starts)
+}
+
+/// The code region of a loaded image, by file name, from dyld.
+#[cfg(target_os = "macos")]
+pub(crate) fn loaded_image_code(name: &str) -> Option<CodeRegion> {
+    let text = vapor_forge_memory::loaded_image_text(name)?;
+    register_function_starts(text.base, text.function_starts);
+    // SAFETY: __TEXT of a loaded image stays mapped and readable while the
+    // image is loaded, and Steam never unloads its client libraries.
+    let bytes = unsafe { std::slice::from_raw_parts(text.base as *const u8, text.size) };
+    Some(CodeRegion {
+        base: text.base,
+        bytes,
+    })
+}
+
+/// Resolve through the shared scan pipeline, which knows arm64 encodings and
+/// Mach-O function starts; several matches are settled by the entry's
+/// semantic validator, as in the offline scan.
+#[cfg(target_os = "macos")]
+pub(crate) fn resolve_pattern_entry(
+    code: &CodeRegion,
+    name: &str,
+    entry: &PatternLookup<'_>,
+) -> Option<usize> {
+    use vapor_forge_patterns::scan::{resolve_entry_group_with, CodeArch, CodeView, PatternRef};
+
+    let lookups = entry.variants().collect::<Vec<_>>();
+    let variants = lookups
+        .iter()
+        .map(|variant| PatternRef {
+            name,
+            pattern: variant.pattern(),
+            follow: variant.follow(),
+            prologue: variant.prologue_bytes(),
+            callee_pattern: variant.callee_pattern(),
+            pic_entry: variant.pic_entry(),
+            steamrt_variant: false,
+            module: variant.module(),
+        })
+        .collect::<Vec<_>>();
+    let module = variants.first()?.module;
+    let view = CodeView {
+        bytes: code.bytes,
+        arch: CodeArch::CURRENT,
+        function_starts: function_starts(code.base).to_vec(),
+        file_offset: 0,
+        vaddr: code.base as u64,
+    };
+    let accept = |bytes: &[u8], name: &str, offset: usize| {
+        vapor_forge_patterns::validators::validator(module, CodeArch::CURRENT, name)
+            .is_some_and(|validate| validate(bytes, offset).is_some())
+    };
+    match resolve_entry_group_with(&view, &variants, Some(&accept)) {
+        Ok(result) => {
+            let addr = code.base + result.target_offset;
+            debug!(
+                hook = name,
+                addr = format_args!("0x{addr:x}"),
+                matches = result.match_count,
+                "pattern resolved"
+            );
+            Some(addr)
+        }
+        Err(error) => {
+            warn!(hook = name, %error, "pattern resolution failed");
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn resolve_pattern_entry(
     code: &CodeRegion,
     name: &str,
@@ -52,6 +152,7 @@ pub(crate) fn resolve_pattern_entry(
     None
 }
 
+#[cfg(not(target_os = "macos"))]
 fn resolve_pattern_variant(
     code: &CodeRegion,
     name: &str,
@@ -84,6 +185,7 @@ fn resolve_pattern_variant(
 }
 
 /// Resolve a body match, then walk back over the entry's register saves.
+#[cfg(not(target_os = "macos"))]
 fn resolve_entry_pushes(code: &CodeRegion, name: &str, pattern_str: &str) -> Option<usize> {
     let pattern = match Pattern::parse(pattern_str) {
         Ok(pattern) => pattern,
@@ -116,6 +218,7 @@ fn resolve_entry_pushes(code: &CodeRegion, name: &str, pattern_str: &str) -> Opt
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn resolve_callee(code: &CodeRegion, name: &str, pattern_str: &str, follow: bool) -> Option<usize> {
     let pattern = match Pattern::parse(pattern_str) {
         Ok(pattern) => pattern,
@@ -167,6 +270,7 @@ fn resolve_callee(code: &CodeRegion, name: &str, pattern_str: &str, follow: bool
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn resolve_prologue_upwards(
     code: &CodeRegion,
     name: &str,
@@ -206,6 +310,7 @@ fn resolve_prologue_upwards(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn resolve_follow_call(
     code: &CodeRegion,
     name: &str,
@@ -270,6 +375,7 @@ fn resolve_follow_call(
     None
 }
 
+#[cfg(not(target_os = "macos"))]
 fn find_pic_entry(code: &CodeRegion, prologue_addr: usize) -> Option<usize> {
     if !cfg!(target_pointer_width = "32") {
         return Some(prologue_addr);
@@ -297,6 +403,7 @@ fn find_pic_entry(code: &CodeRegion, prologue_addr: usize) -> Option<usize> {
     None
 }
 
+#[cfg(not(target_os = "macos"))]
 fn is_pic_preamble(code: &[u8], offset: usize, len: usize) -> bool {
     let Some(bytes) = code.get(offset..offset + len) else {
         return false;

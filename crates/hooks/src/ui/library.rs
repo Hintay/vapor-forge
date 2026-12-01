@@ -71,9 +71,14 @@ pub(crate) fn append_removed_appids(
     if removed.is_empty() {
         return;
     }
-    let Some(add_fn) = add_fn else {
-        error!("steamui: RepeatedField<uint32>::Add unavailable");
-        return;
+    let add_fn = if cfg!(target_arch = "aarch64") {
+        None
+    } else {
+        let Some(add_fn) = add_fn else {
+            error!("steamui: RepeatedField<uint32>::Add unavailable");
+            return;
+        };
+        Some(add_fn)
     };
 
     // Append removed app IDs to CAppOverview_Change.removed_appid so
@@ -96,14 +101,53 @@ pub(crate) fn append_removed_appids(
     };
     // SAFETY: Steam's RepeatedField<uint32> and its matching Reserve.
     unsafe { reserve_fn(field, needed) };
-    for &app_id in removed.iter() {
-        /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
-        unsafe { add_fn(field, &app_id) };
+    match add_fn {
+        Some(add_fn) => {
+            for &app_id in removed.iter() {
+                /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
+                unsafe { add_fn(field, &app_id) };
+            }
+        }
+        // SAFETY: Reserve grew the field to `needed` elements.
+        None => unsafe { append_reserved(field, size, removed) },
     }
     debug!(
         count = removed.len(),
         "steamui: BuildComplete appended removed_appid entries"
     );
+}
+
+/// Write `values` after the `size` elements of a `RepeatedField<uint32>`
+/// whose capacity was already reserved, as the inlined `Add` does:
+/// `{current_size: i32, total_size: i32, elements: *mut u32}`.
+///
+/// # Safety
+/// `field` must be a live `RepeatedField<uint32>` with capacity for
+/// `size + values.len()` elements.
+unsafe fn append_reserved(field: *mut c_void, size: i32, values: &[u32]) {
+    let field = field.cast::<u8>();
+    // SAFETY: the field header holds the sizes and the element pointer.
+    let (total, elements) = unsafe {
+        (
+            field.add(4).cast::<i32>().read(),
+            field.add(8).cast::<*mut u32>().read(),
+        )
+    };
+    let Ok(start) = usize::try_from(size) else {
+        return;
+    };
+    let Some(end) = start.checked_add(values.len()) else {
+        return;
+    };
+    if elements.is_null() || usize::try_from(total).map_or(true, |total| total < end) {
+        error!("steamui: RepeatedField<uint32>::Reserve left too little capacity");
+        return;
+    }
+    // SAFETY: capacity covers start..end, checked above.
+    unsafe {
+        std::ptr::copy_nonoverlapping(values.as_ptr(), elements.add(start), values.len());
+        field.cast::<i32>().write(end as i32);
+    }
 }
 
 /// Forget every removal; the hidden apps belonged to the previous account.

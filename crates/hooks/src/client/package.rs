@@ -547,12 +547,17 @@ fn resolve_appinfo_lookup(code: &CodeRegion) {
     let Some(site) = ENGINE_WORK_ITEM_SITE.get() else {
         return;
     };
-    let lookup = match vapor_forge_patterns::appinfo_cache::decode(
+    #[cfg(target_arch = "aarch64")]
+    let decoded =
+        vapor_forge_patterns::appinfo_cache::arm64::decode(code.base, code.bytes, remove as usize);
+    #[cfg(not(target_arch = "aarch64"))]
+    let decoded = vapor_forge_patterns::appinfo_cache::decode(
         usize::BITS,
         code.base,
         code.bytes,
         remove as usize,
-    ) {
+    );
+    let lookup = match decoded {
         Ok(lookup) => lookup,
         Err(error) => {
             warn!(
@@ -584,11 +589,13 @@ fn resolve_appinfo_lookup(code: &CodeRegion) {
 }
 
 fn resolve_engine_work_item_site(code: &CodeRegion) {
-    let discovered = match vapor_forge_patterns::engine_work_item_site::discover(
-        usize::BITS,
-        code.base,
-        code.bytes,
-    ) {
+    #[cfg(target_arch = "aarch64")]
+    let discovered =
+        vapor_forge_patterns::engine_work_item_site::arm64::discover(code.base, code.bytes);
+    #[cfg(not(target_arch = "aarch64"))]
+    let discovered =
+        vapor_forge_patterns::engine_work_item_site::discover(usize::BITS, code.base, code.bytes);
+    let discovered = match discovered {
         Ok(discovered) => discovered,
         Err(error) => {
             warn!(error, "package: engine work-item queue was not discovered");
@@ -606,8 +613,11 @@ fn resolve_engine_work_item_site(code: &CodeRegion) {
         );
         return;
     }
-    let data = vapor_forge_memory::find_proc_self_module_data("steamclient.so", MAX_MAPS_ENTRIES)
-        .unwrap_or_default();
+    let data = vapor_forge_memory::find_proc_self_module_data(
+        vapor_forge_memory::STEAMCLIENT_MODULE,
+        MAX_MAPS_ENTRIES,
+    )
+    .unwrap_or_default();
     let engine_slot = discovered.site.engine_slot;
     if engine_slot % std::mem::align_of::<usize>() != 0
         || !data
@@ -634,6 +644,9 @@ fn resolve_engine_work_item_site(code: &CodeRegion) {
 }
 
 fn resolve_raw_address(registry: &PatternRegistry, code: &CodeRegion, name: &str) -> Option<usize> {
+    if !crate::client::install::ported_to_this_architecture(name) {
+        return None;
+    }
     let entry = match registry.get(name) {
         Some(e) => e,
         None => {
@@ -1226,15 +1239,7 @@ unsafe fn append_engine_work_item(
     unsafe {
         item.write_bytes(0, site.item_size);
         item.cast::<usize>().write(WORK_ITEM_NAME.as_ptr() as usize);
-        item.add(pointer_size)
-            .cast::<u64>()
-            .write_unaligned(generation);
-        item.add(pointer_size * 3)
-            .cast::<usize>()
-            .write(package_update_manager as *const () as usize);
-        item.add(pointer_size * 4)
-            .cast::<usize>()
-            .write(invoker as *const () as usize);
+        write_queued_callable(item.add(pointer_size), generation, invoker);
     }
     // SAFETY: capacity exceeds count and caller holds the native queue mutex.
     unsafe {
@@ -1242,6 +1247,147 @@ unsafe fn append_engine_work_item(
         queue.add(count_offset).cast::<i32>().write(count + 1);
     }
     true
+}
+
+/// The item's callable: a libstdc++ `std::function<void()>` whose two-word
+/// storage holds the generation, followed by its manager and invoker.
+///
+/// # Safety
+/// `callable` must address the item's four writable callable words.
+#[cfg(not(target_os = "macos"))]
+unsafe fn write_queued_callable(callable: *mut u8, generation: u64, invoker: WorkItemInvoker) {
+    let pointer_size = std::mem::size_of::<usize>();
+    // SAFETY: the caller provides the item's callable words.
+    unsafe {
+        callable.cast::<u64>().write_unaligned(generation);
+        callable
+            .add(pointer_size * 2)
+            .cast::<usize>()
+            .write(package_update_manager as *const () as usize);
+        callable
+            .add(pointer_size * 3)
+            .cast::<usize>()
+            .write(invoker as *const () as usize);
+    }
+}
+
+/// The item's callable: a libc++ `std::function<void()>`, three words of
+/// in-place storage followed by the pointer to the stored functor. The
+/// functor is `{vptr, generation, invoker}` and lives in that storage.
+///
+/// # Safety
+/// `callable` must address the item's four writable callable words.
+#[cfg(target_os = "macos")]
+unsafe fn write_queued_callable(callable: *mut u8, generation: u64, invoker: WorkItemInvoker) {
+    // SAFETY: the caller provides the item's callable words.
+    unsafe {
+        callable.cast::<QueuedFunctor>().write(QueuedFunctor {
+            vtable: QUEUED_FUNCTOR_VTABLE.address_point(),
+            generation,
+            invoker,
+        });
+        callable
+            .add(std::mem::size_of::<QueuedFunctor>())
+            .cast::<*mut u8>()
+            .write(callable);
+    }
+}
+
+/// libc++ `std::__function::__base<void()>`.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct QueuedFunctorVtable {
+    destructor: unsafe extern "C" fn(*mut QueuedFunctor),
+    deleting_destructor: unsafe extern "C" fn(*mut QueuedFunctor),
+    clone: unsafe extern "C" fn(*const QueuedFunctor) -> *mut QueuedFunctor,
+    clone_into: unsafe extern "C" fn(*const QueuedFunctor, *mut QueuedFunctor),
+    destroy: unsafe extern "C" fn(*mut QueuedFunctor),
+    destroy_deallocate: unsafe extern "C" fn(*mut QueuedFunctor),
+    call: unsafe extern "C" fn(*mut QueuedFunctor),
+    target: unsafe extern "C" fn(*const QueuedFunctor, *const c_void) -> *const c_void,
+    target_type: unsafe extern "C" fn(*const QueuedFunctor) -> *const c_void,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QueuedFunctor {
+    vtable: *const QueuedFunctorVtable,
+    generation: u64,
+    invoker: WorkItemInvoker,
+}
+
+#[cfg(target_os = "macos")]
+static QUEUED_FUNCTOR_TYPE: super::cxx_rtti::TypeInfo =
+    super::cxx_rtti::TypeInfo::new(c"N10VaporForge13QueuedFunctorE");
+
+#[cfg(target_os = "macos")]
+static QUEUED_FUNCTOR_VTABLE: super::cxx_rtti::CxxVtable<QueuedFunctorVtable> =
+    super::cxx_rtti::CxxVtable::new(
+        &QUEUED_FUNCTOR_TYPE,
+        QueuedFunctorVtable {
+            destructor: queued_functor_noop,
+            deleting_destructor: queued_functor_free,
+            clone: queued_functor_clone,
+            clone_into: queued_functor_clone_into,
+            destroy: queued_functor_noop,
+            destroy_deallocate: queued_functor_free,
+            call: queued_functor_call,
+            target: queued_functor_target,
+            target_type: queued_functor_target_type,
+        },
+    );
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn queued_functor_noop(_functor: *mut QueuedFunctor) {}
+
+/// Releases a functor `queued_functor_clone` allocated; the in-place one is
+/// only ever destroyed.
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn queued_functor_free(functor: *mut QueuedFunctor) {
+    // SAFETY: only heap clones made by queued_functor_clone reach here.
+    unsafe { libc::free(functor.cast()) };
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn queued_functor_clone(functor: *const QueuedFunctor) -> *mut QueuedFunctor {
+    // SAFETY: allocating a functor-sized block from libc.
+    let copy =
+        unsafe { libc::malloc(std::mem::size_of::<QueuedFunctor>()) }.cast::<QueuedFunctor>();
+    if !copy.is_null() {
+        // SAFETY: both point to functor-sized storage.
+        unsafe { copy.write(*functor) };
+    }
+    copy
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn queued_functor_clone_into(
+    functor: *const QueuedFunctor,
+    destination: *mut QueuedFunctor,
+) {
+    // SAFETY: libc++ passes in-place storage sized for this functor.
+    unsafe { destination.write(*functor) };
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn queued_functor_call(functor: *mut QueuedFunctor) {
+    // SAFETY: libc++ calls the stored functor; the generation is its first
+    // data word, as the invokers expect.
+    unsafe { ((*functor).invoker)(core::ptr::addr_of!((*functor).generation).cast()) };
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn queued_functor_target(
+    _functor: *const QueuedFunctor,
+    _type: *const c_void,
+) -> *const c_void {
+    core::ptr::null()
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn queued_functor_target_type(_functor: *const QueuedFunctor) -> *const c_void {
+    core::ptr::addr_of!(QUEUED_FUNCTOR_TYPE).cast()
 }
 
 unsafe extern "C" fn package_update_invoker(storage: *const c_void) {
@@ -1322,6 +1468,7 @@ fn warn_once_unvalidated_cache() {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 unsafe extern "C" fn package_update_manager(
     _destination: *mut c_void,
     _source: *const c_void,
@@ -1438,18 +1585,37 @@ mod tests {
                 item.cast::<usize>().read(),
                 WORK_ITEM_NAME.as_ptr() as usize
             );
-            assert_eq!(
-                item.add(pointer_size).cast::<u64>().read_unaligned(),
-                generation
-            );
-            assert_eq!(
-                item.add(pointer_size * 3).cast::<usize>().read(),
-                package_update_manager as *const () as usize
-            );
-            assert_eq!(
-                item.add(pointer_size * 4).cast::<usize>().read(),
-                package_update_invoker as *const () as usize
-            );
+            #[cfg(not(target_os = "macos"))]
+            {
+                assert_eq!(
+                    item.add(pointer_size).cast::<u64>().read_unaligned(),
+                    generation
+                );
+                assert_eq!(
+                    item.add(pointer_size * 3).cast::<usize>().read(),
+                    package_update_manager as *const () as usize
+                );
+                assert_eq!(
+                    item.add(pointer_size * 4).cast::<usize>().read(),
+                    package_update_invoker as *const () as usize
+                );
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let functor = item.add(pointer_size).cast::<QueuedFunctor>();
+                assert_eq!(
+                    item.add(pointer_size * 4)
+                        .cast::<*mut QueuedFunctor>()
+                        .read(),
+                    functor
+                );
+                assert_eq!((*functor).vtable, QUEUED_FUNCTOR_VTABLE.address_point());
+                assert_eq!((*functor).generation, generation);
+                assert_eq!(
+                    (*functor).invoker as usize,
+                    package_update_invoker as *const () as usize
+                );
+            }
             libc::free(item.cast());
         }
     }

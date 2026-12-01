@@ -10,6 +10,7 @@ static SCAN_RESULT: OnceLock<ScanResult> = OnceLock::new();
 const MAX_SLOTS: usize = 250;
 const MAX_SUBOBJECT_OFFSET: isize = 0x10_0000;
 const STRING_MAX: usize = 96;
+#[cfg(not(target_arch = "aarch64"))]
 const RECENT_LEAS: usize = 6;
 const EARLY_SCAN: usize = 0x400;
 
@@ -60,6 +61,9 @@ pub struct MethodCandidate {
 struct SegmentRanges {
     text: Vec<(usize, usize)>,
     rodata: Vec<(usize, usize)>,
+    /// Ranges that may hold C strings: read-only data, plus `__TEXT` on
+    /// macOS, where `__cstring` and `__const` live.
+    strings: Vec<(usize, usize)>,
 }
 
 pub fn warmup() {
@@ -111,6 +115,7 @@ pub fn method_address(class: &str, slot: usize) -> Option<usize> {
 pub fn config_store_uint64_method_address(
     method_kind: vapor_forge_patterns::vtable_scan::ConfigStoreUint64Method,
 ) -> Result<usize, String> {
+    #[cfg(not(target_arch = "aarch64"))]
     use vapor_forge_patterns::vtable_scan::{config_store_uint64_wrapper_evidence, ElfClass};
 
     let result = SCAN_RESULT
@@ -160,12 +165,20 @@ pub fn config_store_uint64_method_address(
             method_kind.name()
         )
     })?;
-    let class = if std::mem::size_of::<usize>() == 8 {
-        ElfClass::Elf64
-    } else {
-        ElfClass::Elf32
+    #[cfg(target_arch = "aarch64")]
+    let evidence = vapor_forge_patterns::vtable_scan::config_store_uint64_wrapper_evidence_arm64(
+        bytes,
+        method_kind,
+    );
+    #[cfg(not(target_arch = "aarch64"))]
+    let evidence = {
+        let class = if std::mem::size_of::<usize>() == 8 {
+            ElfClass::Elf64
+        } else {
+            ElfClass::Elf32
+        };
+        config_store_uint64_wrapper_evidence(bytes, class, method_kind)
     };
-    let evidence = config_store_uint64_wrapper_evidence(bytes, class, method_kind);
     if !evidence.is_complete() {
         return Err(format!(
             "IClientConfigStore::{} ABI validation failed: {}",
@@ -226,6 +239,7 @@ fn do_scan() {
         DEFAULT_INTERFACES.iter().copied().collect();
     interest.insert("CUserStats");
     interest.insert("CUser");
+    interest.insert("CSteamEngine");
     let candidates = find_candidate_vtables(&segs, true);
 
     let mut interfaces: Vec<Interface> = Vec::new();
@@ -241,7 +255,7 @@ fn do_scan() {
             continue;
         }
 
-        if iface_name == "CUser" {
+        if iface_name == "CUser" || iface_name == "CSteamEngine" {
             let methods = candidate
                 .slots
                 .iter()
@@ -349,14 +363,15 @@ fn do_scan() {
 }
 
 fn build_segments() -> Option<SegmentRanges> {
-    // Read all of /proc/self/maps to get the full steamclient.so segments.
-    let all_maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    // Read the whole address-space snapshot to get every steamclient segment.
+    let all_maps = vapor_forge_memory::read_self_maps().ok()?;
+    let module = vapor_forge_memory::STEAMCLIENT_MODULE;
 
     let mut text = Vec::new();
     let mut rodata = Vec::new();
 
     for line in all_maps.lines() {
-        if !line.contains("steamclient.so") {
+        if !line.contains(module) {
             continue;
         }
         if let Some(entry) = parse_maps_line(line) {
@@ -370,7 +385,7 @@ fn build_segments() -> Option<SegmentRanges> {
 
     // Also include rw- segments (for .data.rel.ro which may appear as rw after RELRO)
     for line in all_maps.lines() {
-        if !line.contains("steamclient.so") {
+        if !line.contains(module) {
             continue;
         }
         if let Some(entry) = parse_maps_line(line) {
@@ -380,7 +395,15 @@ fn build_segments() -> Option<SegmentRanges> {
         }
     }
 
-    Some(SegmentRanges { text, rodata })
+    let mut strings = rodata.clone();
+    if cfg!(target_os = "macos") {
+        strings.extend_from_slice(&text);
+    }
+    Some(SegmentRanges {
+        text,
+        rodata,
+        strings,
+    })
 }
 
 struct MapsEntry {
@@ -499,7 +522,7 @@ fn module_base(segs: &SegmentRanges) -> usize {
 }
 
 fn read_cstring(va: usize, segs: &SegmentRanges) -> String {
-    let Some(bytes) = mapped_slice(&segs.rodata, va, STRING_MAX) else {
+    let Some(bytes) = mapped_slice(&segs.strings, va, STRING_MAX) else {
         return String::new();
     };
     let mut out = String::new();
@@ -551,6 +574,10 @@ fn typeinfo_class_name(method0_va: usize, segs: &SegmentRanges) -> Option<String
     }
     // SAFETY: name_ptr range was checked against readable segments above.
     let name_raw = unsafe { read_word_unaligned(name_ptr) };
+    // Apple arm64 marks a type name that is not unique across images with the
+    // top bit of the name pointer.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let name_raw = name_raw & !(1usize << 63);
     let name_va = resolve_any_module_ptr(name_raw, segs, base);
     if name_va == 0 {
         return None;
@@ -665,9 +692,61 @@ fn find_pic_anchor(func_start: usize, scan_len: usize, segs: &SegmentRanges) -> 
     0
 }
 
-#[cfg(target_pointer_width = "64")]
+#[cfg(all(target_pointer_width = "64", not(target_arch = "aarch64")))]
 fn decode_wrapper(func_start: usize, segs: &SegmentRanges) -> (String, u32) {
     decode_wrapper_x86_64(func_start, segs)
+}
+
+/// arm64 IPC wrapper: the method name is the first method-shaped string
+/// loaded with ADRP+ADD (the interface name comes first and is filtered out);
+/// the hash is the first 32-bit constant built with MOVZ+MOVK.
+#[cfg(target_arch = "aarch64")]
+fn decode_wrapper(func_start: usize, segs: &SegmentRanges) -> (String, u32) {
+    let Some(bytes) = mapped_slice(&segs.text, func_start, EARLY_SCAN) else {
+        return (String::new(), 0);
+    };
+    let mut pages = [None::<usize>; 32];
+    let mut halves = [None::<u32>; 32];
+    let mut method = String::new();
+    let mut func_hash = 0u32;
+    for (index, chunk) in bytes.chunks_exact(4).enumerate() {
+        let word = u32::from_le_bytes(chunk.try_into().unwrap());
+        let pc = func_start + index * 4;
+        let rd = (word & 0x1f) as usize;
+        if word & 0x9f00_0000 == 0x9000_0000 {
+            // ADRP
+            let imm = (((word >> 29) & 3) | (((word >> 5) & 0x7_ffff) << 2)) as i64;
+            let imm = (imm << 43) >> 43;
+            pages[rd] = Some(((pc & !0xfff) as i64).wrapping_add(imm << 12) as usize);
+        } else if word & 0xffc0_0000 == 0x9100_0000 {
+            // ADD (immediate, unshifted)
+            let rn = ((word >> 5) & 0x1f) as usize;
+            if let Some(page) = pages[rn] {
+                let target = page + ((word >> 10) & 0xfff) as usize;
+                pages[rd] = None;
+                let s = read_cstring(target, segs);
+                if method.is_empty() && is_method_shape(&s) {
+                    method = s;
+                }
+            }
+        } else if word & 0xffe0_0000 == 0x5280_0000 {
+            // MOVZ w, #imm16
+            halves[rd] = Some((word >> 5) & 0xffff);
+        } else if word & 0xffe0_0000 == 0x72a0_0000 {
+            // MOVK w, #imm16, lsl #16
+            if let Some(low) = halves[rd].take() {
+                if func_hash == 0 {
+                    func_hash = low | (((word >> 5) & 0xffff) << 16);
+                }
+            }
+        } else if word == 0xd65f_03c0 {
+            break;
+        }
+        if !method.is_empty() && func_hash != 0 {
+            break;
+        }
+    }
+    (method, func_hash)
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -743,7 +822,7 @@ fn decode_wrapper(func_start: usize, segs: &SegmentRanges) -> (String, u32) {
     (method, func_hash)
 }
 
-#[cfg(target_pointer_width = "64")]
+#[cfg(all(target_pointer_width = "64", not(target_arch = "aarch64")))]
 fn decode_wrapper_x86_64(func_start: usize, segs: &SegmentRanges) -> (String, u32) {
     let Some(bytes) = mapped_slice(&segs.text, func_start, EARLY_SCAN) else {
         return (String::new(), 0);

@@ -28,14 +28,10 @@ pub(crate) fn resolve(code: &CodeRegion) {
         error!("current IPC AppID resolver source was not found");
         return;
     };
-    let bitness = if cfg!(target_pointer_width = "64") {
-        64
-    } else {
-        32
-    };
-    let Some(site) = stats_adapter.checked_sub(code.base).and_then(|offset| {
-        vapor_forge_patterns::current_app::resolve(code.bytes, code.base as u64, offset, bitness)
-    }) else {
+    let Some(site) = stats_adapter
+        .checked_sub(code.base)
+        .and_then(|offset| resolve_site(code, offset))
+    else {
         error!("current IPC AppID resolver validation failed");
         return;
     };
@@ -77,4 +73,25 @@ pub(crate) fn get() -> Option<u32> {
     let app_id = // SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract.
 unsafe { (resolver.get_current_app_id)(engine) } & 0x00ff_ffff;
     (app_id != 0).then_some(app_id)
+}
+
+#[cfg(target_arch = "aarch64")]
+fn resolve_site(
+    code: &CodeRegion,
+    offset: usize,
+) -> Option<vapor_forge_patterns::current_app::CurrentAppSite> {
+    vapor_forge_patterns::current_app::arm64::resolve(code.bytes, code.base as u64, offset)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn resolve_site(
+    code: &CodeRegion,
+    offset: usize,
+) -> Option<vapor_forge_patterns::current_app::CurrentAppSite> {
+    let bitness = if cfg!(target_pointer_width = "64") {
+        64
+    } else {
+        32
+    };
+    vapor_forge_patterns::current_app::resolve(code.bytes, code.base as u64, offset, bitness)
 }

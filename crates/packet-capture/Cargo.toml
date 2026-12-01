@@ -30,3 +30,6 @@ vapor-forge-config = { path = "../config", optional = true }
 vapor-forge-cloud-rpc = { path = "../cloud-rpc", optional = true }
 vapor-forge-features = { path = "../features", optional = true }
 vapor-forge-tool-support = { path = "../tool-support", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
