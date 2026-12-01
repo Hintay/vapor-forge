@@ -805,7 +805,9 @@ fn install_feature_hooks(
                 .and_then(|address| super::resolve_from_address(code, $name, address, $hook as $ty))
         };
     }
-    use super::super::{cloud, cloud_http, dlc, env, family_lock, legacy_cdkey, shader};
+    use super::super::{
+        cloud, cloud_http, dlc, env, family_lock, game_inject, legacy_cdkey, shader,
+    };
 
     let mut d_dlc_installed = pending!(
         dlc::IS_APP_DLC_INSTALLED_NAME,
@@ -893,6 +895,13 @@ fn install_feature_hooks(
         env::SpawnProcessFn
     );
 
+    let d_ipc_dispatch = pending!(
+        game_inject::IPC_DISPATCH_NAME,
+        &targets.ipc_dispatch,
+        game_inject::hk_ipc_dispatch,
+        game_inject::IpcDispatchFn
+    );
+
     let mut results = vec![
         result(dlc::IS_APP_DLC_INSTALLED_NAME, &d_dlc_installed),
         result(dlc::B_IS_DLC_ENABLED_NAME, &d_dlc_enabled),
@@ -904,6 +913,7 @@ fn install_feature_hooks(
         result(family_lock::GET_LOCKING_ACCOUNT_NAME, &d_family),
         result(cloud_http::HTTP_JOB_START_NAME, &d_http_start),
         result("CUser::SpawnProcess", &d_spawn),
+        result(game_inject::IPC_DISPATCH_NAME, &d_ipc_dispatch),
     ];
     // SAFETY: each process-lifetime detour slot is written once here.
     unsafe {
@@ -957,6 +967,11 @@ fn install_feature_hooks(
             std::ptr::addr_of_mut!(env::SPAWN_PROCESS_DETOUR),
             d_spawn,
         );
+        results[10].installed = detour::store_and_finalize(
+            results[10].name,
+            std::ptr::addr_of_mut!(game_inject::IPC_DISPATCH_DETOUR),
+            d_ipc_dispatch,
+        );
     }
 
     crate::capability::set_from_requirements(
@@ -992,11 +1007,15 @@ fn install_feature_hooks(
         Capability::CloudHttp,
         &[(results[8].name, results[8].installed)],
     );
-    // Windows games load nothing through the spawn environment, so the launch
-    // options SpawnProcess evaluates are all this capability covers here.
+    // Windows games load nothing through the spawn environment: SpawnProcess
+    // evaluates the launch options, and libraries are injected when the game
+    // handshakes with the IPC server.
     crate::capability::set_from_requirements(
         Capability::LaunchEnvironment,
-        &[(results[9].name, results[9].installed)],
+        &[
+            (results[9].name, results[9].installed),
+            (results[10].name, results[10].installed),
+        ],
     );
     results
 }

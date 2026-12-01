@@ -478,6 +478,9 @@ pub(crate) unsafe extern "C" fn hk_spawn_process(
                 &launch_opts,
             );
         }
+        // Windows games get their libraries when they handshake with Steam.
+        #[cfg(windows)]
+        super::game_inject::note_launch(app_id, &launch_opts);
         // Library injection writes the Linux loader environment, which a
         // Windows game does not read.
         #[cfg(not(windows))]

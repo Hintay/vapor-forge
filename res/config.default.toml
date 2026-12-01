@@ -129,6 +129,9 @@ paths = []
 # 480 = 76561202255233023     # placeholder, not a real account
 
 # Inject a native library into matching launched games through LD_PRELOAD.
+# On Windows, .dll entries are loaded into a game process when it connects to
+# Steam; each DLL only goes into games of its own architecture (x86 or x64),
+# and a relative path starts at the Steam directory.
 # [[library_inject.libs]]
 # path = "/home/user/mylib.so"
 # flag = "-onlinefix"
