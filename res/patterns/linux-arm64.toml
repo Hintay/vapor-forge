@@ -55,7 +55,7 @@ pattern = "FD 7B BC A9 01/1F ? ? 90/9F FD 03 00 91 F3 53 01 A9 F3 03 00 AA 20 00
 
 [steamclient."CSteamEngine::RegisterInternalCallback"]
 follow = "none"
-pattern = "FD 7B BC A9 FD 03 00 91 E1 1F 00 F9 01/1F ? ? B4 F3 53 01 A9 F3 03 00 AA F4 03 01 AA F5 13 00 F9"
+pattern = "FD 7B BC A9 FD 03 00 91 F3 53 01 A9 ? ? ? ? F4 03 00 AA F5 13 00 F9 ? ? ? 91 A0 FE DF 08 ? ? ? 36 F4 1F 00 F9 ? ? ? B4 80 0A 40 F9"
 
 [steamclient."CSteamEngine::SetAPICallResult"]
 follow = "none"

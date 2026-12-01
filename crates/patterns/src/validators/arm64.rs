@@ -1208,51 +1208,84 @@ fn set_api_call_result_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
     ]))
 }
 
-/// `CSteamEngine::RegisterInternalCallback(engine, handler)`: rejects a
-/// handler with a manager already set or a negative callback ID, appends it
-/// to the pending list under the engine lock and stores the engine in it.
-/// The Linux build reaches this through a one-argument wrapper that loads the
-/// global engine; the macOS build inlines that wrapper into its callers.
+/// `CSteamEngine::RegisterInternalCallback`: rejects a handler with a manager
+/// already set or a negative callback ID, appends it to the pending list under
+/// the engine lock and stores the engine in it. macOS hooks the engine method
+/// `(engine, handler)` because its callers inline the global wrapper; Linux
+/// hooks the one-argument wrapper `(handler)`, which inlines the method and
+/// uses the global engine.
 fn validate_register_internal_callback(code: &[u8], offset: usize) -> Option<&'static str> {
+    let method = register_internal_callback_shape(code, offset, InternalCallbackShape::Method);
+    if method.as_ref().is_some_and(Evidence::is_complete) {
+        return Some("two-argument");
+    }
     evidence_result(
-        register_internal_callback_evidence(code, offset),
-        "two-argument",
+        register_internal_callback_shape(code, offset, InternalCallbackShape::Wrapper),
+        "one-argument",
     )
 }
 
 fn register_internal_callback_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
+    let method = register_internal_callback_shape(code, offset, InternalCallbackShape::Method);
+    if method.as_ref().is_some_and(Evidence::is_complete) {
+        return method;
+    }
+    register_internal_callback_shape(code, offset, InternalCallbackShape::Wrapper)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InternalCallbackShape {
+    /// The engine method: engine in `x0`, handler in `x1`.
+    Method,
+    /// The global wrapper: handler in `x0`, engine at a fixed address.
+    Wrapper,
+}
+
+fn register_internal_callback_shape(
+    code: &[u8],
+    offset: usize,
+    shape: InternalCallbackShape,
+) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x200)?;
+    let handler = match shape {
+        InternalCallbackShape::Method => 1,
+        InternalCallbackShape::Wrapper => 0,
+    };
+    let is_engine = |step: &Step, register: u8| match shape {
+        InternalCallbackShape::Method => from_argument(step, register, 0),
+        InternalCallbackShape::Wrapper => matches!(step.origin(register), Some(Origin::Address(_))),
+    };
     Some(Evidence::required([
         (
             "null handler check",
-            body.any(|step| matches!(step.insn, Insn::Cbz { rt, .. } if from_argument(step, rt, 1))),
+            body.any(|step| matches!(step.insn, Insn::Cbz { rt, .. } if from_argument(step, rt, handler))),
         ),
         (
             "null manager field check",
-            body.positions(|step| loads_from_argument(step, 1, 0x10, 8))
+            body.positions(|step| loads_from_argument(step, handler, 0x10, 8))
                 .any(|index| body.follows(index, 2, |step| matches!(step.insn, Insn::Cbz { .. }))),
         ),
         (
             "nonnegative callback ID check",
-            body.positions(|step| loads_from_argument(step, 1, 0x18, 4)).any(|index| {
+            body.positions(|step| loads_from_argument(step, handler, 0x18, 4)).any(|index| {
                 body.follows(index, 2, |step| matches!(step.insn, Insn::Tbz { .. } | Insn::CmpImm { imm: 0, .. }))
             }),
         ),
         (
             "engine lock",
-            body.any(|step| matches!(step.insn, Insn::Bl { .. }) && from_argument(step, 0, 0)),
+            body.any(|step| matches!(step.insn, Insn::Bl { .. }) && is_engine(step, 0)),
         ),
         (
             "pending handler insertion",
             body.any(|step| {
-                matches!(step.insn, Insn::StoreIndexed { rt, size: 8, .. } if from_argument(step, rt, 1))
+                matches!(step.insn, Insn::StoreIndexed { rt, size: 8, .. } if from_argument(step, rt, handler))
             }),
         ),
         (
             "engine written to handler",
             body.any(|step| {
                 matches!(step.insn, Insn::Store { rt, rn, offset: 0x10, size: 8, simd: false }
-                    if from_argument(step, rt, 0) && from_argument(step, rn, 1))
+                    if is_engine(step, rt) && from_argument(step, rn, handler))
             }),
         ),
     ]))
