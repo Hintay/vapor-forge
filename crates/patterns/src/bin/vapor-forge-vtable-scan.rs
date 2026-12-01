@@ -153,6 +153,20 @@ fn print_pe(
             .map(|(rva, fields)| format!("0x{rva:x} {fields:?}")),
     );
     show("BuildDepotDependency", rva(&targets.build_depot_dependency));
+    show("CUser::RunFrame", rva(&targets.user_run_frame));
+    show(
+        "BCheckUserLicensesUpdate",
+        rva(&targets.check_user_licenses),
+    );
+    show(
+        "CUser::MarkLicenseAsChanged",
+        rva(&targets.mark_license_as_changed),
+    );
+    show(
+        "CPackageInfo::GetPackageInfo",
+        rva(&targets.get_package_info),
+    );
+    show("CUtlVector<u32>::GrowVector", rva(&targets.grow_vector_u32));
     show(
         "LoadDepotDecryptionKey",
         targets.load_depot_key.as_ref().map(|(rva, calls)| {

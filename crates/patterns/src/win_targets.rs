@@ -22,6 +22,12 @@ pub const SEND_FRAME_SCOPE: &str = "CWebSocketConnection::BBuildAndAsyncSendFram
 pub const BUILD_DEPOT_DEPENDENCY_SCOPE: &str = "CUserAppManager::BuildDepotDependency";
 const PACKET_DATA_ASSERT: &str = "pubData";
 const DEPOT_KEY_FORMAT: &str = "Software\\Valve\\Steam\\Depots\\%u\\DecryptionKey";
+pub const USER_RUN_FRAME_SCOPE: &str = "User().RunFrame()";
+pub const USER_LICENSES_CHECK_SCOPE: &str = "BCheckUserLicensesUpdate - package/app info walk";
+pub const UPDATE_LICENSES_SCOPE: &str = "CUser::BUpdateLicenses";
+const UTL_MEMORY_GROW_ASSERT: &str = "num > 0";
+/// `GetPackageInfo` allocates a missing package entry of this size.
+const PACKAGE_INFO_ALLOCATION: u64 = 0xa0;
 
 /// `.text` of the image as the analyzers see it: offsets are RVAs minus
 /// `base`.
@@ -85,6 +91,15 @@ pub struct WindowsTargets {
     pub build_depot_dependency: Result<u32, String>,
     /// The loader and its buffer helpers, all as RVAs.
     pub load_depot_key: Result<(u32, KeyBufferCalls), String>,
+    /// `CUser::RunFrame`, run once per frame on Steam's engine thread.
+    pub user_run_frame: Result<u32, String>,
+    /// `CUser::BCheckUserLicensesUpdate`: rebuilds the license cache after a
+    /// license was marked as changed.
+    pub check_user_licenses: Result<u32, String>,
+    pub mark_license_as_changed: Result<u32, String>,
+    pub get_package_info: Result<u32, String>,
+    /// `CUtlVector<uint32>::GrowVector`: grows the memory and the element count.
+    pub grow_vector_u32: Result<u32, String>,
 }
 
 pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
@@ -115,6 +130,11 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         send_frame: context.send_frame(),
         cnet_packet_init: context.cnet_packet_init(),
         load_depot_key: context.load_depot_key(),
+        user_run_frame: context.user_run_frame(),
+        check_user_licenses: context.self_named(USER_LICENSES_CHECK_SCOPE),
+        mark_license_as_changed: context.mark_license_as_changed(),
+        get_package_info: context.get_package_info(),
+        grow_vector_u32: context.grow_vector_u32(),
         check_app_ownership,
         build_depot_dependency,
     })
@@ -331,6 +351,199 @@ impl Context<'_, '_> {
             (Some(found), None) => Ok(found),
             (None, _) => Err("no depot key loader candidate decodes".to_owned()),
             (Some(_), Some(_)) => Err("several depot key loader candidates decode".to_owned()),
+        }
+    }
+
+    /// Instructions of the function at `rva` up to the padding after it.
+    fn body(&self, rva: u32, window: usize) -> Vec<Instruction> {
+        let mut out = Vec::new();
+        let mut padding = 0;
+        for instruction in self.text.decode(rva, window) {
+            if instruction.mnemonic() == Mnemonic::Int3 {
+                padding += 1;
+                if padding >= 2 {
+                    break;
+                }
+            } else {
+                padding = 0;
+            }
+            out.push(instruction);
+        }
+        out
+    }
+
+    /// `CUser::RunFrame` names itself and is a virtual of `CUser`.
+    fn user_run_frame(&self) -> Result<u32, String> {
+        let function = self.self_named(USER_RUN_FRAME_SCOPE)?;
+        let in_cuser = self.vtables.iter().any(|vtable| {
+            vtable.type_name == ".?AVCUser@@"
+                && vtable.subobject_offset == 0
+                && vtable.slots.contains(&function)
+        });
+        if !in_cuser {
+            return Err("RunFrame is not a CUser virtual".to_owned());
+        }
+        Ok(function)
+    }
+
+    /// `BUpdateLicenses` passes its own `this` to `MarkLicenseAsChanged` only.
+    fn mark_license_as_changed(&self) -> Result<u32, String> {
+        let function = self.self_named(UPDATE_LICENSES_SCOPE)?;
+        let body = self.body(function, 0x1800);
+        let saved_this = body.iter().take(16).find_map(|instruction| {
+            (instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register() == Register::RCX
+                && instruction.op0_register().size() == 8)
+                .then(|| instruction.op0_register())
+        });
+        let saved_this = saved_this.ok_or("BUpdateLicenses does not keep this")?;
+        let mut targets: Vec<u64> = Vec::new();
+        for (index, instruction) in body.iter().enumerate() {
+            if instruction.flow_control() != FlowControl::Call
+                || instruction.op0_kind() != OpKind::NearBranch64
+            {
+                continue;
+            }
+            let rcx_source = body[index.saturating_sub(6)..index]
+                .iter()
+                .rev()
+                .find(|previous| {
+                    previous.op_count() > 0
+                        && previous.op0_kind() == OpKind::Register
+                        && previous.op0_register().full_register() == Register::RCX
+                });
+            let passes_this = rcx_source.is_some_and(|previous| {
+                previous.mnemonic() == Mnemonic::Mov
+                    && previous.op1_kind() == OpKind::Register
+                    && previous.op1_register() == saved_this
+            });
+            if passes_this && !targets.contains(&instruction.near_branch_target()) {
+                targets.push(instruction.near_branch_target());
+            }
+        }
+        let target = match targets[..] {
+            [target] => target as u32,
+            _ => {
+                return Err(format!(
+                    "BUpdateLicenses passes this to {} functions",
+                    targets.len()
+                ))
+            }
+        };
+        let trace = self
+            .text
+            .trace(target)
+            .ok_or("MarkLicenseAsChanged is outside .text")?;
+        if !(0..=2).all(|argument| trace.arguments_read.contains(&argument)) {
+            return Err("MarkLicenseAsChanged does not take the package and flag".to_owned());
+        }
+        Ok(target)
+    }
+
+    /// `GetSubscribedApps` looks every license up through `GetPackageInfo`, a
+    /// tree lookup that allocates the entry when it is missing.
+    fn get_package_info(&self) -> Result<u32, String> {
+        let subscribed = self.get_subscribed_apps()?;
+        let mut targets: Vec<u32> = self
+            .body(subscribed, 0x600)
+            .iter()
+            .filter(|instruction| {
+                instruction.flow_control() == FlowControl::Call
+                    && instruction.op0_kind() == OpKind::NearBranch64
+            })
+            .map(|instruction| instruction.near_branch_target() as u32)
+            .filter(|&target| self.is_package_lookup(target))
+            .collect();
+        targets.dedup();
+        match targets[..] {
+            [target] => Ok(target),
+            _ => Err(format!("{} package lookup candidates", targets.len())),
+        }
+    }
+
+    fn is_package_lookup(&self, function: u32) -> bool {
+        let body = self.body(function, 0x100);
+        let field = |instruction: &Instruction, displacement: u64, size: usize| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op1_kind() == OpKind::Memory
+                && instruction.memory_base() == Register::RCX
+                && instruction.memory_displacement64() == displacement
+                && instruction.memory_size().size() == size
+        };
+        let tree_root = body.iter().any(|instruction| field(instruction, 0x20, 4));
+        let tree_nodes = body.iter().any(|instruction| field(instruction, 0x38, 8));
+        let node_stride = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Shl
+                && instruction.op1_kind() == OpKind::Immediate8
+                && instruction.immediate8() == 5
+        });
+        let key_compare = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Cmp
+                && instruction.op1_kind() == OpKind::Memory
+                && instruction.memory_displacement64() == 0x10
+        });
+        let allocation = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register() == Register::ECX
+                && matches!(instruction.op1_kind(), OpKind::Immediate32)
+                && instruction.immediate(1) == PACKAGE_INFO_ALLOCATION
+        });
+        tree_root && tree_nodes && node_stride && key_compare && allocation
+    }
+
+    /// The 4-byte element instance of `CUtlVector::GrowVector`: asserts a
+    /// positive count, sizes the allocation for 4-byte elements and adds the
+    /// count to the vector size at +0x10.
+    fn grow_vector_u32(&self) -> Result<u32, String> {
+        let mut matches = self
+            .functions_loading(UTL_MEMORY_GROW_ASSERT)
+            .into_iter()
+            .filter(|&function| {
+                let body = self.body(function, 0x200);
+                let element_size = body.iter().any(|instruction| {
+                    instruction.mnemonic() == Mnemonic::Mov
+                        && instruction.op0_kind() == OpKind::Register
+                        && instruction.op0_register() == Register::R9D
+                        && matches!(instruction.op1_kind(), OpKind::Immediate32)
+                        && instruction.immediate(1) == 4
+                });
+                // The vector argument is kept in the register rcx is copied to.
+                let vector = body.iter().take(12).find_map(|instruction| {
+                    (instruction.mnemonic() == Mnemonic::Mov
+                        && instruction.op0_kind() == OpKind::Register
+                        && instruction.op1_kind() == OpKind::Register
+                        && instruction.op1_register() == Register::RCX
+                        && instruction.op0_register().size() == 8)
+                        .then(|| instruction.op0_register())
+                });
+                let adds_count = vector.is_some_and(|vector| {
+                    body.iter().any(|instruction| {
+                        instruction.mnemonic() == Mnemonic::Add
+                            && instruction.op0_kind() == OpKind::Memory
+                            && instruction.memory_base() == vector
+                            && instruction.memory_displacement64() == 0x10
+                            && instruction.memory_size().size() == 4
+                            && instruction.op1_kind() == OpKind::Register
+                    })
+                });
+                // Inserting variants also move elements; growing makes one direct
+                // call, to the allocation size calculation.
+                let direct_calls = body
+                    .iter()
+                    .filter(|instruction| {
+                        instruction.flow_control() == FlowControl::Call
+                            && instruction.op0_kind() == OpKind::NearBranch64
+                    })
+                    .count();
+                element_size && adds_count && direct_calls == 1
+            });
+        match (matches.next(), matches.next()) {
+            (Some(function), None) => Ok(function),
+            (None, _) => Err("no 4-byte GrowVector instance".to_owned()),
+            (Some(_), Some(_)) => Err("several 4-byte GrowVector instances".to_owned()),
         }
     }
 }
