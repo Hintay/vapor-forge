@@ -336,27 +336,42 @@ pub fn locate_patterns(
         vtables: &vtables,
         overrides: &none,
     };
-    let accept =
-        |_: &[u8], name: &str, offset: usize| context.check(name, text.rva(offset)).is_ok();
+    let code = scan::CodeView::raw(text.bytes, scan::CodeArch::X86_64);
     let mut located = Overrides::default();
     for name in registry.override_names_for_module(module) {
         let lookup = registry
             .get(name)
             .ok_or_else(|| format!("hotfix entry {name:?} disappeared"))?;
-        let group: Vec<PatternRef<'_>> = lookup
-            .variants()
-            .map(|variant| PatternRef::from_variant(name, variant))
-            .collect();
-        let result = scan::resolve_entry_group_with(
-            &scan::CodeView::raw(text.bytes, scan::CodeArch::X86_64),
-            &group,
-            Some(&accept),
-        )
-        .map_err(|error| format!("hotfix pattern {name:?}: {error}"))?;
-        let rva = text.rva(result.target_offset);
-        context
-            .check(name, rva)
-            .map_err(|error| format!("hotfix pattern {name:?}: {error}"))?;
+        // Every variant's matches lead to functions; exactly one of them may
+        // pass the target's check.
+        let mut accepted = Vec::new();
+        for variant in lookup.variants() {
+            let entry = PatternRef::from_variant(name, variant);
+            let targets = scan::candidate_targets(&code, &entry)
+                .map_err(|error| format!("hotfix pattern {name:?}: {error}"))?;
+            accepted.extend(
+                targets
+                    .into_iter()
+                    .map(|offset| text.rva(offset))
+                    .filter(|&rva| context.check(name, rva).is_ok()),
+            );
+        }
+        accepted.sort_unstable();
+        accepted.dedup();
+        let rva = match accepted[..] {
+            [rva] => rva,
+            [] => {
+                return Err(format!(
+                    "hotfix pattern {name:?}: no candidate passes its check"
+                ))
+            }
+            _ => {
+                return Err(format!(
+                    "hotfix pattern {name:?}: {} candidates pass its check",
+                    accepted.len()
+                ))
+            }
+        };
         located.insert(name, rva);
     }
     Ok(located)

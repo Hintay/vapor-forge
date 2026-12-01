@@ -628,6 +628,68 @@ fn resolve_entry(
     })
 }
 
+/// Every function `entry` leads to: each pattern match followed as its
+/// follow mode says, without choosing among them. Call-mode entries and
+/// arm64 `Entry` entries are not supported.
+pub fn candidate_targets(
+    code: &CodeView<'_>,
+    entry: &PatternRef<'_>,
+) -> Result<Vec<usize>, ResolveError> {
+    let haystack = code.bytes;
+    let pattern = Pattern::parse(entry.pattern)
+        .map_err(|error| ResolveError::PatternParse(error.to_string()))?;
+    let alignment = code.arch.instruction_alignment();
+    let matches = pattern
+        .find_all(haystack)
+        .into_iter()
+        .filter(|offset| offset % alignment == 0)
+        .collect::<Vec<_>>();
+    let match_count = matches.len();
+    let follow_error =
+        |error: crate::PatternError| ResolveError::Follow(error.to_string(), match_count);
+    if code.arch == CodeArch::Arm64 || entry.pic_entry {
+        return Err(ResolveError::Follow(
+            "candidate targets are read from x86 code without PIC entries".to_owned(),
+            match_count,
+        ));
+    }
+    let mut targets = Vec::with_capacity(matches.len());
+    for offset in matches {
+        let target = match entry.follow {
+            FollowMode::None => offset,
+            FollowMode::Relative => {
+                let target = follow_relative_call(haystack, offset).map_err(follow_error)?;
+                usize::try_from(target)
+                    .ok()
+                    .filter(|&target| target < haystack.len())
+                    .ok_or_else(|| {
+                        ResolveError::Follow(
+                            "relative target is out of bounds".to_owned(),
+                            match_count,
+                        )
+                    })?
+            }
+            FollowMode::Upward => {
+                let prologue = entry.prologue.ok_or(ResolveError::MissingPrologue)?;
+                find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
+                    .map_err(follow_error)?
+            }
+            FollowMode::Entry => find_entry_pushes(haystack, offset, u32::from(code.arch.bits()))
+                .map_err(follow_error)?,
+            FollowMode::Call => {
+                return Err(ResolveError::Follow(
+                    "call-mode entries have no candidate targets".to_owned(),
+                    match_count,
+                ))
+            }
+        };
+        targets.push(target);
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    Ok(targets)
+}
+
 fn select_match(
     haystack: &[u8],
     entry: &PatternRef<'_>,
