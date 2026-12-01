@@ -108,6 +108,19 @@ pub struct WindowsTargets {
     /// The ticket check behind `IClientUser::IsUserSubscribedAppInTicket`,
     /// which takes the GameID the adapter builds for the calling pipe.
     pub is_subscribed_in_ticket: Result<u32, String>,
+    /// `CUser`'s `IClientUser::GetSteamID`: copies the account SteamID into the
+    /// hidden return slot.
+    pub cuser_get_steam_id: Result<u32, String>,
+    /// The engine global and the helper returning the AppID of the pipe whose
+    /// IPC call is being served.
+    pub current_app: Result<CurrentApp, String>,
+}
+
+/// `helper(*engine_slot)` returns the calling pipe's AppID in its low 24 bits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CurrentApp {
+    pub engine_slot: u32,
+    pub helper: u32,
 }
 
 pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
@@ -147,6 +160,8 @@ pub fn resolve(image: &PeImage<'_>) -> Result<WindowsTargets, String> {
         update_ticket: context.user_method_reading("BUpdateAppOwnershipTicket", &[1, 2]),
         get_encrypted_app_ticket: context.user_method_reading("GetEncryptedAppTicket", &[1, 2, 3]),
         is_subscribed_in_ticket: context.is_subscribed_in_ticket(),
+        cuser_get_steam_id: context.cuser_get_steam_id(),
+        current_app: context.current_app(),
         check_app_ownership,
         build_depot_dependency,
     })
@@ -657,6 +672,96 @@ impl Context<'_, '_> {
         match targets[..] {
             [target] => Ok(target),
             _ => Err(format!("{METHOD} forwards to {} functions", targets.len())),
+        }
+    }
+
+    /// `mov rax, [rcx + member]; mov [rdx], rax; mov rax, rdx; ret`.
+    fn cuser_get_steam_id(&self) -> Result<u32, String> {
+        let (function, _) = self.implementation("CUser", "IClientUser", "GetSteamID")?;
+        let body = self.text.decode(function, 0x20);
+        let shape = match body.get(..4) {
+            Some([load, store, result, ret]) => {
+                load.mnemonic() == Mnemonic::Mov
+                    && load.op0_register() == Register::RAX
+                    && load.op1_kind() == OpKind::Memory
+                    && load.memory_base() == Register::RCX
+                    && store.mnemonic() == Mnemonic::Mov
+                    && store.op0_kind() == OpKind::Memory
+                    && store.memory_base() == Register::RDX
+                    && store.memory_displacement64() == 0
+                    && store.op1_register() == Register::RAX
+                    && result.mnemonic() == Mnemonic::Mov
+                    && result.op0_register() == Register::RAX
+                    && result.op1_register() == Register::RDX
+                    && ret.mnemonic() == Mnemonic::Ret
+            }
+            _ => false,
+        };
+        if !shape {
+            return Err("GetSteamID is not the member copy".to_owned());
+        }
+        Ok(function)
+    }
+
+    /// `mov rcx, [rip + engine]; call helper; and eax, 0xFFFFFF`: the IPC
+    /// methods of `CUser` and `CUserStats` that serve the calling app look it
+    /// up this way. Every such site must name the same engine and helper.
+    fn current_app(&self) -> Result<CurrentApp, String> {
+        let mut functions = Vec::new();
+        for (class, interface) in [("CUser", "IClientUser"), ("CUserStats", "IClientUserStats")] {
+            let layout = interface_layout(self.image, self.vtables, interface)
+                .ok_or_else(|| format!("{interface} proxy vtable not found"))?;
+            let vtable = implementation_vtable(self.image, self.vtables, class, interface)
+                .ok_or_else(|| format!("{class} vtable for {interface} not found"))?;
+            functions.extend(
+                layout
+                    .methods
+                    .iter()
+                    .filter_map(|method| vtable.slots.get(method.slot))
+                    .map(|&entry| self.text.through_thunk(entry)),
+            );
+        }
+        let site = |function: u32| {
+            let body = self.body(function, 0x400);
+            (1..body.len().saturating_sub(1)).find_map(|index| {
+                let call = &body[index];
+                // The AppID is the low 24 bits of the result, masked right away
+                // or on a copy a few instructions later.
+                let masked_call = call.flow_control() == FlowControl::Call
+                    && call.op0_kind() == OpKind::NearBranch64
+                    && body[index + 1..body.len().min(index + 7)]
+                        .iter()
+                        .any(|mask| {
+                            mask.mnemonic() == Mnemonic::And
+                                && mask.op0_kind() == OpKind::Register
+                                && mask.op1_kind() == OpKind::Immediate32
+                                && mask.immediate(1) == 0x00ff_ffff
+                        });
+                if !masked_call {
+                    return None;
+                }
+                // The engine pointer is loaded into rcx shortly before the call.
+                let load = body[index.saturating_sub(4)..index]
+                    .iter()
+                    .rev()
+                    .find(|previous| {
+                        previous.op_count() > 0
+                            && previous.op0_kind() == OpKind::Register
+                            && previous.op0_register().full_register() == Register::RCX
+                    })?;
+                (load.mnemonic() == Mnemonic::Mov && load.is_ip_rel_memory_operand()).then(|| {
+                    CurrentApp {
+                        engine_slot: load.ip_rel_memory_address() as u32,
+                        helper: call.near_branch_target() as u32,
+                    }
+                })
+            })
+        };
+        let sites: Vec<CurrentApp> = functions.into_iter().filter_map(site).collect();
+        match sites.first() {
+            Some(first) if sites.len() >= 2 && sites.iter().all(|site| site == first) => Ok(*first),
+            Some(_) if sites.len() >= 2 => Err("the AppID lookups disagree".to_owned()),
+            _ => Err("no repeated current-pipe AppID lookup".to_owned()),
         }
     }
 }

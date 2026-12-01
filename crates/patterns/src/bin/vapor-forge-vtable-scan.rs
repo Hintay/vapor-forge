@@ -180,6 +180,14 @@ fn print_pe(
         "IsUserSubscribedAppInTicket",
         rva(&targets.is_subscribed_in_ticket),
     );
+    show("CUser::GetSteamID", rva(&targets.cuser_get_steam_id));
+    show(
+        "current pipe AppID",
+        targets
+            .current_app
+            .as_ref()
+            .map(|site| format!("engine=0x{:x} helper=0x{:x}", site.engine_slot, site.helper)),
+    );
     show(
         "LoadDepotDecryptionKey",
         targets.load_depot_key.as_ref().map(|(rva, calls)| {
