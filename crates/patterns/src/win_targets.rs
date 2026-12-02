@@ -203,6 +203,38 @@ pub struct WindowsTargets {
     pub ipc_dispatch: Result<u32, String>,
 }
 
+impl WindowsTargets {
+    /// The resolved RVA of the target a hotfix calls `name`.
+    pub fn rva_of(&self, name: &str) -> Option<u32> {
+        let rva = |target: &Result<u32, String>| target.as_ref().ok().copied();
+        match name {
+            names::CHECK_APP_OWNERSHIP => rva(&self.check_app_ownership),
+            names::GET_SUBSCRIBED_APPS => rva(&self.get_subscribed_apps),
+            names::RECV_PKT => rva(&self.recv_pkt),
+            names::SEND_FRAME => rva(&self.send_frame),
+            names::CNET_PACKET_INIT => self.cnet_packet_init.as_ref().ok().map(|&(init, _)| init),
+            names::BUILD_DEPOT_DEPENDENCY => rva(&self.build_depot_dependency),
+            names::LOAD_DEPOT_KEY => self.load_depot_key.as_ref().ok().map(|&(loader, _)| loader),
+            names::USER_RUN_FRAME => rva(&self.user_run_frame),
+            names::REMOVE_SITE_LICENSES => rva(&self.remove_site_licenses),
+            names::MARK_LICENSE_AS_CHANGED => rva(&self.mark_license_as_changed),
+            names::GET_PACKAGE_INFO => rva(&self.get_package_info),
+            names::GROW_VECTOR_U32 => rva(&self.grow_vector_u32),
+            names::REGISTER_INTERNAL_CALLBACK => rva(&self.register_internal_callback),
+            names::USER_INTERFACE_INIT => rva(&self.user_interface_init),
+            names::USER_INTERFACE_DESTRUCTOR => rva(&self.user_interface_destructor),
+            names::SET_API_CALL_RESULT => rva(&self.set_api_call_result),
+            names::WRITE_VDF_FILE => rva(&self.remote_storage_file_write),
+            names::GET_SHADER_CACHE_DEPOT => rva(&self.get_shader_cache_depot),
+            names::GET_LOCKING_ACCOUNT => rva(&self.get_locking_account),
+            names::HTTP_START => self.cloud_http.as_ref().ok().map(|http| http.start),
+            names::SPAWN_PROCESS => rva(&self.spawn_process),
+            names::IPC_DISPATCH => rva(&self.ipc_dispatch),
+            _ => None,
+        }
+    }
+}
+
 /// `CHTTPRequestJob::Start(client, handle, request, flag)` and the request,
 /// handle and response fields the local transfer path reads and writes.
 #[derive(Clone, Copy, Debug)]
@@ -721,6 +753,23 @@ pub struct SteamUiTargets {
     pub is_visible_in_games_list: Result<u32, String>,
     pub repeated_field: Result<RepeatedFieldU32, String>,
     pub html_window: Result<HtmlWindow, String>,
+}
+
+impl SteamUiTargets {
+    /// The resolved RVA of the target a hotfix calls `name`.
+    pub fn rva_of(&self, name: &str) -> Option<u32> {
+        let rva = |target: &Result<u32, String>| target.as_ref().ok().copied();
+        match name {
+            names::UI_RUN_FRAME => rva(&self.run_frame),
+            names::FILL_IN_APP_OVERVIEW => rva(&self.fill_in_app_overview),
+            names::BUILD_COMPLETE => rva(&self.build_complete),
+            names::GET_APP_BY_ID => rva(&self.get_app_by_id),
+            names::MARK_APP_CHANGE => rva(&self.mark_app_change),
+            names::IS_VISIBLE_IN_GAMES_LIST => rva(&self.is_visible_in_games_list),
+            names::REPEATED_FIELD_ADD => self.repeated_field.as_ref().ok().map(|field| field.add),
+            _ => None,
+        }
+    }
 }
 
 /// `CHTMLWindow` methods and the allocator its JS method bindings come

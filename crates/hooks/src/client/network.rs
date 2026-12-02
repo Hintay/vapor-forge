@@ -252,7 +252,7 @@ fn resolve_work_item_site(
         let offset = site.checked_sub(code.base)?;
         vapor_forge_patterns::validators::validate_live_pattern(
             "steamclient",
-            vapor_forge_patterns::scan::CodeArch::CURRENT,
+            crate::pattern_resolver::PLATFORM,
             WORK_ITEM_SITE_NAME,
             code.bytes,
             offset,

@@ -344,7 +344,7 @@ fn validate_live_hotfix(
             .ok_or_else(|| format!("hotfix pattern {name:?} resolved outside the module"))?;
         vapor_forge_patterns::validators::validate_live_pattern(
             module,
-            vapor_forge_patterns::scan::CodeArch::CURRENT,
+            crate::pattern_resolver::PLATFORM,
             name,
             code.bytes,
             offset,

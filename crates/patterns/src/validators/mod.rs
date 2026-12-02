@@ -1,6 +1,6 @@
 //! Body validators: evidence that a resolved pattern is the function it names.
 //!
-//! Validators are registered per library and instruction set. The runtime
+//! Validators are registered per library and platform. The runtime
 //! checks every resolved hook target against them, and `vapor-forge-pattern-scan`
 //! reports the same evidence for sample binaries.
 
@@ -9,7 +9,8 @@ pub mod x86;
 
 use std::borrow::Cow;
 
-use crate::scan::{group_variants, CodeArch, PatternRef};
+use crate::registry::PatternArchitecture;
+use crate::scan::{group_variants, PatternRef};
 use x86::SemanticArch;
 
 /// Body validator of one pattern entry.
@@ -137,18 +138,27 @@ impl Evidence {
     }
 }
 
-/// Validators registered for one library and instruction set.
-pub fn checks(module: &str, arch: CodeArch) -> &'static [SemanticCheck] {
-    match arch {
-        CodeArch::X86 => x86::checks(module, SemanticArch::X86),
-        CodeArch::X86_64 => x86::checks(module, SemanticArch::X86_64),
-        CodeArch::Arm64 => arm64::checks(module),
+/// Validators registered for one library and platform. Windows has none here:
+/// its targets are checked by [`crate::win_targets`].
+pub fn checks(module: &str, platform: PatternArchitecture) -> &'static [SemanticCheck] {
+    match platform {
+        PatternArchitecture::X86 => x86::checks(module, SemanticArch::X86),
+        PatternArchitecture::X86_64 => x86::checks(module, SemanticArch::X86_64),
+        PatternArchitecture::MacosArm64 => arm64::checks(module, arm64::Platform::Macos),
+        PatternArchitecture::LinuxArm64 => arm64::checks(module, arm64::Platform::Linux),
+        PatternArchitecture::Win64 => &[],
     }
 }
 
 /// The body validator registered for one pattern entry, if any.
-pub fn validator(module: &str, arch: CodeArch, name: &str) -> Option<&'static SemanticCheck> {
-    checks(module, arch).iter().find(|check| check.name == name)
+pub fn validator(
+    module: &str,
+    platform: PatternArchitecture,
+    name: &str,
+) -> Option<&'static SemanticCheck> {
+    checks(module, platform)
+        .iter()
+        .find(|check| check.name == name)
 }
 
 /// Validate `name` against the checks of one table; the error names the
@@ -171,33 +181,41 @@ fn validate_registered(
 /// evidence.
 pub fn validate_live_pattern(
     module: &str,
-    arch: CodeArch,
+    platform: PatternArchitecture,
     name: &str,
     code: &[u8],
     offset: usize,
 ) -> Result<(), String> {
-    match arch {
-        CodeArch::X86 => x86::validate_live(module, SemanticArch::X86, name, code, offset),
-        CodeArch::X86_64 => x86::validate_live(module, SemanticArch::X86_64, name, code, offset),
-        CodeArch::Arm64 => validate_registered(arm64::checks(module), name, code, offset),
+    match platform {
+        PatternArchitecture::X86 => {
+            x86::validate_live(module, SemanticArch::X86, name, code, offset)
+        }
+        PatternArchitecture::X86_64 => {
+            x86::validate_live(module, SemanticArch::X86_64, name, code, offset)
+        }
+        _ => validate_registered(checks(module, platform), name, code, offset),
     }
 }
 
-pub fn has_live_validator(module: &str, arch: CodeArch, name: &str) -> bool {
-    match arch {
-        CodeArch::X86 => x86::has_live(module, SemanticArch::X86, name),
-        CodeArch::X86_64 => x86::has_live(module, SemanticArch::X86_64, name),
-        CodeArch::Arm64 => validator(module, arch, name).is_some(),
+pub fn has_live_validator(module: &str, platform: PatternArchitecture, name: &str) -> bool {
+    match platform {
+        PatternArchitecture::X86 => x86::has_live(module, SemanticArch::X86, name),
+        PatternArchitecture::X86_64 => x86::has_live(module, SemanticArch::X86_64, name),
+        _ => validator(module, platform, name).is_some(),
     }
 }
 
 /// Report every pattern group of `module` that has no live validator.
 /// Returns true when any is missing.
-pub fn scan_semantic_coverage(module: &str, arch: CodeArch, variants: &[PatternRef<'_>]) -> bool {
+pub fn scan_semantic_coverage(
+    module: &str,
+    platform: PatternArchitecture,
+    variants: &[PatternRef<'_>],
+) -> bool {
     let mut failed = false;
     for group in group_variants(variants) {
         let entry = group[0];
-        if !has_live_validator(module, arch, entry.name) {
+        if !has_live_validator(module, platform, entry.name) {
             println!(
                 "  FAIL {:<58} required (no semantic validation registered)",
                 entry.name

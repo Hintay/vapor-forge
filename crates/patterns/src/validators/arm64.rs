@@ -1,4 +1,4 @@
-//! Body validators for arm64 macOS builds.
+//! Body validators for arm64 macOS and Linux builds.
 //!
 //! Evidence is read from decoded instructions with register provenance
 //! ([`crate::arm64::trace`]): constants, field offsets and which entry
@@ -9,135 +9,161 @@
 use super::{Evidence, SemanticCheck};
 use crate::arm64::{trace, Insn, Origin, Step, ZR_OR_SP};
 
-const STEAMCLIENT_CHECKS: &[SemanticCheck] = &[
-    SemanticCheck::new(
-        "CUser::CheckAppOwnership",
-        check_app_ownership_evidence,
-        "ownership result + license state",
-    ),
-    SemanticCheck::new(
-        "CUser::GetSubscribedApps",
-        get_subscribed_apps_evidence,
-        "args=appid-list flags",
-    ),
-    SemanticCheck::new(
-        "CCMConnection::RecvPkt",
-        ccm_recv_pkt_evidence,
-        "packet wrapper + downstream dispatch",
-    ),
-    SemanticCheck::new(
-        "CShaderCacheManager::GetShaderCacheDepot",
-        get_shader_cache_depot_evidence,
-        "local app-info shader depot accessor",
-    )
-    .labelled("CShaderCacheManager::GetShaderCacheDepot accessor"),
-    SemanticCheck::new(
-        "BuildDepotDependency",
-        build_depot_dependency_evidence,
-        "args=depot dependency",
-    ),
-    SemanticCheck::new(
-        "CConfigStore::WriteVdfFile",
-        write_vdf_file_evidence,
-        "vdf write path",
-    ),
-    SemanticCheck::new(
-        "CUser::SpawnProcess",
-        spawn_process_evidence,
-        "spawn process args",
-    ),
-    SemanticCheck::new(
-        "CUser::BuildSpawnEnvBlock",
-        build_spawn_env_block_evidence,
-        "spawn env builder",
-    ),
-    SemanticCheck::new("CUtlMemory::Grow", cutl_memory_grow_evidence, "cutlmemory"),
-    SemanticCheck::new(
-        "CPackageInfo::GetPackageInfo",
-        get_package_info_evidence,
-        "package map",
-    )
-    .labelled("CPackageInfo::GetPackageInfo package map"),
-    SemanticCheck::new(
-        "CUser::RemoveSiteLicenses",
-        remove_site_licenses_evidence,
-        "site-license",
-    ),
-    SemanticCheck::new(
-        "LoadDepotDecryptionKey",
-        load_depot_key_evidence,
-        "args=depot key buffer",
-    ),
-    SemanticCheck::derived(
-        "SetEnvString",
-        set_env_string_evidence,
-        set_env_string_detail,
-    ),
-    SemanticCheck::new(
-        "CSteamEngine::SetAPICallResult",
-        set_api_call_result_evidence,
-        "SysV",
-    ),
-    SemanticCheck::derived(
-        "CSteamEngine::RegisterInternalCallback",
-        register_internal_callback_evidence,
-        register_internal_callback_detail,
-    )
-    .labelled("CSteamEngine::RegisterInternalCallback wrapper"),
-    SemanticCheck::new(
-        "CUserInterface::Init",
-        user_interface_init_evidence,
-        "owner setup",
-    )
-    .labelled("CUserInterface::Init owner setup"),
-    SemanticCheck::new(
-        "CUserInterface::~CUserInterface",
-        user_interface_destructor_evidence,
-        "owner cleanup",
-    )
-    .labelled("CUserInterface destructor owner cleanup"),
-    SemanticCheck::new(
-        "CUser::MarkLicenseAsChanged",
-        mark_license_changed_evidence,
-        "license",
-    ),
-    SemanticCheck::new(
-        "CWebSocketConnection::BBuildAndAsyncSendFrame",
-        websocket_send_frame_evidence,
-        "websocket",
-    ),
-    SemanticCheck::new(
-        "CWebSocketConnection::PostDelayedCloseWorkItem",
-        websocket_delayed_close_evidence,
-        "CNet",
-    ),
-    SemanticCheck::new(
-        "CWorkThreadPool::AddWorkItem",
-        add_work_item_evidence,
-        "pool",
-    ),
-    SemanticCheck::new(
-        "CFamilySharing::GetLockingAccount",
-        get_locking_account_evidence,
-        "family library lock lookup",
-    ),
-    SemanticCheck::new(
-        "CHTTPRequestJob::Start",
-        http_request_job_start_evidence,
-        "start",
-    ),
-    SemanticCheck::new("CNetPacket::Alloc", cnet_packet_alloc_evidence, "allocator"),
-    SemanticCheck::new(
-        "CNetPacket::Init",
-        cnet_packet_init_evidence,
-        "argument stores into packet fields",
-    ),
-    SemanticCheck::new(
-        "CNetPacket::Release",
-        cnet_packet_release_evidence,
-        "refcount decrement",
-    ),
-];
+/// Platform an arm64 client is built for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Platform {
+    Macos,
+    Linux,
+}
+
+/// The steamclient validators, which differ between platforms only in the
+/// `CSteamEngine::RegisterInternalCallback` shape each one hooks.
+macro_rules! steamclient_checks {
+    ($register_internal_callback:expr) => {
+        &[
+            SemanticCheck::new(
+                "CUser::CheckAppOwnership",
+                check_app_ownership_evidence,
+                "ownership result + license state",
+            ),
+            SemanticCheck::new(
+                "CUser::GetSubscribedApps",
+                get_subscribed_apps_evidence,
+                "args=appid-list flags",
+            ),
+            SemanticCheck::new(
+                "CCMConnection::RecvPkt",
+                ccm_recv_pkt_evidence,
+                "packet wrapper + downstream dispatch",
+            ),
+            SemanticCheck::new(
+                "CShaderCacheManager::GetShaderCacheDepot",
+                get_shader_cache_depot_evidence,
+                "local app-info shader depot accessor",
+            )
+            .labelled("CShaderCacheManager::GetShaderCacheDepot accessor"),
+            SemanticCheck::new(
+                "BuildDepotDependency",
+                build_depot_dependency_evidence,
+                "args=depot dependency",
+            ),
+            SemanticCheck::new(
+                "CConfigStore::WriteVdfFile",
+                write_vdf_file_evidence,
+                "vdf write path",
+            ),
+            SemanticCheck::new(
+                "CUser::SpawnProcess",
+                spawn_process_evidence,
+                "spawn process args",
+            ),
+            SemanticCheck::new(
+                "CUser::BuildSpawnEnvBlock",
+                build_spawn_env_block_evidence,
+                "spawn env builder",
+            ),
+            SemanticCheck::new("CUtlMemory::Grow", cutl_memory_grow_evidence, "cutlmemory"),
+            SemanticCheck::new(
+                "CPackageInfo::GetPackageInfo",
+                get_package_info_evidence,
+                "package map",
+            )
+            .labelled("CPackageInfo::GetPackageInfo package map"),
+            SemanticCheck::new(
+                "CUser::RemoveSiteLicenses",
+                remove_site_licenses_evidence,
+                "site-license",
+            ),
+            SemanticCheck::new(
+                "LoadDepotDecryptionKey",
+                load_depot_key_evidence,
+                "args=depot key buffer",
+            ),
+            SemanticCheck::derived(
+                "SetEnvString",
+                set_env_string_evidence,
+                set_env_string_detail,
+            ),
+            SemanticCheck::new(
+                "CSteamEngine::SetAPICallResult",
+                set_api_call_result_evidence,
+                "SysV",
+            ),
+            $register_internal_callback,
+            SemanticCheck::new(
+                "CUserInterface::Init",
+                user_interface_init_evidence,
+                "owner setup",
+            )
+            .labelled("CUserInterface::Init owner setup"),
+            SemanticCheck::new(
+                "CUserInterface::~CUserInterface",
+                user_interface_destructor_evidence,
+                "owner cleanup",
+            )
+            .labelled("CUserInterface destructor owner cleanup"),
+            SemanticCheck::new(
+                "CUser::MarkLicenseAsChanged",
+                mark_license_changed_evidence,
+                "license",
+            ),
+            SemanticCheck::new(
+                "CWebSocketConnection::BBuildAndAsyncSendFrame",
+                websocket_send_frame_evidence,
+                "websocket",
+            ),
+            SemanticCheck::new(
+                "CWebSocketConnection::PostDelayedCloseWorkItem",
+                websocket_delayed_close_evidence,
+                "CNet",
+            ),
+            SemanticCheck::new(
+                "CWorkThreadPool::AddWorkItem",
+                add_work_item_evidence,
+                "pool",
+            ),
+            SemanticCheck::new(
+                "CFamilySharing::GetLockingAccount",
+                get_locking_account_evidence,
+                "family library lock lookup",
+            ),
+            SemanticCheck::new(
+                "CHTTPRequestJob::Start",
+                http_request_job_start_evidence,
+                "start",
+            ),
+            SemanticCheck::new("CNetPacket::Alloc", cnet_packet_alloc_evidence, "allocator"),
+            SemanticCheck::new(
+                "CNetPacket::Init",
+                cnet_packet_init_evidence,
+                "argument stores into packet fields",
+            ),
+            SemanticCheck::new(
+                "CNetPacket::Release",
+                cnet_packet_release_evidence,
+                "refcount decrement",
+            ),
+        ]
+    };
+}
+
+/// macOS hooks the engine method `(engine, handler)`: its callers inline the
+/// global wrapper.
+const MACOS_STEAMCLIENT_CHECKS: &[SemanticCheck] = steamclient_checks!(SemanticCheck::new(
+    "CSteamEngine::RegisterInternalCallback",
+    register_internal_callback_method_evidence,
+    "two-argument",
+)
+.labelled("CSteamEngine::RegisterInternalCallback method"));
+
+/// Linux hooks the one-argument wrapper `(handler)`, which inlines the method
+/// and uses the global engine.
+const LINUX_STEAMCLIENT_CHECKS: &[SemanticCheck] = steamclient_checks!(SemanticCheck::new(
+    "CSteamEngine::RegisterInternalCallback",
+    register_internal_callback_wrapper_evidence,
+    "one-argument",
+)
+.labelled("CSteamEngine::RegisterInternalCallback wrapper"));
 
 const STEAMUI_CHECKS: &[SemanticCheck] = &[
     SemanticCheck::new(
@@ -177,11 +203,12 @@ const STEAMUI_CHECKS: &[SemanticCheck] = &[
     ),
 ];
 
-/// Validators registered for one library.
-pub(super) fn checks(module: &str) -> &'static [SemanticCheck] {
-    match module {
-        "steamclient" => STEAMCLIENT_CHECKS,
-        "steamui" => STEAMUI_CHECKS,
+/// Validators registered for one library of one platform.
+pub(super) fn checks(module: &str, platform: Platform) -> &'static [SemanticCheck] {
+    match (module, platform) {
+        ("steamclient", Platform::Macos) => MACOS_STEAMCLIENT_CHECKS,
+        ("steamclient", Platform::Linux) => LINUX_STEAMCLIENT_CHECKS,
+        ("steamui", _) => STEAMUI_CHECKS,
         _ => &[],
     }
 }
@@ -1059,32 +1086,17 @@ fn set_api_call_result_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
     ]))
 }
 
-/// `CSteamEngine::RegisterInternalCallback`: rejects a handler with a manager
-/// already set or a negative callback ID, appends it to the pending list under
-/// the engine lock and stores the engine in it. macOS hooks the engine method
-/// `(engine, handler)` because its callers inline the global wrapper; Linux
-/// hooks the one-argument wrapper `(handler)`, which inlines the method and
-/// uses the global engine. Each platform accepts only the shape it hooks, told
-/// apart by the image header the code starts with.
-fn register_internal_callback_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    register_internal_callback_shape(code, offset, internal_callback_shape(code)?)
+/// `CSteamEngine::RegisterInternalCallback(engine, handler)`: rejects a
+/// handler with a manager already set or a negative callback ID, appends it to
+/// the pending list under the engine lock and stores the engine in it.
+fn register_internal_callback_method_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
+    register_internal_callback_shape(code, offset, InternalCallbackShape::Method)
 }
 
-fn register_internal_callback_detail(code: &[u8], _offset: usize) -> Option<&'static str> {
-    Some(match internal_callback_shape(code)? {
-        InternalCallbackShape::Method => "two-argument",
-        InternalCallbackShape::Wrapper => "one-argument",
-    })
-}
-
-/// The shape hooked in the image `code` starts with: the method in Mach-O
-/// images, the wrapper in ELF images.
-fn internal_callback_shape(code: &[u8]) -> Option<InternalCallbackShape> {
-    match code.get(..4)? {
-        [0xCF, 0xFA, 0xED, 0xFE] => Some(InternalCallbackShape::Method),
-        b"\x7fELF" => Some(InternalCallbackShape::Wrapper),
-        _ => None,
-    }
+/// The global `RegisterInternalCallback(handler)` wrapper with the method
+/// inlined: the same checks against the global engine.
+fn register_internal_callback_wrapper_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
+    register_internal_callback_shape(code, offset, InternalCallbackShape::Wrapper)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1896,7 +1908,7 @@ mod tests {
     use super::*;
 
     fn validate(name: &str, code: &[u8], offset: usize) -> Option<&'static str> {
-        checks("steamclient")
+        checks("steamclient", Platform::Macos)
             .iter()
             .find(|check| check.name == name)
             .expect("validator is registered")
@@ -1973,17 +1985,35 @@ mod tests {
 
     #[test]
     fn every_arm64_pattern_has_a_validator() {
-        for entry in crate::registry::EMBEDDED_MACOS_ARM64
-            .iter()
-            .chain(crate::registry::EMBEDDED_LINUX_ARM64)
-        {
-            assert!(
-                checks(entry.module)
-                    .iter()
-                    .any(|check| check.name == entry.name),
-                "missing arm64 validator for {}",
-                entry.name
-            );
+        for (platform, entries) in [
+            (Platform::Macos, crate::registry::EMBEDDED_MACOS_ARM64),
+            (Platform::Linux, crate::registry::EMBEDDED_LINUX_ARM64),
+        ] {
+            for entry in entries {
+                assert!(
+                    checks(entry.module, platform)
+                        .iter()
+                        .any(|check| check.name == entry.name),
+                    "missing {platform:?} validator for {}",
+                    entry.name
+                );
+            }
         }
+    }
+
+    #[test]
+    fn each_platform_registers_the_internal_callback_shape_it_hooks() {
+        let detail = |platform| {
+            let check = checks("steamclient", platform)
+                .iter()
+                .find(|check| check.name == "CSteamEngine::RegisterInternalCallback")
+                .expect("validator is registered");
+            match check.detail {
+                super::super::Detail::Fixed(detail) => detail,
+                super::super::Detail::Derived(_) => panic!("shape is fixed per platform"),
+            }
+        };
+        assert_eq!(detail(Platform::Macos), "two-argument");
+        assert_eq!(detail(Platform::Linux), "one-argument");
     }
 }

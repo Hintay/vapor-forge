@@ -165,17 +165,15 @@ fn print_patterns(
     for (name, rva) in located.iter() {
         println!("  OK   {name:58} 0x{rva:x}");
     }
-    let resolved = if module == "steamui" {
-        format!("{:?}", analysis.resolve_steamui(&located))
+    let resolved: Vec<Option<u32>> = if module == "steamui" {
+        let targets = analysis.resolve_steamui(&located);
+        located.keys().map(|name| targets.rva_of(name)).collect()
     } else {
-        format!("{:?}", analysis.resolve(&located))
+        let targets = analysis.resolve(&located);
+        located.keys().map(|name| targets.rva_of(name)).collect()
     };
-    for (name, rva) in located.iter() {
-        let rva_text = rva.to_string();
-        let listed = resolved
-            .split(|c: char| !c.is_ascii_digit())
-            .any(|number| number == rva_text);
-        if !listed {
+    for ((name, &rva), resolved) in located.iter().zip(resolved) {
+        if resolved != Some(rva) {
             return Err(format!(
                 "{name}: 0x{rva:x} is not among the resolved targets"
             ));

@@ -1,7 +1,7 @@
 use tracing::{debug, error, warn};
-use vapor_forge_patterns::registry::PatternLookup;
 #[cfg(not(target_arch = "aarch64"))]
 use vapor_forge_patterns::registry::{FollowMode, PatternVariantLookup};
+use vapor_forge_patterns::registry::{PatternArchitecture, PatternLookup};
 #[cfg(not(target_arch = "aarch64"))]
 use vapor_forge_patterns::{
     find_prologue_upwards, follow_last_call_before_ret, follow_relative_call, Pattern,
@@ -9,6 +9,12 @@ use vapor_forge_patterns::{
 
 #[cfg(not(target_arch = "aarch64"))]
 const MAX_CALLSITE_MATCHES: usize = 256;
+
+/// The platform whose validators check this build's Steam modules.
+pub(crate) const PLATFORM: PatternArchitecture = match PatternArchitecture::current() {
+    Some(platform) => platform,
+    None => panic!("no Steam client patterns for this target"),
+};
 
 pub(crate) struct CodeRegion {
     pub(crate) base: usize,
@@ -57,11 +63,7 @@ pub(crate) fn validate_resolved_pattern(
         return false;
     };
     match vapor_forge_patterns::validators::validate_live_pattern(
-        module,
-        vapor_forge_patterns::scan::CodeArch::CURRENT,
-        name,
-        code.bytes,
-        offset,
+        module, PLATFORM, name, code.bytes, offset,
     ) {
         Ok(()) => {
             debug!(hook = name, "pattern semantic validation passed");
@@ -198,7 +200,7 @@ pub(crate) fn resolve_pattern_entry(
         vaddr: code.base as u64,
     };
     let accept = |bytes: &[u8], name: &str, offset: usize| {
-        vapor_forge_patterns::validators::validator(module, CodeArch::CURRENT, name)
+        vapor_forge_patterns::validators::validator(module, PLATFORM, name)
             .is_some_and(|check| check.validate(bytes, offset).is_some())
     };
     match resolve_entry_group_with(&view, &variants, Some(&accept)) {
@@ -331,11 +333,7 @@ fn resolve_entry_match(
         }
         [offset] => vec![*offset],
         _ => {
-            let check = vapor_forge_patterns::validators::validator(
-                module,
-                vapor_forge_patterns::scan::CodeArch::CURRENT,
-                name,
-            )?;
+            let check = vapor_forge_patterns::validators::validator(module, PLATFORM, name)?;
             matches
                 .iter()
                 .copied()

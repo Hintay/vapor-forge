@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use vapor_forge_patterns::elf::{ElfImage, ExecutableSegment};
 use vapor_forge_patterns::macho::is_macho;
 use vapor_forge_patterns::registry::{
-    parse_toml_patterns, FollowMode, PatternDef, RuntimePatternEntry, SteamBinaryFamily,
-    EMBEDDED_PATTERNS,
+    parse_toml_patterns, FollowMode, PatternArchitecture, PatternDef, RuntimePatternEntry,
+    SteamBinaryFamily, EMBEDDED_PATTERNS,
 };
 use vapor_forge_patterns::scan::{scan_code, CodeView, ModuleScanReport, PatternRef};
 use vapor_forge_patterns::validators::{
@@ -287,13 +287,13 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
     );
 
     let code = CodeView::from_file(&data)?;
-    let report = resolve_and_report(module, path, &code, &variants)?;
+    let (platform, semantic_arch) = match segment.elf_class {
+        ElfClass::Elf64 => (PatternArchitecture::X86_64, SemanticArch::X86_64),
+        ElfClass::Elf32 => (PatternArchitecture::X86, SemanticArch::X86),
+    };
+    let report = resolve_and_report(module, path, &code, platform, &variants)?;
     let mut failed = report.failure_count() > 0;
     let resolved: HashMap<_, _> = resolved_targets(&report).collect();
-    let semantic_arch = match segment.elf_class {
-        ElfClass::Elf64 => SemanticArch::X86_64,
-        ElfClass::Elf32 => SemanticArch::X86,
-    };
 
     if module == "steamclient" {
         failed |= scan_engine_work_item_layout(&data, &segment);
@@ -319,7 +319,7 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
             SemanticArch::X86 => scan_steamui32_layouts(segment.bytes, segment.vaddr, &resolved),
         };
     }
-    failed |= scan_semantic_coverage(module, code.arch, &variants);
+    failed |= scan_semantic_coverage(module, platform, &variants);
     println!();
 
     Ok(failed)
@@ -332,10 +332,11 @@ fn resolve_and_report(
     module: &str,
     path: &Path,
     code: &CodeView<'_>,
+    platform: PatternArchitecture,
     variants: &[PatternRef<'_>],
 ) -> Result<ModuleScanReport, String> {
     let accept = |bytes: &[u8], name: &str, offset: usize| {
-        validators::validator(module, code.arch, name)
+        validators::validator(module, platform, name)
             .is_some_and(|check| check.validate(bytes, offset).is_some())
     };
     let report = scan_code(module, path, code, variants, Some(&accept))?;
@@ -388,6 +389,11 @@ fn scan_arm64_module(
     patterns: &PatternSet,
 ) -> Result<bool, String> {
     let code = CodeView::from_file(data)?;
+    let platform = if is_macho(data) {
+        PatternArchitecture::MacosArm64
+    } else {
+        PatternArchitecture::LinuxArm64
+    };
     let variants = patterns.module_variants(module)?;
     println!(
         "{}: {} source={} arch={} text_file_off=0x{:x} text_vaddr=0x{:x} text_size=0x{:x} functions={}",
@@ -400,7 +406,7 @@ fn scan_arm64_module(
         code.bytes.len(),
         code.function_starts.len()
     );
-    let report = resolve_and_report(module, path, &code, &variants)?;
+    let report = resolve_and_report(module, path, &code, platform, &variants)?;
     let mut failed = report.failure_count() > 0;
     let resolved: Vec<_> = resolved_targets(&report).collect();
     let target = |name: &str| {
@@ -432,11 +438,11 @@ fn scan_arm64_module(
         }
     }
     for &(name, offset) in &resolved {
-        let label = validators::checks(module, code.arch)
+        let label = validators::checks(module, platform)
             .iter()
             .find(|check| check.name == name)
             .map_or(Cow::Borrowed(name), |check| check.label());
-        match validators::validate_live_pattern(module, code.arch, name, code.bytes, offset) {
+        match validators::validate_live_pattern(module, platform, name, code.bytes, offset) {
             Ok(()) => println!("  OK   {label}"),
             Err(error) => {
                 failed = true;
@@ -460,7 +466,7 @@ fn scan_arm64_module(
     if module == "steamclient" {
         failed |= scan_arm64_steamclient_layouts(&code, &resolved_at, &got);
     }
-    failed |= scan_semantic_coverage(module, code.arch, &variants);
+    failed |= scan_semantic_coverage(module, platform, &variants);
     println!();
     Ok(failed)
 }

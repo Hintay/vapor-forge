@@ -9,10 +9,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use vapor_forge_patterns::elf::{ElfClass, ElfImage};
 use vapor_forge_patterns::macho::is_macho;
-use vapor_forge_patterns::registry::parse_toml_patterns;
-use vapor_forge_patterns::scan::{
-    scan_module, CodeArch, ModuleScanReport, PatternRef, PatternScanEntry,
-};
+use vapor_forge_patterns::registry::{parse_toml_patterns, PatternArchitecture};
+use vapor_forge_patterns::scan::{scan_module, ModuleScanReport, PatternRef, PatternScanEntry};
 use zip::ZipArchive;
 
 const CDN_BASE: &str = "https://client-update.akamai.steamstatic.com";
@@ -722,21 +720,29 @@ fn scan_library(
     patterns_arm64: &ArmPatterns<'_>,
 ) -> Result<ModuleScanReport, String> {
     let data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let (patterns, arch) = if is_macho(&data) {
-        (patterns_arm64.macos.as_slice(), CodeArch::Arm64)
+    let (patterns, platform) = if is_macho(&data) {
+        (
+            patterns_arm64.macos.as_slice(),
+            PatternArchitecture::MacosArm64,
+        )
     } else {
         let image = ElfImage::parse(&data)?;
         match image.class {
-            _ if image.is_aarch64() => (patterns_arm64.linux.as_slice(), CodeArch::Arm64),
-            ElfClass::Elf32 => (patterns_x86, CodeArch::X86),
-            ElfClass::Elf64 => (patterns_x86_64, CodeArch::X86_64),
+            _ if image.is_aarch64() => (
+                patterns_arm64.linux.as_slice(),
+                PatternArchitecture::LinuxArm64,
+            ),
+            ElfClass::Elf32 => (patterns_x86, PatternArchitecture::X86),
+            ElfClass::Elf64 => (patterns_x86_64, PatternArchitecture::X86_64),
         }
     };
     // Several matches of one pattern are settled by the entry's registered
     // body validator, the rule the runtime applies as well.
     let accept = |code: &[u8], name: &str, offset: usize| {
-        vapor_forge_patterns::validators::validate_live_pattern(module, arch, name, code, offset)
-            .is_ok()
+        vapor_forge_patterns::validators::validate_live_pattern(
+            module, platform, name, code, offset,
+        )
+        .is_ok()
     };
     scan_module(module, path, &data, patterns, Some(&accept))
 }

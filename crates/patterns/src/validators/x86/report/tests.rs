@@ -2,8 +2,8 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::elf::ElfClass;
-use crate::registry::{parse_toml_patterns, EMBEDDED_X86, EMBEDDED_X86_64};
-use crate::scan::{resolve_entry_group_with, CodeArch, CodeView, PatternRef};
+use crate::registry::{parse_toml_patterns, PatternArchitecture, EMBEDDED_X86, EMBEDDED_X86_64};
+use crate::scan::{resolve_entry_group_with, CodeView, PatternRef};
 use crate::validators::{has_live_validator, validate_live_pattern};
 
 fn validate(
@@ -1074,7 +1074,7 @@ fn cuser_adapter_resolution_follows_wrapper_to_implementation() {
 fn rejects_unregistered_runtime_semantics() {
     let error = validate_live_pattern(
         "steamclient",
-        CodeArch::X86_64,
+        PatternArchitecture::X86_64,
         "Unknown::Function",
         &[0xc3],
         0,
@@ -1087,7 +1087,7 @@ fn rejects_unregistered_runtime_semantics() {
 fn rejects_unrelated_function_body() {
     assert!(validate_live_pattern(
         "steamclient",
-        CodeArch::X86_64,
+        PatternArchitecture::X86_64,
         "CSteamEngine::SetAPICallResult",
         &[0xc3; 128],
         0,
@@ -1098,11 +1098,11 @@ fn rejects_unrelated_function_body() {
 #[test]
 fn every_embedded_pattern_has_x86_and_x64_runtime_validation() {
     for entry in EMBEDDED_X86.iter().chain(EMBEDDED_X86_64) {
-        for arch in [CodeArch::X86, CodeArch::X86_64] {
+        for platform in [PatternArchitecture::X86, PatternArchitecture::X86_64] {
             assert!(
-                has_live_validator(entry.module, arch, entry.name),
+                has_live_validator(entry.module, platform, entry.name),
                 "missing {} validator for {}",
-                arch.label(),
+                platform.as_str(),
                 entry.name
             );
         }
