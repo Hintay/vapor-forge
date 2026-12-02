@@ -274,6 +274,116 @@ mod x86_64 {
         );
         assert!(image.interface("IClientApps").is_err());
     }
+
+    /// The sample as the loader maps it at `BASE`: an ELF header and program
+    /// headers, the segments at their addresses, pointers relocated and the
+    /// data covered by `PT_GNU_RELRO`, and an `.eh_frame_hdr` for the
+    /// function table.
+    const BASE: u64 = 0x7f00_0000_0000;
+    const EH_FRAME: u64 = 0x8000;
+
+    fn loaded(sample: &Sample) -> Vec<u8> {
+        let starts: Vec<(u64, u64, bool)> = sample.at[..8]
+            .windows(2)
+            .map(|pair| (pair[0], pair[1], false))
+            .chain(std::iter::once((sample.at[7], sample.at[7] + 1, false)))
+            .collect();
+        let eh = crate::elf_module::tests::eh_frame(EH_FRAME, &starts);
+        let mut memory = vec![0u8; EH_FRAME as usize + eh.len()];
+        let mut put = |at: u64, bytes: &[u8]| {
+            memory[at as usize..at as usize + bytes.len()].copy_from_slice(bytes)
+        };
+        put(CODE, &sample.code);
+        put(RODATA, &sample.rodata);
+        put(DATA, &sample.data);
+        put(EH_FRAME, &eh);
+        for (slot, target) in
+            RelativeRelocations::from_table(&sample.rela, R_X86_64_RELATIVE as u32).iter()
+        {
+            put(slot, &(BASE + target).to_le_bytes());
+        }
+        // (type, flags, vaddr, size): loads R, R+X, R, R+W and R, then
+        // PT_GNU_RELRO and PT_GNU_EH_FRAME.
+        let headers: [(u32, u32, u64, u64); 7] = [
+            (1, 4, 0, 0x1000),
+            (1, 5, CODE, sample.code.len() as u64),
+            (1, 4, RODATA, sample.rodata.len() as u64),
+            (1, 6, DATA, sample.data.len() as u64),
+            (1, 4, EH_FRAME, eh.len() as u64),
+            (0x6474_e552, 4, DATA, sample.data.len() as u64),
+            (0x6474_e550, 4, EH_FRAME, eh.len() as u64),
+        ];
+        let mut header = vec![0u8; 64];
+        header[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        header[16..20].copy_from_slice(&[3, 0, 62, 0]);
+        header[32..40].copy_from_slice(&64u64.to_le_bytes());
+        header[54..56].copy_from_slice(&56u16.to_le_bytes());
+        header[56..58].copy_from_slice(&(headers.len() as u16).to_le_bytes());
+        for (kind, flags, vaddr, size) in headers {
+            header.extend_from_slice(&kind.to_le_bytes());
+            header.extend_from_slice(&flags.to_le_bytes());
+            for word in [vaddr, vaddr, vaddr, size, size, 0x1000] {
+                header.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        put(0, &header);
+        memory
+    }
+
+    #[test]
+    fn a_mapped_image_answers_like_its_file() {
+        let sample = sample();
+        let file = image(&sample);
+        let memory = loaded(&sample);
+        let read = |address: u64, len: usize| {
+            let start = usize::try_from(address.checked_sub(BASE)?).ok()?;
+            memory.get(start..start.checked_add(len)?)
+        };
+        let mapped = Image::mapped_elf(BASE, &read).unwrap();
+
+        assert_eq!(mapped.arch(), Arch::X86_64);
+        assert_eq!(mapped.code().address, CODE);
+        assert_eq!(mapped.strings("Name"), file.strings("Name"));
+        assert_eq!(
+            mapped.functions_referencing_string("Name"),
+            file.functions_referencing_string("Name")
+        );
+        assert_eq!(mapped.callers(sample.at[1]), file.callers(sample.at[1]));
+        assert_eq!(mapped.vtables_of("CUser"), file.vtables_of("CUser"));
+        assert_eq!(
+            mapped.subobject_vtable("CUser", "IClientUser"),
+            file.subobject_vtable("CUser", "IClientUser")
+        );
+        assert_eq!(
+            mapped.interface("IClientUser").unwrap(),
+            file.interface("IClientUser").unwrap()
+        );
+        assert_eq!(
+            mapped.implementation("CUser", "IClientUser", "GetAppOwnershipInfo"),
+            file.implementation("CUser", "IClientUser", "GetAppOwnershipInfo")
+        );
+        // Relocated pointers are read back as image addresses.
+        assert_eq!(mapped.pointer_at(DATA + 8), Some(RODATA + 7 + 14 + 17));
+        assert_eq!(
+            mapped.pointers_to(DATA + 0x30),
+            file.pointers_to(DATA + 0x30)
+        );
+    }
+
+    #[test]
+    fn a_mapped_image_leaves_out_data_the_loader_keeps_writable() {
+        let sample = sample();
+        let mut memory = loaded(&sample);
+        // Without PT_GNU_RELRO, the data segment is not read.
+        memory[64 + 5 * 56..64 + 5 * 56 + 4].copy_from_slice(&0u32.to_le_bytes());
+        let read = |address: u64, len: usize| {
+            let start = usize::try_from(address.checked_sub(BASE)?).ok()?;
+            memory.get(start..start.checked_add(len)?)
+        };
+        let mapped = Image::mapped_elf(BASE, &read).unwrap();
+        assert!(mapped.segments().iter().all(|segment| !segment.writable));
+        assert!(mapped.vtables_of("CUser").is_empty());
+    }
 }
 
 mod i686 {

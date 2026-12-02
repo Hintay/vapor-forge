@@ -3,7 +3,6 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::elf::ElfClass;
 use crate::registry::{parse_toml_patterns, PatternArchitecture, EMBEDDED_X86, EMBEDDED_X86_64};
-use crate::scan::{resolve_entry_group_with, CodeView, PatternRef};
 use crate::validators::{has_live_validator, validate_live_pattern};
 
 fn validate(
@@ -341,24 +340,18 @@ fn packet_allocator32(allocator_from_global: bool, size: i32) -> Vec<u8> {
 }
 
 #[test]
-fn packet_allocator32_matches_both_allocator_lookup_forms() {
-    let patterns =
-        parse_toml_patterns(include_str!("../../../../../../res/targets/linux-x86.toml")).unwrap();
-    let entry = patterns
-        .iter()
-        .find(|(name, _)| name == "CNetPacket::Alloc")
-        .unwrap();
+fn packet_allocator32_accepts_both_allocator_lookup_forms() {
     for (from_global, size) in [(false, 0x20), (true, 0x3c)] {
         let mut code = vec![0x90; 0x20];
         code.extend(packet_allocator32(from_global, size));
-        // The allocator is the function starting at 0x20.
-        let view = CodeView {
-            function_starts: vec![0x20].into(),
-            ..CodeView::raw(&code, vapor_forge_patterns::scan::CodeArch::X86)
-        };
-        let result = resolve_entry_group_with(&view, &[PatternRef::from(entry)], None).unwrap();
-        assert_eq!(result.target_offset, 0x20);
-        assert_eq!(result.match_count, 1);
+        validate_live_pattern(
+            "steamclient",
+            PatternArchitecture::X86,
+            "CNetPacket::Alloc",
+            &code,
+            0x20,
+        )
+        .unwrap();
     }
 }
 

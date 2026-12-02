@@ -32,10 +32,12 @@ use crate::msvc_vtable::{PeImage, RttiVtable};
 mod code;
 mod functions;
 mod ipc;
+mod mapped;
 mod vtables;
 
 pub use code::{Event, References};
 pub use ipc::{Interface, InterfaceMethod};
+pub use mapped::Memory;
 pub use vtables::Vtable;
 
 /// Instruction set of the image's code.
@@ -77,6 +79,8 @@ pub struct Segment<'a> {
     pub address: u64,
     pub bytes: &'a [u8],
     pub executable: bool,
+    /// Whether the loader writes to the segment: it holds the pointers it
+    /// relocates.
     pub writable: bool,
 }
 
@@ -107,6 +111,9 @@ enum Pointers<'a> {
     Chained,
     /// PE absolute pointers, relative to this base.
     Based(u64),
+    /// Pointers the loader has already relocated, in a mapped image: the
+    /// word, cut to `mask`, less the image's `slide`.
+    Loaded { slide: u64, mask: u64 },
 }
 
 /// The function table of the code.
@@ -276,9 +283,15 @@ impl<'a> Image<'a> {
         ))
     }
 
-    /// An x86-64 image of `code` alone, whose functions start at `starts`.
+    /// An x86-64 image of `code` and read-only `data` segments, whose
+    /// functions start at `starts`.
     #[cfg(test)]
-    pub(crate) fn x86_64_for_tests(code: &'a [u8], address: u64, starts: &[u64]) -> Self {
+    pub(crate) fn x86_64_for_tests(
+        code: &'a [u8],
+        address: u64,
+        data: &[(u64, &'a [u8])],
+        starts: &[u64],
+    ) -> Self {
         let code = Segment {
             address,
             bytes: code,
@@ -289,10 +302,18 @@ impl<'a> Image<'a> {
             .iter()
             .map(|&start| (start - address) as usize)
             .collect::<Vec<_>>();
+        let segments = std::iter::once(code)
+            .chain(data.iter().map(|&(address, bytes)| Segment {
+                address,
+                bytes,
+                executable: false,
+                writable: false,
+            }))
+            .collect();
         Self::new(
             Format::Elf,
             Arch::X86_64,
-            vec![code],
+            segments,
             code,
             Functions::Starts(FunctionStarts::from(offsets)),
             Pointers::Stored,
@@ -359,6 +380,17 @@ impl<'a> Image<'a> {
         self.code
     }
 
+    /// The lowest address of the image, page aligned: where offsets in its
+    /// indexes count from.
+    fn origin(&self) -> u64 {
+        self.segments
+            .iter()
+            .map(|segment| segment.address)
+            .min()
+            .unwrap_or(self.code.address)
+            & !0xfff
+    }
+
     fn segment_of(&self, address: u64) -> Option<&Segment<'a>> {
         self.segments
             .iter()
@@ -389,6 +421,15 @@ impl<'a> Image<'a> {
         Some(match bytes.len() {
             4 => i64::from(i32::from_le_bytes(bytes.try_into().ok()?)),
             _ => i64::from_le_bytes(bytes.try_into().ok()?),
+        })
+    }
+
+    /// The pointer-sized word at `address`, as stored, zero-extended.
+    pub fn word_at(&self, address: u64) -> Option<u64> {
+        let bytes = self.read(address, self.arch.word_size())?;
+        Some(match bytes.len() {
+            4 => u64::from(u32::from_le_bytes(bytes.try_into().ok()?)),
+            _ => u64::from_le_bytes(bytes.try_into().ok()?),
         })
     }
 
@@ -454,6 +495,7 @@ impl<'a> Image<'a> {
                 raw & 0xF_FFFF_FFFF
             }
             Pointers::Based(base) => (self.signed_word_at(slot)? as u64).checked_sub(*base)?,
+            Pointers::Loaded { slide, mask } => (self.word_at(slot)? & mask).checked_sub(*slide)?,
         };
         (target != 0 && self.segment_of(target).is_some()).then_some(target)
     }
@@ -490,8 +532,15 @@ impl<'a> Image<'a> {
                 .collect();
         }
         let word = self.arch.word_size();
+        // A mapped image holds relocated pointers only in the segments the
+        // loader wrote to.
+        let loaded = matches!(self.pointers, Pointers::Loaded { .. });
         let mut out = Vec::new();
-        for segment in self.segments.iter().filter(|segment| !segment.executable) {
+        for segment in self
+            .segments
+            .iter()
+            .filter(|segment| !segment.executable && (!loaded || segment.writable))
+        {
             let first = segment.address.next_multiple_of(word as u64);
             let mut slot = first;
             while slot + word as u64 <= segment.address + segment.bytes.len() as u64 {

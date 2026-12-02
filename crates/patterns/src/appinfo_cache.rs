@@ -18,7 +18,7 @@
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
 use crate::code_search::functions_containing;
-use crate::elf_module::ElfModule;
+use crate::image::Image;
 use crate::x86::{is_immediate32, near_call_target, written_registers};
 
 const SITE_LICENSE_WINDOW: usize = 0x240;
@@ -451,15 +451,14 @@ enum Held {
 /// cache_offset`, and sets the unknown flag byte in the record returned. Both
 /// functions are found by the profiling scope names they open; of the
 /// functions opening `GetOrAddAppData`, the lookup is the one whose result is
-/// flagged. The tree layout is read from that lookup.
-pub fn locate_by_scopes(module: &ElfModule<'_>) -> Result<AppInfoLookup, String> {
-    let functions = module.functions()?;
-    let code = module.code().ok_or("the module has no code segment")?;
+/// flagged. The tree layout is read from that lookup. Addresses are the
+/// image's.
+pub fn locate_by_scopes(image: &Image<'_>) -> Result<AppInfoLookup, String> {
+    let code = image.code();
     let opening = |scope: &str| {
-        functions_containing(
-            module.rip_lea_references(&module.string_vaddrs(scope)),
-            |reference| functions.function_bounds(reference),
-        )
+        functions_containing(image.load_sites(&image.strings(scope)), |site| {
+            image.function_bounds(site)
+        })
     };
     let (mark, mark_end) = match opening(MARK_UNKNOWN_SCOPE)[..] {
         [function] => function,
@@ -473,7 +472,7 @@ pub fn locate_by_scopes(module: &ElfModule<'_>) -> Result<AppInfoLookup, String>
     let lookups = opening(GET_OR_ADD_SCOPE);
     let instructions = decode_window(
         64,
-        code.vaddr as usize,
+        code.address as usize,
         code.bytes,
         mark as usize,
         (mark_end - mark) as usize,
@@ -534,7 +533,7 @@ pub fn locate_by_scopes(module: &ElfModule<'_>) -> Result<AppInfoLookup, String>
     let (lookup, lookup_end) = lookup;
     let tree = decode_tree(
         64,
-        code.vaddr as usize,
+        code.address as usize,
         code.bytes,
         lookup as usize,
         (lookup_end - lookup) as usize,
@@ -1248,8 +1247,6 @@ mod tests {
         }
     }
 
-    const EH_FRAME_HDR: u64 = 0x20_0000;
-
     struct ScopeModule {
         code: Vec<u8>,
         data_start: u64,
@@ -1382,48 +1379,25 @@ mod tests {
         }
     }
 
-    /// `.eh_frame_hdr` with its table, a CIE and one FDE per function.
-    fn eh_frame(functions: &[(u64, u64)]) -> Vec<u8> {
-        let functions = functions
-            .iter()
-            .map(|&(start, end)| (start, end, false))
-            .collect::<Vec<_>>();
-        crate::elf_module::tests::eh_frame(EH_FRAME_HDR, &functions)
-    }
-
-    fn module<'a>(assembled: &'a ScopeModule, eh: &'a [u8]) -> ElfModule<'a> {
-        use crate::elf_module::ModuleSegment;
+    fn image(assembled: &ScopeModule) -> Image<'_> {
         let split = (assembled.data_start - BASE) as usize;
-        ElfModule::new(
-            vec![
-                ModuleSegment {
-                    vaddr: BASE,
-                    bytes: &assembled.code[..split],
-                    executable: true,
-                    writable: false,
-                },
-                ModuleSegment {
-                    vaddr: assembled.data_start,
-                    bytes: &assembled.code[split..],
-                    executable: false,
-                    writable: false,
-                },
-                ModuleSegment {
-                    vaddr: EH_FRAME_HDR,
-                    bytes: eh,
-                    executable: false,
-                    writable: false,
-                },
-            ],
-            Some(EH_FRAME_HDR),
+        let starts: Vec<u64> = assembled
+            .functions
+            .iter()
+            .map(|&(start, _)| start)
+            .collect();
+        Image::x86_64_for_tests(
+            &assembled.code[..split],
+            BASE,
+            &[(assembled.data_start, &assembled.code[split..])],
+            &starts,
         )
     }
 
     #[test]
     fn scopes_locate_the_flagged_lookup_and_its_cache() {
         let assembled = scope_module(true);
-        let eh = eh_frame(&assembled.functions);
-        let lookup = locate_by_scopes(&module(&assembled, &eh)).unwrap();
+        let lookup = locate_by_scopes(&image(&assembled)).unwrap();
         assert_eq!(lookup.rebuild, assembled.mark as usize);
         assert_eq!(lookup.get_app_info, assembled.lookup as usize);
         assert_eq!(lookup.engine_slot, Some(assembled.slot as usize));
@@ -1444,24 +1418,8 @@ mod tests {
     #[test]
     fn scopes_require_a_flagged_lookup() {
         let assembled = scope_module(false);
-        let eh = eh_frame(&assembled.functions);
-        let error = locate_by_scopes(&module(&assembled, &eh)).unwrap_err();
+        let error = locate_by_scopes(&image(&assembled)).unwrap_err();
         assert!(error.contains("flags no looked-up record"), "{error}");
-    }
-
-    #[test]
-    fn function_bounds_come_from_the_fde_ranges() {
-        let assembled = scope_module(true);
-        let eh = eh_frame(&assembled.functions);
-        let module = module(&assembled, &eh);
-        let functions = module.functions().unwrap();
-        for &(start, end) in &assembled.functions {
-            assert_eq!(functions.function_bounds(start), Some((start, end)));
-            assert_eq!(functions.function_bounds(end - 1), Some((start, end)));
-        }
-        // Padding after the last function lies in no function.
-        let (_, last_end) = assembled.functions[2];
-        assert_eq!(functions.function_bounds(last_end), None);
     }
 
     /// The i686 shape: 24-byte nodes, a byte flag read with `movzx`, and the

@@ -9,7 +9,7 @@ const LC_FUNCTION_STARTS: u32 = 0x26;
 const FAT_ARCH_SIZE: usize = 20;
 const SEGMENT_COMMAND_64_SIZE: usize = 72;
 const SECTION_64_SIZE: usize = 80;
-const MACH_HEADER_64_SIZE: usize = 32;
+pub const MACH_HEADER_64_SIZE: usize = 32;
 const MAX_FAT_ARCHES: usize = 16;
 
 /// CPU types a Mach-O slice can carry.
@@ -42,6 +42,19 @@ pub struct MachSegment {
     pub fileoff: u64,
     pub filesize: u64,
     pub initprot: u32,
+    pub flags: u32,
+}
+
+/// `SG_READ_ONLY`: dyld makes the segment read-only once it has applied its
+/// fixups.
+pub const SG_READ_ONLY: u32 = 0x10;
+
+impl MachSegment {
+    /// Whether the segment's contents stay unchanged once dyld has loaded
+    /// the image.
+    pub fn is_read_only_when_loaded(&self) -> bool {
+        self.initprot & 2 == 0 || self.flags & SG_READ_ONLY != 0
+    }
 }
 
 /// A section of a segment: its name and where its contents lie.
@@ -77,7 +90,9 @@ impl<'a> MachOImage<'a> {
         Ok(image)
     }
 
-    fn parse_thin(data: &'a [u8]) -> Result<Self, String> {
+    /// Parse a thin image from `data`, which must hold its header and load
+    /// commands; segment contents are read from `data` by file offset.
+    pub(crate) fn parse_thin(data: &'a [u8]) -> Result<Self, String> {
         if read_u32(data, 0)? != MH_MAGIC_64 {
             return Err("not a 64-bit Mach-O image".to_owned());
         }
@@ -112,6 +127,7 @@ impl<'a> MachOImage<'a> {
                         fileoff: read_u64(data, offset + 40)?,
                         filesize: read_u64(data, offset + 48)?,
                         initprot: read_u32(data, offset + 60)?,
+                        flags: read_u32(data, offset + 68)?,
                     };
                     let count = read_u32(data, offset + 64)? as usize;
                     for index in 0..count {
@@ -164,6 +180,11 @@ impl<'a> MachOImage<'a> {
         self.data
             .get(start..start.saturating_add(len))
             .ok_or_else(|| format!("segment {} extends past EOF", segment.name))
+    }
+
+    /// File offset and size of the `LC_FUNCTION_STARTS` table.
+    pub fn function_starts_table(&self) -> Option<(usize, usize)> {
+        self.function_starts
     }
 
     /// Function entry addresses from `LC_FUNCTION_STARTS`, ascending.

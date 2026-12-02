@@ -265,6 +265,7 @@ impl PatternScanStatus {
 
 /// Scan one library image with the pattern set that matches its
 /// architecture. `path` only selects the library family and labels the report.
+/// A module without patterns scans to an empty report.
 pub fn scan_module(
     module: &str,
     path: &Path,
@@ -288,9 +289,6 @@ pub fn scan_code(
         .copied()
         .filter(|entry| entry.module == module)
         .collect::<Vec<_>>();
-    if variants.is_empty() {
-        return Err(format!("no patterns for module {module:?}"));
-    }
 
     let variants = select_variants_for_library_path(&variants, path);
     let entries = group_variants(&variants)

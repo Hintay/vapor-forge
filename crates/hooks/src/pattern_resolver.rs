@@ -1,8 +1,12 @@
+#[cfg(not(windows))]
+use tracing::info;
 use tracing::{debug, error, warn};
 use vapor_forge_patterns::function_starts::FunctionStarts;
+#[cfg(not(windows))]
+use vapor_forge_patterns::image::Image;
 #[cfg(not(target_arch = "aarch64"))]
 use vapor_forge_patterns::registry::{FollowMode, PatternVariantLookup};
-use vapor_forge_patterns::registry::{PatternArchitecture, PatternLookup};
+use vapor_forge_patterns::registry::{PatternArchitecture, PatternLookup, PatternRegistry};
 #[cfg(not(target_arch = "aarch64"))]
 use vapor_forge_patterns::{follow_last_call_before_ret, follow_relative_call, Pattern};
 
@@ -136,15 +140,21 @@ pub(crate) fn function_starts_of(code: &CodeRegion) -> FunctionStarts<'static> {
     use std::sync::Mutex;
     use vapor_forge_patterns::elf_module::EhFrameHdr;
 
-    static TABLES: Mutex<Vec<(usize, Option<EhFrameHdr<'static>>)>> = Mutex::new(Vec::new());
+    type Table = Option<(EhFrameHdr<'static>, u64)>;
+    static TABLES: Mutex<Vec<(usize, Table)>> = Mutex::new(Vec::new());
     let mut tables = TABLES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let table = match tables.iter().find(|(base, _)| *base == code.base) {
         Some(&(_, table)) => table,
         None => {
-            let table = mapped_module(code)
-                .and_then(|module| module.functions())
+            let table = mapped_image(code)
+                .and_then(|(image, slide)| {
+                    let table = image
+                        .eh_frame_table()
+                        .ok_or("the module has no .eh_frame_hdr")?;
+                    Ok((table, slide))
+                })
                 .inspect_err(|error| {
                     warn!(%error, "pattern resolver: no function starts in the mapped module");
                 })
@@ -153,10 +163,13 @@ pub(crate) fn function_starts_of(code: &CodeRegion) -> FunctionStarts<'static> {
             table
         }
     };
-    table.map_or_else(FunctionStarts::default, |table| FunctionStarts::EhFrame {
-        table,
-        code_vaddr: code.base as u64,
-        code_len: code.bytes.len(),
+    // The table holds image addresses; the region starts `slide` past them.
+    table.map_or_else(FunctionStarts::default, |(table, slide)| {
+        FunctionStarts::EhFrame {
+            table,
+            code_vaddr: (code.base as u64).wrapping_sub(slide),
+            code_len: code.bytes.len(),
+        }
     })
 }
 
@@ -167,15 +180,10 @@ pub(crate) fn function_starts_of(_code: &CodeRegion) -> FunctionStarts<'static> 
     FunctionStarts::default()
 }
 
-/// The module whose code is `code`, as the loader mapped it, addressed by
-/// absolute address. Only ranges its readable mappings cover are read.
+/// The module whose code is `code`, as the loader mapped it, and the slide
+/// from its image addresses to the running process's.
 #[cfg(target_os = "linux")]
-pub(crate) fn mapped_module(
-    code: &CodeRegion,
-) -> Result<vapor_forge_patterns::elf_module::ElfModule<'static>, String> {
-    use vapor_forge_patterns::elf::ElfImage;
-    use vapor_forge_patterns::elf_module::{ElfModule, ModuleSegment};
-
+pub(crate) fn mapped_image(code: &CodeRegion) -> Result<(Image<'static>, u64), String> {
     let entries = vapor_forge_memory::find_proc_self_maps_targets(
         crate::client::install::MAX_TARGET_MAPPINGS,
     )
@@ -185,6 +193,16 @@ pub(crate) fn mapped_module(
         .find(|entry| entry.range.base.0 <= code.base && code.base < entry.range.end.0)
         .map(|entry| entry.path.clone())
         .ok_or("the code mapping is not listed")?;
+    mapped_elf(&entries, &path)
+}
+
+/// The ELF file `path` as the loader mapped it, read in place through the
+/// readable mappings `entries` list for it, and its load base.
+#[cfg(target_os = "linux")]
+pub(crate) fn mapped_elf(
+    entries: &[vapor_forge_memory::ProcMapsEntry],
+    path: &str,
+) -> Result<(Image<'static>, u64), String> {
     let mut readable: Vec<(usize, usize)> = entries
         .iter()
         .filter(|entry| entry.path == path && entry.permissions.starts_with('r'))
@@ -197,7 +215,8 @@ pub(crate) fn mapped_module(
         .map(|entry| entry.range.base.0)
         .min()
         .ok_or("the module header is not mapped")?;
-    let bytes = |start: usize, length: usize| -> Option<&'static [u8]> {
+    let memory = |start: u64, length: usize| -> Option<&'static [u8]> {
+        let start = usize::try_from(start).ok()?;
         let end = start.checked_add(length)?;
         let mut covered = start;
         for &(low, high) in &readable {
@@ -205,35 +224,194 @@ pub(crate) fn mapped_module(
                 covered = high;
             }
         }
-        // SAFETY: the readable mappings of the module cover the whole range.
+        // SAFETY: the module's readable mappings cover the whole range, and
+        // Steam never unloads the modules it loaded.
         (covered >= end).then(|| unsafe { std::slice::from_raw_parts(start as *const u8, length) })
     };
-    let first_mapping_end = readable
+    let image = Image::mapped_elf(base as u64, &memory)?;
+    Ok((image, base as u64))
+}
+
+/// The loaded image named `name` (a file name, as dyld lists it), read in
+/// place, and dyld's slide.
+#[cfg(target_os = "macos")]
+pub(crate) fn mapped_macho(name: &str) -> Result<(Image<'static>, u64), String> {
+    let mapped =
+        vapor_forge_memory::mapped_image(name).ok_or_else(|| format!("{name} is not loaded"))?;
+    let memory = |start: u64, length: usize| -> Option<&'static [u8]> {
+        let start = usize::try_from(start).ok()?;
+        let end = start.checked_add(length)?;
+        mapped
+            .segments
+            .iter()
+            .any(|segment| segment.start <= start && end <= segment.end)
+            // SAFETY: the range lies in one mapped segment of a loaded image,
+            // and Steam never unloads the modules it loaded.
+            .then(|| unsafe { std::slice::from_raw_parts(start as *const u8, length) })
+    };
+    let slide = mapped.slide as u64;
+    let image = Image::mapped_macho(mapped.header as u64, slide, &memory)?;
+    Ok((image, slide))
+}
+
+/// The Steam module whose file name is `name`, as the loader mapped it, and
+/// its slide.
+#[cfg(target_os = "linux")]
+pub(crate) fn mapped_module(name: &str) -> Result<(Image<'static>, u64), String> {
+    let entries = vapor_forge_memory::find_proc_self_maps_targets(
+        crate::client::install::MAX_TARGET_MAPPINGS,
+    )
+    .map_err(|error| format!("proc maps: {error}"))?;
+    let suffix = format!("/{name}");
+    let path = entries
         .iter()
-        .find(|&&(low, _)| low == base)
-        .map(|&(_, high)| high)
-        .ok_or("the module header mapping is not readable")?;
-    let header = bytes(base, first_mapping_end - base).ok_or("the module header is unreadable")?;
-    let image = ElfImage::parse(header)?;
-    let mut segments = Vec::new();
-    // Writable segments are left out: Steam changes them while they are read.
-    for load in image.loads.iter().filter(|load| !load.is_writable()) {
-        let start = base
-            .checked_add(usize::try_from(load.vaddr).map_err(|_| "segment address overflows")?)
-            .ok_or("segment address overflows")?;
-        let length = usize::try_from(load.filesz).map_err(|_| "segment size overflows")?;
-        let mapped = bytes(start, length).ok_or("a module segment is not mapped readable")?;
-        segments.push(ModuleSegment {
-            vaddr: start as u64,
-            bytes: mapped,
-            executable: load.is_executable(),
-            writable: false,
-        });
+        .find(|entry| entry.path.ends_with(&suffix) || entry.path == name)
+        .map(|entry| entry.path.clone())
+        .ok_or_else(|| format!("{name} is not mapped"))?;
+    mapped_elf(&entries, &path)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn mapped_module(name: &str) -> Result<(Image<'static>, u64), String> {
+    mapped_macho(name)
+}
+
+/// The module whose code is `code`, as dyld mapped it, and its slide.
+#[cfg(target_os = "macos")]
+fn mapped_image(code: &CodeRegion) -> Result<(Image<'static>, u64), String> {
+    let name = [
+        vapor_forge_memory::STEAMCLIENT_MODULE,
+        vapor_forge_memory::STEAMUI_MODULE,
+    ]
+    .into_iter()
+    .find(|name| {
+        vapor_forge_memory::loaded_image_text(name).is_some_and(|text| text.base == code.base)
+    })
+    .ok_or("the code region is not a Steam module's")?;
+    mapped_module(name)
+}
+
+/// Addresses the shipped recipes locate in each module, by code region.
+#[cfg(not(windows))]
+type Located = Vec<(String, Result<usize, String>)>;
+
+#[cfg(not(windows))]
+static LOCATED: std::sync::Mutex<Vec<(usize, Located)>> = std::sync::Mutex::new(Vec::new());
+
+/// The address of target `name` of `module`: the registry's pattern when it
+/// holds one (a hotfix may override a located target), otherwise what the
+/// shipped recipe locates.
+pub(crate) fn resolve_target(
+    registry: &PatternRegistry,
+    code: &CodeRegion,
+    module: &str,
+    name: &str,
+) -> Option<usize> {
+    match registry.get(name) {
+        Some(entry) => resolve_pattern_entry(code, name, &entry),
+        None => located_target(module, code, name),
     }
-    Ok(ElfModule::new(
-        segments,
-        image.eh_frame_hdr_vaddr().map(|vaddr| base as u64 + vaddr),
-    ))
+}
+
+/// What the shipped recipe of target `name` locates in `module`, checked by
+/// its semantic validator. Every recipe of the module is evaluated on first
+/// use, over the module as mapped; the image and its indexes are freed
+/// before this returns.
+#[cfg(not(windows))]
+fn located_target(module: &str, code: &CodeRegion, name: &str) -> Option<usize> {
+    let mut located = LOCATED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !located.iter().any(|(base, _)| *base == code.base) {
+        located.push((code.base, locate_module(module, code)));
+    }
+    let targets = &located.iter().find(|(base, _)| *base == code.base)?.1;
+    match targets.iter().find(|(target, _)| target == name) {
+        Some((_, Ok(address))) => {
+            debug!(
+                hook = name,
+                addr = format_args!("0x{address:x}"),
+                "recipe located"
+            );
+            Some(*address)
+        }
+        Some((_, Err(error))) => {
+            warn!(hook = name, %error, "recipe did not locate the target");
+            None
+        }
+        None => {
+            warn!(hook = name, "target has neither a pattern nor a recipe");
+            None
+        }
+    }
+}
+
+/// Windows targets are located by `win_targets`.
+#[cfg(windows)]
+fn located_target(_module: &str, _code: &CodeRegion, name: &str) -> Option<usize> {
+    warn!(hook = name, "pattern not found in registry");
+    None
+}
+
+/// Evaluate every recipe of `module` against its mapping.
+#[cfg(not(windows))]
+fn locate_module(module: &str, code: &CodeRegion) -> Located {
+    use vapor_forge_patterns::itanium_targets;
+    use vapor_forge_patterns::recipe::Table;
+
+    let started = std::time::Instant::now();
+    let table = match Table::embedded(PLATFORM, &itanium_targets::VOCABULARY) {
+        Ok(table) => table,
+        Err(error) => {
+            error!(%error, "shipped recipes are invalid");
+            return Vec::new();
+        }
+    };
+    if !table.entries().iter().any(|entry| entry.module == module) {
+        return Vec::new();
+    }
+    let (image, slide) = match mapped_image(code) {
+        Ok(mapped) => mapped,
+        Err(error) => {
+            warn!(module, %error, "recipes: the module mapping is unreadable");
+            return Vec::new();
+        }
+    };
+    let absolute = |address: u64| {
+        usize::try_from(address.wrapping_add(slide))
+            .ok()
+            .filter(|&absolute| {
+                absolute
+                    .checked_sub(code.base)
+                    .is_some_and(|offset| offset < code.bytes.len())
+            })
+    };
+    let check = |name: &str, address: u64| {
+        let offset = absolute(address).ok_or("outside the module's code")? - code.base;
+        vapor_forge_patterns::validators::validate_live_pattern(
+            module, PLATFORM, name, code.bytes, offset,
+        )
+    };
+    let located: Located = itanium_targets::locate(&image, &table, module, &check)
+        .into_iter()
+        .map(|(name, result)| {
+            let address = result.and_then(|address| {
+                absolute(address).ok_or_else(|| format!("0x{address:x} is outside the code"))
+            });
+            (name, address)
+        })
+        .collect();
+    let index = image.reference_counts();
+    drop(image);
+    info!(
+        module,
+        targets = located.len(),
+        located = located.iter().filter(|(_, result)| result.is_ok()).count(),
+        index_entries = index.map_or(0, |(loads, calls)| loads + calls),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "recipes evaluated"
+    );
+    located
 }
 
 /// Resolve through the shared scan pipeline, which knows arm64 encodings and
@@ -504,4 +682,62 @@ fn resolve_follow_call(
         "no matching call target found"
     );
     None
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod mapped_image_tests {
+    use std::ffi::CStr;
+
+    use super::Image;
+
+    /// A pointer the loader relocates, kept in read-only data once loaded.
+    static POINTER: &CStr = c"vapor-forge mapped image pointer probe";
+
+    /// Loads a string only this test uses.
+    #[inline(never)]
+    fn probe() -> &'static CStr {
+        std::hint::black_box(c"vapor-forge mapped image probe")
+    }
+
+    /// The test binary as the loader mapped it, and its slide.
+    #[cfg(target_os = "linux")]
+    fn mapped_self() -> (Image<'static>, u64) {
+        let exe = std::fs::read_link("/proc/self/exe").unwrap();
+        let entries = vapor_forge_memory::read_self_maps_entries().unwrap();
+        super::mapped_elf(&entries, exe.to_str().unwrap()).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mapped_self() -> (Image<'static>, u64) {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        super::mapped_macho(name).unwrap()
+    }
+
+    #[test]
+    fn the_test_binary_reads_as_a_mapped_image() {
+        let (image, slide) = mapped_self();
+        let at = |address: usize| address as u64 - slide;
+
+        let literal = at(probe().as_ptr() as usize);
+        assert!(image
+            .strings("vapor-forge mapped image probe")
+            .contains(&literal));
+        assert_eq!(
+            image.string_at(literal, 64),
+            Some("vapor-forge mapped image probe")
+        );
+
+        let function = at(probe as fn() -> &'static CStr as usize);
+        assert_eq!(image.function_containing(function), Some(function));
+        assert!(image
+            .function_end(function)
+            .is_some_and(|end| end > function));
+        assert!(image.functions_referencing(&[literal]).contains(&function));
+
+        let target = at(POINTER.as_ptr() as usize);
+        let slot = at(std::ptr::addr_of!(POINTER) as usize);
+        assert_eq!(image.pointer_at(slot), Some(target));
+        assert!(image.pointers_to(target).contains(&slot));
+    }
 }

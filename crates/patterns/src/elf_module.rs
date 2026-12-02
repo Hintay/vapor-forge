@@ -1,9 +1,5 @@
-//! An ELF module addressed by virtual address, built from its file or from
-//! its mapping in the running process. Function bounds come from
-//! `.eh_frame_hdr`'s binary search table and the FDEs it points at, read in
-//! place.
-
-use crate::code_search::{rip_lea_target, whole_string_offsets};
+//! ELF function bounds: `.eh_frame_hdr`'s binary search table and the FDEs
+//! it points at, read in place from a file or from the loader's mapping.
 
 /// `.eh_frame_hdr` encodings this reader accepts: a PC-relative signed 32-bit
 /// `.eh_frame` pointer, an unsigned 32-bit count, and a table of signed 32-bit
@@ -11,90 +7,6 @@ use crate::code_search::{rip_lea_target, whole_string_offsets};
 const EH_PE_PCREL_SDATA4: u8 = 0x1b;
 const EH_PE_UDATA4: u8 = 0x03;
 const EH_PE_DATAREL_SDATA4: u8 = 0x3b;
-
-/// One loaded segment: its virtual address and the bytes it maps.
-#[derive(Clone, Copy, Debug)]
-pub struct ModuleSegment<'a> {
-    pub vaddr: u64,
-    pub bytes: &'a [u8],
-    pub executable: bool,
-    pub writable: bool,
-}
-
-pub struct ElfModule<'a> {
-    segments: Vec<ModuleSegment<'a>>,
-    eh_frame_hdr: Option<u64>,
-}
-
-impl<'a> ElfModule<'a> {
-    pub fn new(segments: Vec<ModuleSegment<'a>>, eh_frame_hdr: Option<u64>) -> Self {
-        Self {
-            segments,
-            eh_frame_hdr,
-        }
-    }
-
-    /// The largest executable segment.
-    pub fn code(&self) -> Option<ModuleSegment<'a>> {
-        self.segments
-            .iter()
-            .filter(|segment| segment.executable)
-            .max_by_key(|segment| segment.bytes.len())
-            .copied()
-    }
-
-    pub fn bytes_at(&self, vaddr: u64, length: usize) -> Option<&'a [u8]> {
-        self.segments.iter().find_map(|segment| {
-            let start = usize::try_from(vaddr.checked_sub(segment.vaddr)?).ok()?;
-            segment.bytes.get(start..start.checked_add(length)?)
-        })
-    }
-
-    /// Addresses of `text` stored as a whole NUL-terminated string in the
-    /// read-only data. Writable segments are skipped: the running process may
-    /// change them while they are read.
-    pub fn string_vaddrs(&self, text: &str) -> Vec<u64> {
-        self.segments
-            .iter()
-            .filter(|segment| !segment.executable && !segment.writable)
-            .flat_map(|segment| {
-                whole_string_offsets(segment.bytes, text)
-                    .into_iter()
-                    .map(|at| segment.vaddr + at as u64)
-            })
-            .collect()
-    }
-
-    /// Addresses of x86-64 `lea reg, [rip + disp32]` instructions in the code
-    /// that load one of `targets`.
-    pub fn rip_lea_references(&self, targets: &[u64]) -> Vec<u64> {
-        let Some(code) = self.code() else {
-            return Vec::new();
-        };
-        (0..code.bytes.len())
-            .filter(|&at| {
-                rip_lea_target(code.bytes, at, code.vaddr)
-                    .is_some_and(|target| targets.contains(&target))
-            })
-            .map(|at| code.vaddr + at as u64)
-            .collect()
-    }
-
-    /// The `.eh_frame_hdr` search table, read in place.
-    pub fn functions(&self) -> Result<EhFrameHdr<'a>, String> {
-        let header = self.eh_frame_hdr.ok_or("the module has no .eh_frame_hdr")?;
-        let segment = self
-            .segments
-            .iter()
-            .find(|segment| {
-                header
-                    .checked_sub(segment.vaddr)
-                    .is_some_and(|at| at < segment.bytes.len() as u64)
-            })
-            .ok_or(".eh_frame_hdr is not in a mapped segment")?;
-        EhFrameHdr::parse(segment.bytes, segment.vaddr, header)
-    }
-}
 
 /// The binary search table of an `.eh_frame_hdr`, read in place from the
 /// segment that holds it: each function start with the address of its FDE,

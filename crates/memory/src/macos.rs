@@ -419,8 +419,8 @@ pub struct LoadedImageText {
 const LC_FUNCTION_STARTS: u32 = 0x26;
 const LC_UUID: u32 = 0x1b;
 
-/// Find the loaded image whose file name is `name` and describe its code.
-pub fn loaded_image_text(name: &str) -> Option<LoadedImageText> {
+/// The header, slide and path of the loaded image whose file name is `name`.
+fn find_loaded_image(name: &str) -> Option<(*const MachHeader64, isize, String)> {
     // SAFETY: dyld's image list accessors are thread-safe.
     let count = unsafe { _dyld_image_count() };
     (0..count).find_map(|index| {
@@ -439,11 +439,42 @@ pub fn loaded_image_text(name: &str) -> Option<LoadedImageText> {
         let path = unsafe { CStr::from_ptr(image_name) }
             .to_string_lossy()
             .into_owned();
-        if path.rsplit('/').next() != Some(name) {
-            return None;
-        }
-        // SAFETY: `header` is the mapped header of this loaded image.
-        unsafe { image_text(header, slide, path) }
+        (path.rsplit('/').next() == Some(name)).then_some((header, slide, path))
+    })
+}
+
+/// Find the loaded image whose file name is `name` and describe its code.
+pub fn loaded_image_text(name: &str) -> Option<LoadedImageText> {
+    let (header, slide, path) = find_loaded_image(name)?;
+    // SAFETY: `header` is the mapped header of this loaded image.
+    unsafe { image_text(header, slide, path) }
+}
+
+/// A loaded image: where dyld mapped its header, how far it moved the image
+/// from its file addresses, and the address ranges its segments occupy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedImage {
+    pub header: usize,
+    pub slide: isize,
+    /// Mapped ranges of the segments with any access, from the image's own
+    /// load commands.
+    pub segments: Vec<core::ops::Range<usize>>,
+    pub path: String,
+}
+
+/// Find the loaded image whose file name is `name`.
+pub fn mapped_image(name: &str) -> Option<MappedImage> {
+    let (header, slide, path) = find_loaded_image(name)?;
+    // SAFETY: `header` is the mapped header of this loaded image, which
+    // stays mapped while the ranges are collected.
+    let segments = unsafe { image_segment_ranges(header, slide) }
+        .map(|range| range.start as usize..range.end as usize)
+        .collect();
+    Some(MappedImage {
+        header: header as usize,
+        slide,
+        segments,
+        path,
     })
 }
 

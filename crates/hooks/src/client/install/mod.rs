@@ -11,7 +11,9 @@ use vapor_forge_patterns::registry::{
 };
 
 use crate::hook_report::{log_drift_summary, log_hook_details, store_results, HookResult};
-use crate::pattern_resolver::{resolve_pattern_entry, validate_resolved_pattern, CodeRegion};
+use crate::pattern_resolver::{
+    resolve_pattern_entry, resolve_target, validate_resolved_pattern, CodeRegion,
+};
 use vapor_forge_hook_engine::detour::{self, PendingDetour};
 use vapor_forge_hook_engine::plan::{
     validate_hook_target, AddressRange, HookPlanError, HookTargetInput, ValidatedHookTarget,
@@ -383,12 +385,7 @@ pub(crate) fn resolve_address_from_registry(
     code: &CodeRegion,
     name: &str,
 ) -> Option<usize> {
-    let entry = registry.get(name).or_else(|| {
-        warn!(hook = name, "pattern not found in registry");
-        None
-    })?;
-
-    let address = resolve_pattern_entry(code, name, &entry)?;
+    let address = resolve_target(registry, code, "steamclient", name)?;
     validate_resolved_pattern("steamclient", code, name, address).then_some(address)
 }
 

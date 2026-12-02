@@ -1984,18 +1984,24 @@ mod tests {
     }
 
     #[test]
-    fn every_arm64_pattern_has_a_validator() {
-        for (platform, entries) in [
-            (Platform::Macos, crate::registry::EMBEDDED_MACOS_ARM64),
-            (Platform::Linux, crate::registry::EMBEDDED_LINUX_ARM64),
+    fn every_arm64_target_has_a_validator() {
+        use crate::registry::{embedded_patterns, embedded_recipes, PatternArchitecture};
+        for (platform, architecture) in [
+            (Platform::Macos, PatternArchitecture::MacosArm64),
+            (Platform::Linux, PatternArchitecture::LinuxArm64),
         ] {
-            for entry in entries {
+            let patterns = embedded_patterns(architecture)
+                .iter()
+                .map(|entry| (entry.module, entry.name));
+            let recipes = embedded_recipes(architecture)
+                .iter()
+                .map(|entry| (entry.module, entry.name));
+            for (module, name) in patterns.chain(recipes) {
                 assert!(
-                    checks(entry.module, platform)
+                    checks(module, platform)
                         .iter()
-                        .any(|check| check.name == entry.name),
-                    "missing {platform:?} validator for {}",
-                    entry.name
+                        .any(|check| check.name == name),
+                    "missing {platform:?} validator for {name}"
                 );
             }
         }

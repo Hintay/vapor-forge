@@ -45,14 +45,16 @@ pub enum Event {
 }
 
 /// `(target, site)` pairs of the address loads and direct calls in the
-/// code, sorted by target. Eight bytes per site: a few MB for a Steam
-/// client library.
+/// code, sorted by target, as offsets from the image's lowest address.
+/// Eight bytes per site: a few MB for a Steam client library.
 ///
 /// x86-64 code is indexed by trying every byte offset, so sites inside
 /// other instructions are included and lookups must filter by the function
 /// they land in; x86 calls are found the same way. i686 and arm64 address
 /// loads need register state and are decoded function by function.
 pub struct References {
+    /// The image's lowest address, which offsets count from.
+    origin: u64,
     loads: Vec<(u32, u32)>,
     calls: Vec<(u32, u32)>,
 }
@@ -60,7 +62,8 @@ pub struct References {
 impl References {
     fn build(image: &Image<'_>) -> Self {
         let code = image.code;
-        let base = code.address as u32;
+        let origin = image.origin();
+        let base = (code.address - origin) as u32;
         let bytes = code.bytes;
         let mut loads = Vec::new();
         let mut calls = Vec::new();
@@ -92,6 +95,7 @@ impl References {
                         continue;
                     }
                     let site = i64::from(base) + 4 * index as i64;
+                    // Offsets keep page alignment: the origin is page aligned.
                     if let Some(target) = arm64::branch_imm26_target(word, site)
                         .and_then(|target| u32::try_from(target).ok())
                     {
@@ -105,15 +109,24 @@ impl References {
         calls.sort_unstable();
         loads.shrink_to_fit();
         calls.shrink_to_fit();
-        Self { loads, calls }
+        Self {
+            origin,
+            loads,
+            calls,
+        }
+    }
+
+    fn offset(&self, address: u64) -> Option<u32> {
+        u32::try_from(address.checked_sub(self.origin)?).ok()
     }
 
     /// Sites of address loads of one of `targets`, ascending.
     pub fn load_sites(&self, targets: &[u64]) -> Vec<u64> {
         let mut sites: Vec<u64> = targets
             .iter()
-            .filter_map(|&target| u32::try_from(target).ok())
+            .filter_map(|&target| self.offset(target))
             .flat_map(|target| Self::sites(&self.loads, target))
+            .map(|site| site + self.origin)
             .collect();
         sites.sort_unstable();
         sites.dedup();
@@ -122,10 +135,12 @@ impl References {
 
     /// Sites of direct calls to `target`, ascending.
     pub fn call_sites(&self, target: u64) -> impl ExactSizeIterator<Item = u64> + '_ {
-        match u32::try_from(target) {
-            Ok(target) => Self::sites(&self.calls, target),
-            Err(_) => Self::sites(&[], 0),
+        let origin = self.origin;
+        match self.offset(target) {
+            Some(target) => Self::sites(&self.calls, target),
+            None => Self::sites(&[], 0),
         }
+        .map(move |site| site + origin)
     }
 
     /// Number of indexed address loads and calls.
@@ -298,6 +313,11 @@ impl Image<'_> {
         self.references().load_sites(targets)
     }
 
+    /// Entries of the reference index, once built: address loads and calls.
+    pub fn reference_counts(&self) -> Option<(usize, usize)> {
+        self.references.get().map(References::counts)
+    }
+
     /// Sites of direct calls to `target`, ascending.
     pub fn call_sites(&self, target: u64) -> impl ExactSizeIterator<Item = u64> + '_ {
         self.references().call_sites(target)
@@ -427,12 +447,15 @@ impl Image<'_> {
         }
     }
 
-    /// Address loads of every function, for the reference index.
+    /// Address loads of every function, as offsets from the image's origin,
+    /// for the reference index.
     fn function_loads(&self, loads: &mut Vec<(u32, u32)>) {
+        let origin = self.origin();
+        let offset = |address: u64| u32::try_from(address.checked_sub(origin)?).ok();
         for (start, end) in self.function_spans() {
             self.walk(start, end, usize::MAX, |event| {
                 if let Event::Load { site, target } = event {
-                    if let (Ok(target), Ok(site)) = (u32::try_from(target), u32::try_from(site)) {
+                    if let (Some(target), Some(site)) = (offset(target), offset(site)) {
                         loads.push((target, site));
                     }
                 }

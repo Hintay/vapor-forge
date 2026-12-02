@@ -780,7 +780,9 @@ pub const WINDOWS_OVERRIDABLE: &[(&str, &str)] = &[
 
 /// Whether a hotfix may carry `name` for `module`. Windows targets are found
 /// without patterns, so a Windows hotfix may name any target that accepts a
-/// located address.
+/// located address. Elsewhere a hotfix pattern replaces a shipped pattern or
+/// the address a shipped recipe locates; either way the target's semantic
+/// validator checks it.
 fn is_registered(architecture: PatternArchitecture, name: &str, module: &str) -> bool {
     match architecture {
         PatternArchitecture::Win64 => WINDOWS_OVERRIDABLE
@@ -789,9 +791,19 @@ fn is_registered(architecture: PatternArchitecture, name: &str, module: &str) ->
         PatternArchitecture::X86
         | PatternArchitecture::X86_64
         | PatternArchitecture::MacosArm64
-        | PatternArchitecture::LinuxArm64 => embedded_patterns(architecture)
-            .iter()
-            .any(|entry| entry.name == name && entry.module == module),
+        | PatternArchitecture::LinuxArm64 => {
+            embedded_patterns(architecture)
+                .iter()
+                .any(|entry| entry.name == name && entry.module == module)
+                || embedded_recipes(architecture).iter().any(|entry| {
+                    entry.name == name
+                        && entry.module == module
+                        && matches!(
+                            syntax::parse_locate(entry.locate),
+                            Ok(recipe::Locate::Recipe(_))
+                        )
+                })
+        }
     }
 }
 
@@ -1073,9 +1085,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_patterns_loaded() {
-        assert!(EMBEDDED_X86.len() >= 16);
-        assert!(EMBEDDED_X86_64.len() >= 16);
+    fn embedded_targets_loaded() {
+        assert!(EMBEDDED_X86.len() + EMBEDDED_X86_RECIPES.len() >= 16);
+        assert!(EMBEDDED_X86_64.len() + EMBEDDED_X86_64_RECIPES.len() >= 16);
     }
 
     #[test]
@@ -1098,11 +1110,16 @@ mod tests {
             ),
         ] {
             let entries = parse_toml_patterns(source).unwrap();
+            let recipes = parse_toml_recipes(source).unwrap();
             for name in REQUIRED {
-                entries
+                let shape = entries
                     .iter()
-                    .find(|(entry_name, entry)| entry_name == name && entry.family.is_none())
-                    .unwrap_or_else(|| panic!("{architecture} has no untagged shape for {name}"));
+                    .any(|(entry_name, entry)| entry_name == name && entry.family.is_none());
+                let recipe = recipes.iter().any(|entry| entry.name == name);
+                assert!(
+                    shape || recipe,
+                    "{architecture} has neither an untagged shape nor a recipe for {name}"
+                );
             }
         }
     }
@@ -1111,13 +1128,13 @@ mod tests {
     fn registry_finds_embedded() {
         for (architecture, follow) in [
             (PatternArchitecture::X86, FollowMode::Branch),
-            (PatternArchitecture::X86_64, FollowMode::None),
+            (PatternArchitecture::X86_64, FollowMode::Branch),
         ] {
             let reg = PatternRegistry::embedded_for_target(PatternTarget {
                 architecture,
                 binary_family: SteamBinaryFamily::Ordinary,
             });
-            let lookup = reg.get("CUser::CheckAppOwnership").expect("should find");
+            let lookup = reg.get("CUtlMemory::Grow").expect("should find");
             assert_eq!(lookup.follow(), follow);
             assert!(!lookup.pattern().is_empty());
         }
@@ -1767,12 +1784,8 @@ pattern = "DD EE FF"
             architecture: PatternArchitecture::X86,
             binary_family: SteamBinaryFamily::SteamRt,
         });
-        let ordinary_entry = ordinary
-            .get("CSteamEngine::RegisterInternalCallback")
-            .unwrap();
-        let steamrt_entry = steamrt
-            .get("CSteamEngine::RegisterInternalCallback")
-            .unwrap();
+        let ordinary_entry = ordinary.get("CWorkThreadPool::AddWorkItem").unwrap();
+        let steamrt_entry = steamrt.get("CWorkThreadPool::AddWorkItem").unwrap();
 
         assert_eq!(ordinary_entry.variants().count(), 1);
         assert_eq!(steamrt_entry.variants().count(), 1);

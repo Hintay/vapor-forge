@@ -1,6 +1,13 @@
 # Hook targets for the 64-bit Linux client (steamrt64) steamclient.so and
 # steamui.so.
 #
+# An entry carries either a byte `pattern` or a `locate` recipe built from
+# structural anchors: strings, RTTI, IPC interface names and the calls between
+# targets (grammar in crates/patterns/src/recipe/syntax.rs). The predicate
+# "validated" keeps the candidates the target's semantic validator accepts;
+# every located address must pass that validator however it was found. A
+# hotfix `pattern` may replace a recipe's address.
+#
 # follow modes, the same on every architecture:
 #   "none": the match is the function entry
 #   "branch": the match is a direct branch or call (E8/E9 rel32 on x86, B/BL
@@ -21,64 +28,49 @@ platform = "linux"
 arch = "x86_64"
 
 [steamclient."CUser::CheckAppOwnership"]
-follow = "none"
-pattern = "41 57 41 56 ? ? ? ? 55 ? ? ? ? 48 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 00 ? ? ? ? ? ? 0F ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 00 00 00 00 ? ? ? ? ? ? ? ? 24 ? ? ? ? ?"
+locate = { string_ref = "CheckAppOwnership" }
 
 [steamclient."CUser::GetSubscribedApps"]
-follow = "none"
-pattern = "41 57 41 56 41 55 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 24 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 00 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? F6 43 18 01 75 ? ? 8B ? 24 ? ? ? ? ? ?"
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "GetSubscribedApps" } }
 
 [steamclient."CSteamEngine::SetAPICallResult"]
-follow = "none"
-pattern = "41 57 41 ? ? 41 56 4D ? ? 41 55 49 ? ? 41 54 55 48 ? ? 53 48 83 EC ? 44 8B ? ? ? 00 00 48 89 ? 24 64 4C 8B ? 25 28 00 00 00 4C 89 ? 24 ? 45 89 ?"
+locate = { calls = { impl = { class = "CSteamEngine", interface = "IClientUtils", method = "SetAPICallResultWithoutPostingCallback" }, nth_call = 0 }, predicate = "validated" }
 
 [steamclient."CSteamEngine::RegisterInternalCallback"]
-follow = "none"
-pattern = "41 54 55 53 48 83 EC 10 64 48 8B 1C 25 28 00 00 00 48 89 5C 24 08 48 89 FB 0F B6 05 ? ? ? ? 84 C0 0F 84 ? ? ? ? 48 85 DB 48 89 1C 24"
+locate = { string_ref = "callback->m_pRegisteredWithMgr == nullptr", predicate = "validated" }
 
 [steamclient."CUserInterface::Init"]
-follow = "none"
-pattern = "66 0F 6E C6 66 0F 6E CA 41 54 41 89 F4 55 66 0F 62 C1 89 D5 53 48 89 FB 66 0F D6 47 04 48 C7 47 10 00 00 00 00"
+locate = { calls = [{ vtable_ref = "IClientUserMap" }, { vtable_ref = "IClientUserStatsMap" }, { vtable_ref = "IClientConfigStoreMap" }] }
 
 [steamclient."CUserInterface::~CUserInterface"]
-follow = "none"
-pattern = "53 8B 07 48 89 FB 85 C0 0F 85 ? ? ? ? 48 8B BB ? ? ? ? 48 85 FF"
+locate = { string_ref = "m_cRefCount == 0" }
 
 [steamclient."LoadDepotDecryptionKey"]
-follow = "none"
-pattern = "41 54 48 89 D7 55 89 F5 BE 80 00 00 00 53 48 81 EC ? ? 00 00 64 48 8B 1C 25 28 00 00 00 48 89 9C 24 ? ? 00 00 48 89 D3 E8"
+locate = { string_ref = 'Software\Valve\Steam\Depots\%u\DecryptionKey', predicate = "validated" }
 
 [steamclient."BuildDepotDependency"]
-follow = "none"
-pattern = "41 57 ? 89 ? 41 56 ? ? ? ? ? 41 54 55 53 48 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 4C ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 00 ? ? ? ? ?"
+locate = { string_ref = "BuildDepotDependency" }
 
 [steamclient."CShaderCacheManager::GetShaderCacheDepot"]
-follow = "none"
-pattern = "48 8B 05 ? ? ? ? 8B 40 7C 85 C0 75 ? 31 C0 C3 ? ? ? ? ? ? ? 41 54"
+locate = { string_ref = "shadercachedepot" }
 
 [steamclient."CFamilySharing::GetLockingAccount"]
-follow = "none"
-pattern = "48 63 87 ? ? ? ? 83 F8 FF 74 ? 48 8B 8F ? ? ? ? EB ? ? ? ? ? ? ? ? ? ? ? ? 48 63 00 83 F8 FF 74 ? 48 6B C0 38 48 01 C8 8B 50 10 39 D6 72 ? 39 F2 73 ? 48 63 40 04 83 F8 FF 75 ? 31 F6"
+locate = { callee_of = { impl = { class = "CUserAppManager", interface = "IClientAppManager", method = "GetAppStateInfo" } }, depth = 2, predicate = "validated" }
 
 [steamclient."CWebSocketConnection::BBuildAndAsyncSendFrame"]
-follow = "none"
-pattern = "41 57 41 56 41 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 85 ? ? ? ? ? ? ? ? ? ? ? ? 00 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 8D ? 24 20 B9 40 00 00 00 BA 0E 00 00 00 48"
+locate = { string_ref = "CWebSocketConnection::BBuildAndAsyncSendFrame" }
 
 [steamclient."CCMConnection::RecvPkt"]
-follow = "none"
-pattern = "41 ? 49 89 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 48 89 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 00 00 ? ? ? ? ? ? ? ? ? ? 8B ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 8B ? 08 83 E8 01 3D FE FF FF 00 ? ? ? ? ?"
+locate = { string_ref = "CCMConnection::RecvPkt() multi" }
 
 [steamclient."CNetPacket::Alloc"]
-follow = "branch"
-pattern = "E8 ? ? ? ? 8B 73 ? 41 B9 01 00 00 00 45 31 C0 44 89 E1 48 89 EA 48 89 C7 49 89 C5 E8 ? ? ? ? 48 8B 7B ? 4C 89 EE 48 8B 07 FF 50 18 4C 89 EF E8"
+locate = { callee_of = "CCMConnection::RecvPkt", depth = 3, predicate = "validated" }
 
 [steamclient."CNetPacket::Init"]
-follow = "branch"
-pattern = "E8 ? ? ? ? BE 01 00 00 00 4C 89 F7 E8 ? ? ? ? 48 85 C0"
+locate = { string_ref = "pubData", predicate = "validated" }
 
 [steamclient."CNetPacket::Release"]
-follow = "none"
-pattern = "83 6F ? 01 74 0A C3 66 0F 1F 84 00 00 00 00 00 41 57 41 56 41 55 41 54 55 53 48 89 FB 48 83 EC 18 44 8B 3D ? ? ? ? 48 8D 05 ? ? ? ? 41 83 FF FF 4C 8B 28 0F 84"
+locate = { callee_of = "CCMConnection::RecvPkt", depth = 3, predicate = "validated" }
 
 [steamclient."CWorkThreadPool::AddWorkItem"]
 follow = "function"
@@ -90,38 +82,29 @@ follow = "none"
 pattern = "83 7F ? 02"
 
 [steamclient."CHTTPRequestJob::Start"]
-follow = "none"
-pattern = "41 57 48 8D 05 ? ? ? ? 41 56 41 55 41 54 55 48 89 F5 53 48 89 FB 48 83 EC ? 48 89 14 24 4C 8D 74 24 ? 64 4C 8B 24 25 28 00 00 00 4C 89 64 24 ? 41 89 CC 48 8B 4F 08 48 83 47 40 01 4C 8B BE 88 00 00 00"
+locate = { string_ref = ["threaded work (proxy/dns)", "checking cache"] }
 
 [steamclient."CUser::MarkLicenseAsChanged"]
-follow = "none"
-pattern = "41 57 48 8D 87 ? ? 00 00 41 89 F7 41 56 41 55 41 54 55 53 48 83 EC ? 88 54 24 ? 8B 97 ? ? 00 00 89 74 24 ? 48 89 44 24 ? 85 D2"
+locate = { callee_of = { string_ref = "BUpdateLicenses" }, predicate = "validated" }
 
 [steamclient."CUser::RemoveSiteLicenses"]
-follow = "none"
-pattern = "41 54 49 89 FC 55 53 8B 9F ? ? 00 00 83 EB 01 78 ? 48 63 C3 48 8D 2C 80 48 C1 E5 04 EB ? 90 83 EB 01 48 83 ED 50 83 FB FF 74 ? 49 8B 84 24 ? ? 00 00 48 01 E8 83 78 14 50"
+locate = { calls = "CUser::MarkLicenseAsChanged", predicate = "validated" }
 
 [steamclient."CUtlMemory::Grow"]
 follow = "branch"
 pattern = "E8 ? ? ? ? 8B ? 10 8D 70 01 EB ? 66 0F 1F 44 00 00 29 C6 48 89 ? E8 ? ? ? ? 8B ? 10 8D 70 01 E9 ? FF FF FF 0F 1F 00 48 8D 15 ? ?"
 
 [steamclient."CPackageInfo::GetPackageInfo"]
-follow = "none"
-pattern = "41 ? 41 ? 41 ? 41 ? 49 89 ? 55 48 89 ? 53 89 ? 48 83 EC ? 48 63 47 ? 83 F8 FF 74 ? 48 8B ? ? EB ?"
+locate = { callee_of = "CUser::GetSubscribedApps", predicate = "validated" }
 
 [steamclient."CConfigStore::WriteVdfFile"]
-follow = "none"
-pattern = "41 57 41 56 ? 89 ? 41 55 41 54 ? ? ? ? ? ? 00 00 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 00 ? ? ? ? ? ? ? 00 ? ? ? 0F 87"
+locate = { impl = { class = "CUserRemoteStorage", interface = "IClientRemoteStorage", method = "FileWrite" } }
 
 [steamclient."CUser::SpawnProcess"]
-follow = "function"
-pattern = "41 80 78 03 02 48 C7 85 ? ? FF FF 00 00 00 00 0F 84 ? ? 00 00"
+locate = { string_ref = ["SpawnProcessInternal", 'Failed running GameID %s: "%s" (OS Error %u)'] }
 
-# Matches in the body: builds differ in whether the entry sets up a frame
-# pointer.
 [steamclient."CUser::BuildSpawnEnvBlock"]
-follow = "function"
-pattern = "48 81 EC ? 31 00 00 48 8B"
+locate = { callee_of = "CUser::SpawnProcess", predicate = "validated" }
 
 [steamclient."SetEnvString"]
 follow = "none"
@@ -130,24 +113,20 @@ pattern = "41 57 49 89 FF 41 56 41 55 41 54 55 53 48 89 F3 48 83 EC ? 48 85 F6 6
 [[steamclient."SetEnvString".variants]]
 pattern = "41 57 49 89 FF 41 56 41 55 41 54 41 89 CC 55 48 89 D5 53 48 89 F3 48 83 EC ? 48 85 F6 64 4C 8B 2C 25 28 00 00 00 4C 89 6C 24 ? 45 89 C5 0F 84 ? ? ? ? 48 85 ED 75 ? 41 83 FC 01"
 
-# steamui.so patterns.
+# steamui.so targets.
 
 [steamui."CSteamUIAppController::RunFrame"]
-follow = "none"
-pattern = "41 57 41 56 41 55 41 54 55 53 48 83 EC ? 64 48 8B 1C 25 28 00 00 00 48 89 5C 24 ? 48 89 FB E8 ? ? ? ? 66 0F EF C9 66 0F EF D2 F2 0F 5A C0 F3 0F 5A D0 F3 0F 5A 8B ? ? 00 00 F2 0F 58 0D ? ? ? ? 66 0F 2F D1 0F 83 ? ? ? ? 48 63 83 ? ? 00 00 85 C0 7E ? 66 0F EF C9 F3 0F 5A 8B ? ? 00 00"
+locate = { virtuals = "CSteamUIAppController", predicate = "validated" }
 
 # GCC emits two equal copies; the validator keeps the one Steam calls.
 [steamui."CSteamUIAppController::FillInAppOverview"]
-follow = "none"
-pattern = "41 57 41 56 41 55 41 54 55 53 48 89 F3 48 81 EC A8 00 00 00 48 8B 05 ? ? ? ? 48 89 7C 24 08 64 48 8B 2C 25 28 00 00 00 48 89 AC 24 98 00 00 00 48 89 D5 8B 10 31 C0 85 D2 74 ? 48 8D 54 24 58 BE 05 00 00 00"
+locate = { callee_of = "CSteamUIAppController::BuildCompleteAppOverviewChange", predicate = "validated" }
 
 [steamui."CSteamApp::IsVisibleInGamesList"]
-follow = "none"
-pattern = "41 57 41 56 41 55 41 54 55 53 48 83 EC 18 48 8B 05 ? ? ? ? 64 48 8B 1C 25 28 00 00 00 48 89 5C 24 08 48 89 FB 8B 00 85 C0 0F 85 ? ? ? ? 8B 43 3C 48 C7 04 24 00 00 00 00 83 E8 20 83 E0 DF"
+locate = { string_ref = "IsVisibleInGamesList" }
 
 [steamui."CSteamUIAppController::BuildCompleteAppOverviewChange"]
-follow = "none"
-pattern = "41 57 41 56 41 55 41 54 55 48 89 ? 53 48 89 ? 48 81 EC ? ? ? ? 48 89 54 24 ? 64 48 8B 04 25 28 00 00 00 48 89 84 24 ? ? ? ? 31 C0 E8 ? ? ? ? 84 C0"
+locate = { string_ref = "BuildCompleteAppOverviewChange" }
 
 [steamui."google::protobuf::RepeatedField<uint32>::Add"]
 follow = "none"
@@ -158,9 +137,7 @@ follow = "none"
 pattern = "8B 47 04 39 F0 0F 8D ? ? ? ? 41 57 41 56 41 55 45 31 ED 41 54 41 89 F4 55 48 89 FD 53 48 83 EC 48 85 C0 7E ? E8 ? ? ? ? 49 89 C5 48 89 EF E8 ? ? ? ? 8B 7D 04 44 89 E6 48 89 C3 E8 ? ? ? ? 4C 63 F8 48 B8 FD FF FF FF FF FF FF 3F"
 
 [steamui."CSteamUIAppController::GetAppByID"]
-follow = "none"
-pattern = "41 57 41 56 49 89 FE 41 55 41 54 55 53 48 83 EC ? 89 74 24 ? 89 54 24 ? 64 48 8B 04 25 28 00 00 00 48 89 44 24 ? 48 8B 05 ? ? ? ? 8B 00 85 C0"
+locate = { string_ref = "CSteamUIAppController::GetAppByID", predicate = "validated" }
 
 [steamui."CUpdateManager::MarkAppChange"]
-follow = "function"
-pattern = "48 83 45 68 01 41 83 FF 07 0F 84 ? ? ? ? E8 ? ? ? ? 48 8B B8 ? ? 00 00 31 D2 44 89 FE E8 ? ? ? ? 48 85 C0 49 89 C4 74 ?"
+locate = { string_ref = "CUpdateManager::MarkAppChange", predicate = "validated" }

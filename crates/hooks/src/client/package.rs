@@ -661,8 +661,15 @@ fn resolve_appinfo_lookup(code: &CodeRegion) {
 /// scope name in the mapped module.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
-    let module = crate::pattern_resolver::mapped_module(code)?;
-    vapor_forge_patterns::appinfo_cache::locate_by_scopes(&module)
+    let (image, slide) = crate::pattern_resolver::mapped_image(code)?;
+    let lookup = vapor_forge_patterns::appinfo_cache::locate_by_scopes(&image)?;
+    let slide = slide as usize;
+    Ok(AppInfoLookup {
+        rebuild: lookup.rebuild + slide,
+        get_app_info: lookup.get_app_info + slide,
+        engine_slot: lookup.engine_slot.map(|slot| slot + slide),
+        ..lookup
+    })
 }
 
 /// arm64 builds: through `MarkUnknownEntries`, found by its profiling scope
@@ -747,15 +754,7 @@ fn resolve_engine_work_item_site(code: &CodeRegion) {
 }
 
 fn resolve_raw_address(registry: &PatternRegistry, code: &CodeRegion, name: &str) -> Option<usize> {
-    let entry = match registry.get(name) {
-        Some(e) => e,
-        None => {
-            warn!(hook = name, "pattern not found in registry");
-            return None;
-        }
-    };
-
-    let address = crate::pattern_resolver::resolve_pattern_entry(code, name, &entry)?;
+    let address = crate::pattern_resolver::resolve_target(registry, code, "steamclient", name)?;
     crate::pattern_resolver::validate_resolved_pattern("steamclient", code, name, address)
         .then_some(address)
 }

@@ -17,8 +17,6 @@ use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_steam_native_abi::steamui::CSteamApp;
 
 use crate::hook_report::{log_drift_summary, log_hook_details, store_results, HookResult};
-#[cfg(not(windows))]
-use crate::pattern_resolver::resolve_pattern_entry;
 use crate::pattern_resolver::CodeRegion;
 use vapor_forge_hook_engine::original::detour_or_return;
 use vapor_forge_hook_engine::plan::{validate_hook_target, AddressRange, HookTargetInput};
@@ -250,16 +248,8 @@ pub fn install(
     let mut addrs = [0usize; 6];
     let mut all_found = true;
     for (i, name) in names[..6].iter().enumerate() {
-        let entry = match registry.get(name) {
-            Some(e) => e,
-            None => {
-                warn!(name, "steamui: pattern not in registry");
-                all_found = false;
-                continue;
-            }
-        };
         // The full name selects the entry's validator when several matches remain.
-        match resolve_pattern_entry(steamui_code, name, &entry) {
+        match crate::pattern_resolver::resolve_target(registry, steamui_code, "steamui", name) {
             Some(a)
                 if crate::pattern_resolver::validate_resolved_pattern(
                     "steamui",
@@ -271,7 +261,7 @@ pub fn install(
                 addrs[i] = a;
             }
             None => {
-                warn!(name, "steamui: pattern not found in steamui.so");
+                warn!(name, "steamui: target not found in steamui.so");
                 all_found = false;
             }
             Some(_) => {
@@ -594,7 +584,7 @@ pub(crate) fn resolve_repeated_field_add_address(
     };
 
     #[cfg(target_pointer_width = "32")]
-    let addr = resolve_pattern_entry(
+    let addr = crate::pattern_resolver::resolve_pattern_entry(
         steamui_code,
         "google::protobuf::RepeatedField<uint32>::Add",
         &entry,
@@ -627,7 +617,7 @@ pub(crate) fn resolve_repeated_field_reserve_address(
     // among the template's equivalent copies.
     #[cfg(target_arch = "aarch64")]
     {
-        let address = resolve_pattern_entry(steamui_code, NAME, &entry)?;
+        let address = crate::pattern_resolver::resolve_pattern_entry(steamui_code, NAME, &entry)?;
         crate::pattern_resolver::validate_resolved_pattern("steamui", steamui_code, NAME, address)
             .then_some(address)
     }

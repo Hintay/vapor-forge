@@ -1,6 +1,7 @@
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
 const DT_NULL: u64 = 0;
 const DT_RELA: u64 = 7;
 const DT_RELASZ: u64 = 8;
@@ -65,6 +66,8 @@ pub struct ElfImage<'a> {
     eh_frame_hdr: Option<u64>,
     /// File offset and size of `PT_DYNAMIC`, when present.
     dynamic: Option<(u64, u64)>,
+    /// Vaddr and size of `PT_GNU_RELRO`, when present.
+    relro: Option<(u64, u64)>,
 }
 
 impl<'a> ElfImage<'a> {
@@ -102,6 +105,10 @@ impl<'a> ElfImage<'a> {
             .iter()
             .find(|(kind, _)| *kind == PT_DYNAMIC)
             .map(|(_, segment)| (segment.offset, segment.filesz));
+        let relro = headers
+            .iter()
+            .find(|(kind, _)| *kind == PT_GNU_RELRO)
+            .map(|(_, segment)| (segment.vaddr, segment.memsz));
         Ok(Self {
             data,
             class,
@@ -109,6 +116,7 @@ impl<'a> ElfImage<'a> {
             loads,
             eh_frame_hdr,
             dynamic,
+            relro,
         })
     }
 
@@ -163,26 +171,15 @@ impl<'a> ElfImage<'a> {
         self.data.get(start..end)
     }
 
+    /// Vaddr and size of the data the loader makes read-only once it has
+    /// relocated it, from `PT_GNU_RELRO`.
+    pub fn relro(&self) -> Option<(u64, u64)> {
+        self.relro
+    }
+
     /// Virtual address of `.eh_frame_hdr`, from `PT_GNU_EH_FRAME`.
     pub fn eh_frame_hdr_vaddr(&self) -> Option<u64> {
         self.eh_frame_hdr
-    }
-
-    /// The image addressed by virtual address, as the loader maps it.
-    pub fn module(&self) -> crate::elf_module::ElfModule<'a> {
-        let segments = self
-            .loads
-            .iter()
-            .filter_map(|load| {
-                Some(crate::elf_module::ModuleSegment {
-                    vaddr: load.vaddr,
-                    bytes: self.load_bytes(load)?,
-                    executable: load.is_executable(),
-                    writable: load.is_writable(),
-                })
-            })
-            .collect();
-        crate::elf_module::ElfModule::new(segments, self.eh_frame_hdr_vaddr())
     }
 
     pub fn is_aarch64(&self) -> bool {
@@ -325,6 +322,31 @@ pub struct ExecutableSegment<'a> {
     pub elf_class: ElfClass,
 }
 
+/// Bytes from the start of an ELF image to the end of its program headers,
+/// read from its first `fixed` bytes; `fixed` must hold the file header.
+pub fn header_size(fixed: &[u8]) -> Result<usize, String> {
+    let (phoff, phentsize, phnum) = match fixed.get(4) {
+        Some(1) => (
+            read_u32(fixed, 28)? as usize,
+            read_u16(fixed, 42)? as usize,
+            read_u16(fixed, 44)? as usize,
+        ),
+        Some(2) => (
+            usize::try_from(read_u64(fixed, 32)?).map_err(|_| "ELF header is invalid")?,
+            read_u16(fixed, 54)? as usize,
+            read_u16(fixed, 56)? as usize,
+        ),
+        _ => return Err("unsupported ELF class".to_owned()),
+    };
+    phentsize
+        .checked_mul(phnum)
+        .and_then(|size| size.checked_add(phoff))
+        .ok_or_else(|| "ELF program headers are invalid".to_owned())
+}
+
+/// Size of the ELF64 file header, which covers the ELF32 one.
+pub const FILE_HEADER_SIZE: usize = 64;
+
 fn parse_headers_elf32(data: &[u8]) -> Result<Vec<(u32, LoadSegment)>, String> {
     let phoff = read_u32(data, 28)? as usize;
     let phentsize = read_u16(data, 42)? as usize;
@@ -333,7 +355,7 @@ fn parse_headers_elf32(data: &[u8]) -> Result<Vec<(u32, LoadSegment)>, String> {
     for idx in 0..phnum {
         let off = phoff + idx * phentsize;
         let kind = read_u32(data, off)?;
-        if kind == PT_LOAD || kind == PT_GNU_EH_FRAME || kind == PT_DYNAMIC {
+        if matches!(kind, PT_LOAD | PT_GNU_EH_FRAME | PT_DYNAMIC | PT_GNU_RELRO) {
             loads.push((
                 kind,
                 LoadSegment {
@@ -357,7 +379,7 @@ fn parse_headers_elf64(data: &[u8]) -> Result<Vec<(u32, LoadSegment)>, String> {
     for idx in 0..phnum {
         let off = phoff + idx * phentsize;
         let kind = read_u32(data, off)?;
-        if kind == PT_LOAD || kind == PT_GNU_EH_FRAME || kind == PT_DYNAMIC {
+        if matches!(kind, PT_LOAD | PT_GNU_EH_FRAME | PT_DYNAMIC | PT_GNU_RELRO) {
             loads.push((
                 kind,
                 LoadSegment {

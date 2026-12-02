@@ -3,12 +3,17 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use vapor_forge_patterns::elf::{ElfImage, ExecutableSegment};
+use vapor_forge_patterns::image::Image;
+use vapor_forge_patterns::itanium_targets;
 use vapor_forge_patterns::macho::is_macho;
+use vapor_forge_patterns::recipe::{self, Table};
 use vapor_forge_patterns::registry::{
-    parse_toml_patterns, FollowMode, PatternArchitecture, PatternDef, RuntimePatternEntry,
-    SteamBinaryFamily, EMBEDDED_PATTERNS,
+    embedded_recipes, parse_toml_patterns, parse_toml_recipes, FollowMode, PatternArchitecture,
+    PatternDef, RuntimePatternEntry, SteamBinaryFamily, EMBEDDED_PATTERNS,
 };
-use vapor_forge_patterns::scan::{scan_code, CodeView, ModuleScanReport, PatternRef};
+use vapor_forge_patterns::scan::{
+    scan_code, CodeView, ModuleScanReport, PatternRef, PatternScanEntry,
+};
 use vapor_forge_patterns::validators::{
     self, scan_semantic_coverage,
     x86::report::{
@@ -140,6 +145,8 @@ fn target_file_path(architecture: PatternArchitecture) -> PathBuf {
 struct PatternSet {
     source: String,
     entries: Vec<ScanEntry>,
+    /// The file's `locate` entries.
+    recipes: Vec<recipe::Entry>,
 }
 
 impl PatternSet {
@@ -155,9 +162,22 @@ impl PatternSet {
 
         let mut entries: Vec<_> = EMBEDDED_PATTERNS.iter().map(ScanEntry::from).collect();
         entries.sort_by(|a, b| a.module.cmp(&b.module).then_with(|| a.name.cmp(&b.name)));
+        let recipes = PatternArchitecture::current()
+            .map(embedded_recipes)
+            .unwrap_or_default()
+            .iter()
+            .map(|definition| {
+                Ok(recipe::Entry {
+                    module: definition.module.to_owned(),
+                    name: definition.name.to_owned(),
+                    locate: recipe::syntax::parse_locate(definition.locate)?,
+                })
+            })
+            .collect::<Result<_, String>>()?;
         Ok(Self {
             source: "embedded patterns".to_owned(),
             entries,
+            recipes,
         })
     }
 
@@ -169,7 +189,18 @@ impl PatternSet {
             .map(ScanEntry::from)
             .collect();
         entries.sort_by(|a, b| a.module.cmp(&b.module).then_with(|| a.name.cmp(&b.name)));
-        Ok(Self { source, entries })
+        let recipes = parse_toml_recipes(&text)?;
+        Ok(Self {
+            source,
+            entries,
+            recipes,
+        })
+    }
+
+    /// The recipe entries, checked against the ELF and Mach-O vocabulary and
+    /// ordered by dependency.
+    fn recipe_table(&self) -> Result<Table, String> {
+        Table::new(self.recipes.clone(), &itanium_targets::VOCABULARY)
     }
 
     /// Every pattern variant of `module`, in file order.
@@ -180,7 +211,7 @@ impl PatternSet {
             .filter(|entry| entry.module == module)
             .map(PatternRef::from)
             .collect();
-        if variants.is_empty() {
+        if variants.is_empty() && !self.recipes.iter().any(|entry| entry.module == module) {
             return Err(format!(
                 "no patterns for module {module:?} in {}",
                 self.source
@@ -261,7 +292,7 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
         ElfClass::Elf64 => (PatternArchitecture::X86_64, SemanticArch::X86_64),
         ElfClass::Elf32 => (PatternArchitecture::X86, SemanticArch::X86),
     };
-    let report = resolve_and_report(module, path, &code, platform, &variants)?;
+    let report = resolve_and_report(module, path, &data, &code, platform, &variants, patterns)?;
     let mut failed = report.failure_count() > 0;
     let resolved: HashMap<_, _> = resolved_targets(&report).collect();
 
@@ -290,36 +321,50 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
         };
     }
     failed |= scan_semantic_coverage(module, platform, &variants);
+    failed |= scan_recipe_coverage(module, platform, patterns);
     println!();
 
     Ok(failed)
 }
 
-/// Resolve every pattern group against `code` and print one line per group.
-/// Several matches of one pattern are settled by the entry's registered body
-/// validator, the rule the runtime and the CDN gate share.
+/// Resolve every pattern group and every recipe of `module` against the
+/// image and print one line per target, by name. Several matches of one
+/// pattern are settled by the entry's registered body validator, the rule
+/// the runtime and the CDN gate share; a recipe's address must pass it.
 fn resolve_and_report(
     module: &str,
     path: &Path,
+    data: &[u8],
     code: &CodeView<'_>,
     platform: PatternArchitecture,
     variants: &[PatternRef<'_>],
+    patterns: &PatternSet,
 ) -> Result<ModuleScanReport, String> {
     let accept = |bytes: &[u8], name: &str, offset: usize| {
         validators::validator(module, platform, name)
             .is_some_and(|check| check.validate(bytes, offset).is_some())
     };
-    let report = scan_code(module, path, code, variants, Some(&accept))?;
+    let mut report = scan_code(module, path, code, variants, Some(&accept))?;
+    let located = locate_recipes(module, data, code, platform, patterns)?;
+    let recipes: Vec<&str> = located.iter().map(|entry| entry.name.as_str()).collect();
+    let recipes: Vec<String> = recipes.into_iter().map(str::to_owned).collect();
+    report.entries.extend(located);
+    report.entries.sort_by(|a, b| a.name.cmp(&b.name));
     for entry in &report.entries {
+        let by_recipe = recipes.contains(&entry.name);
         match entry.target_offset {
             Some(offset) => {
                 print!(
-                    "  OK   {:<58} text+0x{:x} va=0x{:x} hits={}",
+                    "  OK   {:<58} text+0x{:x} va=0x{:x}",
                     entry.name,
                     offset,
                     code.vaddr + offset as u64,
-                    entry.match_count
                 );
+                if by_recipe {
+                    print!(" recipe");
+                } else {
+                    print!(" hits={}", entry.match_count);
+                }
                 if entry.variant_count > 1 {
                     print!(
                         " variant={}/{}",
@@ -329,6 +374,12 @@ fn resolve_and_report(
                 }
                 println!();
             }
+            None if by_recipe => println!(
+                "  {:<4} {:<58} recipe required ({})",
+                entry.status.label(),
+                entry.name,
+                entry.error.as_deref().unwrap_or_default()
+            ),
             None => println!(
                 "  {:<4} {:<58} hits={} required ({})",
                 entry.status.label(),
@@ -339,6 +390,45 @@ fn resolve_and_report(
         }
     }
     Ok(report)
+}
+
+/// The targets the file's recipes locate in `module`, each checked by its
+/// semantic validator, as report entries.
+fn locate_recipes(
+    module: &str,
+    data: &[u8],
+    code: &CodeView<'_>,
+    platform: PatternArchitecture,
+    patterns: &PatternSet,
+) -> Result<Vec<PatternScanEntry>, String> {
+    if !patterns.recipes.iter().any(|entry| entry.module == module) {
+        return Ok(Vec::new());
+    }
+    itanium_targets::scan_recipes(module, data, code, platform, &patterns.recipe_table()?)
+}
+
+/// Report every recipe target of `module` that has no live validator.
+/// Returns true when any is missing.
+fn scan_recipe_coverage(
+    module: &str,
+    platform: PatternArchitecture,
+    patterns: &PatternSet,
+) -> bool {
+    let mut failed = false;
+    for entry in patterns
+        .recipes
+        .iter()
+        .filter(|entry| entry.module == module && matches!(entry.locate, recipe::Locate::Recipe(_)))
+    {
+        if !validators::has_live_validator(module, platform, &entry.name) {
+            println!(
+                "  FAIL {:<58} required (no semantic validation registered)",
+                entry.name
+            );
+            failed = true;
+        }
+    }
+    failed
 }
 
 /// Resolved entries of a report, in pattern order.
@@ -376,7 +466,7 @@ fn scan_arm64_module(
         code.bytes.len(),
         code.function_starts.len()
     );
-    let report = resolve_and_report(module, path, &code, platform, &variants)?;
+    let report = resolve_and_report(module, path, data, &code, platform, &variants, patterns)?;
     let mut failed = report.failure_count() > 0;
     let resolved: Vec<_> = resolved_targets(&report).collect();
     let target = |name: &str| {
@@ -437,6 +527,7 @@ fn scan_arm64_module(
         failed |= scan_arm64_steamclient_layouts(&code, &resolved_at, &got);
     }
     failed |= scan_semantic_coverage(module, platform, &variants);
+    failed |= scan_recipe_coverage(module, platform, patterns);
     println!();
     Ok(failed)
 }
@@ -609,8 +700,8 @@ fn scan_engine_work_item_layout(data: &[u8], segment: &ExecutableSegment<'_>) ->
 /// runtime reads it, on the engine slot the work-item queue uses.
 fn scan_appinfo_lookup(data: &[u8], segment: &ExecutableSegment<'_>) -> bool {
     let label = "app-info lookup (MarkUnknownEntries)";
-    let located = ElfImage::parse(data)
-        .and_then(|image| vapor_forge_patterns::appinfo_cache::locate_by_scopes(&image.module()));
+    let located = Image::parse(data)
+        .and_then(|image| vapor_forge_patterns::appinfo_cache::locate_by_scopes(&image));
     let lookup = match located {
         Ok(lookup) => lookup,
         Err(error) => {

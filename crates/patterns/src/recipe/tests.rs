@@ -457,7 +457,7 @@ mod eval_tests {
     fn with_host(test: impl FnOnce(&TestHost<'_>)) {
         let sample = sample();
         let host = TestHost {
-            image: Image::x86_64_for_tests(&sample.code, BASE, &sample.starts),
+            image: Image::x86_64_for_tests(&sample.code, BASE, &[], &sample.starts),
             at: sample.at,
         };
         test(&host);

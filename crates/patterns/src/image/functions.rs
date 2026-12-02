@@ -46,7 +46,7 @@ pub(super) fn runtime_functions(pe: &PeImage<'_>) -> Vec<RuntimeFunction> {
         .collect()
 }
 
-impl Image<'_> {
+impl<'a> Image<'a> {
     /// Entry of the function whose code covers `address`. A `.pdata`
     /// fragment resolves to its primary entry; an ELF split-off fragment
     /// (a GCC `.cold` part) and padding past a function's end resolve to
@@ -111,6 +111,17 @@ impl Image<'_> {
     pub fn function_bounds(&self, address: u64) -> Option<(u64, u64)> {
         let entry = self.function_containing(address)?;
         Some((entry, self.function_end(entry)?))
+    }
+
+    /// The ELF `.eh_frame_hdr` search table the function table reads, in
+    /// place.
+    pub fn eh_frame_table(&self) -> Option<crate::elf_module::EhFrameHdr<'a>> {
+        match &self.functions {
+            Functions::Starts(crate::function_starts::FunctionStarts::EhFrame {
+                table, ..
+            }) => Some(*table),
+            _ => None,
+        }
     }
 
     /// Start of every table entry, split-off fragments and chained entries

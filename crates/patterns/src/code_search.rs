@@ -4,6 +4,7 @@
 
 /// Offsets in `bytes` of `text` stored as a whole NUL-terminated string:
 /// preceded by a NUL or the start of `bytes`, and followed by a NUL.
+#[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub(crate) fn whole_string_offsets(bytes: &[u8], text: &str) -> Vec<usize> {
     let mut needle = text.as_bytes().to_vec();
     needle.push(0);
@@ -14,6 +15,7 @@ pub(crate) fn whole_string_offsets(bytes: &[u8], text: &str) -> Vec<usize> {
 
 /// Target of the x86-64 `lea r64, [rip + disp32]` (REX.W, optionally REX.R)
 /// at offset `at` of `code` mapped at `base`.
+#[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub(crate) fn rip_lea_target(code: &[u8], at: usize, base: u64) -> Option<u64> {
     let bytes = code.get(at..at.checked_add(7)?)?;
     if !matches!(bytes[0], 0x48 | 0x4c) || bytes[1] != 0x8d || bytes[2] & 0xc7 != 0x05 {
@@ -36,7 +38,7 @@ pub(crate) fn functions_containing<R, F: Ord>(
     functions
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "runtime-semantic", feature = "tools")))]
 mod tests {
     use super::*;
 

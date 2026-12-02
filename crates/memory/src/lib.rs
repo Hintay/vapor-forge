@@ -22,7 +22,7 @@ pub use elf::{
     DynamicSymbolQuestionResult, ElfMetadataLimits, ElfMetadataSummary,
 };
 #[cfg(target_os = "macos")]
-pub use macos::{loaded_image_text, LoadedImageText};
+pub use macos::{loaded_image_text, mapped_image, LoadedImageText, MappedImage};
 pub use proc_maps::{
     current_process_context, current_process_range_has_permissions,
     current_process_range_is_readonly_data, current_process_ranges_match,

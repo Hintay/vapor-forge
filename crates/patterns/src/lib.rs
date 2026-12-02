@@ -30,6 +30,8 @@ pub mod function_starts;
 pub mod http;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod image;
+#[cfg(any(feature = "runtime-semantic", feature = "tools"))]
+pub mod itanium_targets;
 pub mod macho;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod msvc_vtable;

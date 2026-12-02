@@ -5,6 +5,13 @@
 # equal VV; AArch64 opcodes rarely fill whole bytes. Matches must start on an
 # instruction boundary.
 #
+# An entry carries either a byte `pattern` or a `locate` recipe built from
+# structural anchors: strings, RTTI, IPC interface names and the calls between
+# targets (grammar in crates/patterns/src/recipe/syntax.rs). The predicate
+# "validated" keeps the candidates the target's semantic validator accepts;
+# every located address must pass that validator however it was found. A
+# hotfix `pattern` may replace a recipe's address.
+#
 # follow modes, the same on every architecture:
 #   "none": the match is the function entry
 #   "branch": the match is a direct branch or call (E8/E9 rel32 on x86, B/BL
@@ -22,88 +29,67 @@ platform = "linux"
 arch = "arm64"
 
 [steamclient."BuildDepotDependency"]
-follow = "none"
-pattern = "FF C3 0A D1 08/1F ? ? 90/9F FD 7B 00 A9 FD 03 00 91 08 01/03 40/C0 F9 F3 53 01 A9 F5 5B 02 A9 F6 03 05 AA"
+locate = { string_ref = "BuildDepotDependency" }
 
 [steamclient."CCMConnection::RecvPkt"]
-follow = "none"
-pattern = "FD 7B BC A9 FD 03 00 91 F3 53 01 A9 F4 03 01 AA F5 13 00 F9 F5 03 00 AA E0 03 01 AA 21 00 80 52"
+locate = { string_ref = "CCMConnection::RecvPkt() multi" }
 
 [steamclient."CConfigStore::WriteVdfFile"]
-follow = "none"
-pattern = "FF 03 05 D1 FD 7B 02 A9 FD 83 00 91 F3 53 03 A9 F3 03 05 2A F5 5B 04 A9 F5 03 03 AA 03 C8 A0 52"
+locate = { impl = { class = "CUserRemoteStorage", interface = "IClientRemoteStorage", method = "FileWrite" } }
 
 [steamclient."CFamilySharing::GetLockingAccount"]
-follow = "none"
-pattern = "E7 03 00 AA 00 99 8D D2 E0 00 00 8B 02 18 40 B9 5F 04 00 31 00/1F ? ? 54 06 07 80 52 E5 7C 76 F9"
+locate = { callee_of = { impl = { class = "CUserAppManager", interface = "IClientAppManager", method = "GetAppStateInfo" } }, depth = 2, predicate = "validated" }
 
 [steamclient."CHTTPRequestJob::Start"]
-follow = "none"
-pattern = "FD 7B BA A9 FD 03 00 91 F3 53 01 A9 F3 03 00 AA F4 03 01 AA F5 5B 02 A9 15/1F ? ? 90/9F A0 02/03 00/C0 91"
+locate = { string_ref = ["threaded work (proxy/dns)", "checking cache"] }
 
 [steamclient."CNetPacket::Alloc"]
-follow = "none"
-pattern = "FD 7B BE A9 00/1F ? ? 90/9F 00 00/03 00/C0 91 FD 03 00 91 00 00/03 00/C0 91 F3 0B 00 F9 ? ? ? 94/FC 00/1F ? ? 90/9F"
+locate = { callee_of = "CCMConnection::RecvPkt", depth = 3, predicate = "validated" }
 
 [steamclient."CNetPacket::Init"]
-follow = "none"
-pattern = "FD 7B BC A9 FD 03 00 91 F3 53 01 A9 F3 03 00 AA F4 03 03 2A F5 5B 02 A9 F5 03 02 AA B6 1C 00 12"
+locate = { string_ref = "pubData", predicate = "validated" }
 
 [steamclient."CNetPacket::Release"]
-follow = "none"
-pattern = "FD 7B BB A9 FD 03 00 91 F3 53 01 A9 F3 03 00 AA 00 1C 40 B9 00 04 00 51 60 1E 00 B9 00/1F ? ? 34"
+locate = { callee_of = "CCMConnection::RecvPkt", depth = 3, predicate = "validated" }
 
 [steamclient."CPackageInfo::GetPackageInfo"]
-follow = "none"
-pattern = "FD 7B BB A9 FD 03 00 91 F5 5B 02 A9 16 20 00 91 F5 03 02 AA F3 53 01 A9 F4 03 00 AA F3 03 01 2A"
+locate = { callee_of = "CUser::GetSubscribedApps", predicate = "validated" }
 
 [steamclient."CShaderCacheManager::GetShaderCacheDepot"]
-follow = "none"
-pattern = "FD 7B BC A9 01/1F ? ? 90/9F FD 03 00 91 F3 53 01 A9 F3 03 00 AA 20 00/03 40/C0 F9 00 7C 40 B9 00/1F ? ? 35"
+locate = { string_ref = "shadercachedepot" }
 
 [steamclient."CSteamEngine::RegisterInternalCallback"]
-follow = "none"
-pattern = "FD 7B BC A9 FD 03 00 91 F3 53 01 A9 ? ? ? ? F4 03 00 AA F5 13 00 F9 ? ? ? 91 A0 FE DF 08 ? ? ? 36 F4 1F 00 F9 ? ? ? B4 80 0A 40 F9"
+locate = { string_ref = "callback->m_pRegisteredWithMgr == nullptr", predicate = "validated" }
 
 [steamclient."CSteamEngine::SetAPICallResult"]
-follow = "none"
-pattern = "FD 7B B5 A9 FD 03 00 91 F3 53 01 A9 F4 03 02 AA F5 5B 02 A9 F6 03 05 2A F7 63 03 A9 F7 03 00 AA"
+locate = { calls = { impl = { class = "CSteamEngine", interface = "IClientUtils", method = "SetAPICallResultWithoutPostingCallback" }, nth_call = 0 }, predicate = "validated" }
 
 [steamclient."CUser::BuildSpawnEnvBlock"]
-follow = "none"
-pattern = "0C 26 86 D2 FF 63 2C CB DF 00 00 F1 E4 18 40 FA FD 7B 00 A9 FD 03 00 91 F5 5B 02 A9 F5 03 06 AA"
+locate = { callee_of = "CUser::SpawnProcess", predicate = "validated" }
 
 [steamclient."CUser::CheckAppOwnership"]
-follow = "none"
-pattern = "FD 7B AF A9 03/1F ? ? 90/9F FD 03 00 91 63 00/03 40/C0 F9 F3 53 01 A9 F3 03 02 AA F7 63 03 A9 F7 03 00 AA"
+locate = { string_ref = "CheckAppOwnership" }
 
 [steamclient."CUser::GetSubscribedApps"]
-follow = "none"
-pattern = "FD 7B B4 A9 04/1F ? ? 90/9F E0 E5 00 6F FD 03 00 91 81 00/03 C0/C0 3D FB 73 05 A9 FB 03 00 AA FC 03 02 91"
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "GetSubscribedApps" } }
 
 [steamclient."CUser::MarkLicenseAsChanged"]
-follow = "none"
-pattern = "FD 7B B9 A9 FD 03 00 91 F9 6B 04 A9 F9 03 00 AA E2 AF 01 39 02 71 84 D2 1A 00 02 8B F3 53 01 A9"
+locate = { callee_of = { string_ref = "BUpdateLicenses" }, predicate = "validated" }
 
 [steamclient."CUser::RemoveSiteLicenses"]
-follow = "none"
-pattern = "FD 7B BC A9 FD 03 00 91 F3 53 01 A9 F5 5B 02 A9 F5 03 00 AA 13 D0 64 B9 73 06 00 71 04/1F ? ? 54"
+locate = { calls = "CUser::MarkLicenseAsChanged", predicate = "validated" }
 
 [steamclient."CUser::SpawnProcess"]
-follow = "none"
-pattern = "0C 20 82 D2 FF 63 2C CB FD 7B 02 A9 FD 83 00 91 F3 53 03 A9 F3 03 04 AA F4 03 01 AA F5 5B 04 A9"
+locate = { string_ref = ["SpawnProcessInternal", 'Failed running GameID %s: "%s" (OS Error %u)'] }
 
 [steamclient."CUserInterface::Init"]
-follow = "none"
-pattern = "FD 7B BD A9 FD 03 00 91 F3 53 01 A9 F4 03 02 2A F3 03 00 AA F5 13 00 F9 F5 03 01 2A 01 88 00 29"
+locate = { calls = [{ vtable_ref = "IClientUserMap" }, { vtable_ref = "IClientUserStatsMap" }, { vtable_ref = "IClientConfigStoreMap" }] }
 
 [steamclient."CUserInterface::~CUserInterface"]
-follow = "none"
-pattern = "FD 7B BE A9 FD 03 00 91 F3 0B 00 F9 F3 03 00 AA 00 00 40 B9 00/1F ? ? 35 60 AE 40 F9 00/1F ? ? B4"
+locate = { string_ref = "m_cRefCount == 0" }
 
 [steamclient."CWebSocketConnection::BBuildAndAsyncSendFrame"]
-follow = "none"
-pattern = "FD 7B B0 A9 04/1F ? ? 90/9F FD 03 00 91 84 00/03 40/C0 F9 F3 53 01 A9 F4 03 01 2A F5 5B 02 A9 F6 03 00 AA"
+locate = { string_ref = "CWebSocketConnection::BBuildAndAsyncSendFrame" }
 
 [steamclient."CWebSocketConnection::PostDelayedCloseWorkItem"]
 follow = "none"
@@ -114,36 +100,29 @@ follow = "none"
 pattern = "FD 7B BC A9 FD 03 00 91 F3 53 01 A9 F3 03 00 AA F4 03 01 AA F5 5B 02 A9 00 10 47 39 1F 1C 00 72"
 
 [steamclient."LoadDepotDecryptionKey"]
-follow = "none"
-pattern = "FD 7B AC A9 E0 03 02 AA FD 03 00 91 F3 53 01 A9 F3 03 02 AA F4 E3 00 91 F5 13 00 F9 F5 03 01 2A"
+locate = { string_ref = 'Software\Valve\Steam\Depots\%u\DecryptionKey', predicate = "validated" }
 
 [steamclient."SetEnvString"]
 follow = "none"
 pattern = "FD 7B B7 A9 FD 03 00 91 F3 53 01 A9 F3 03 00 AA F4 03 02 AA F5 5B 02 A9 F5 03 01 AA F6 03 03 2A"
 
 [steamui."CSteamApp::IsVisibleInGamesList"]
-follow = "none"
-pattern = "FD 7B BB A9 01/1F ? ? 90/9F FD 03 00 91 21 00/03 40/C0 F9 F3 53 01 A9 F3 03 00 AA F5 5B 02 A9 F7 1B 00 F9 20 00/03 40/C0 B9 00/1F ? ? 35 60 3E 40 B9"
+locate = { string_ref = "IsVisibleInGamesList" }
 
 [steamui."CSteamUIAppController::BuildCompleteAppOverviewChange"]
-follow = "none"
-pattern = "FD 7B AF A9 FD 03 00 91 F3 53 01 A9 F3 03 00 AA F5 5B 02 A9 F7 63 03 A9 F7 03 01 AA F9 6B 04 A9"
+locate = { string_ref = "BuildCompleteAppOverviewChange" }
 
 [steamui."CSteamUIAppController::FillInAppOverview"]
-follow = "none"
-pattern = "FD 7B B1 A9 03/1F ? ? 90/9F FD 03 00 91 63 00/03 40/C0 F9 F3 53 01 A9 F4 03 01 AA F5 5B 02 A9 F5 03 00 AA F3 03 02 AA F7 63 03 A9 F9 6B 04 A9 FB 73 05 A9 60 00/03 40/C0 B9 00/1F ? ? 35 61 02 40 F9 FF 5F 00 F9 00/1F ? ? 90/9F 00 00/03 00/C0 91 21 00 40 F9 3F 00 00 EB 01/1F ? ? 54 60 12 40 B9 E0 7F 00 B9 81 12 40 B9 E0 03 13 AA E2 7F 40 B9 21 00 14 32 81 12 00 B9 82 E2 00 B9 61 02 40 F9 21 08 40 F9 20 00 3F D6 82 12 40 B9 E3 43 03 91 FC 63 03 91 E1 03 00 AA 42 00 00 32 82 12 00 B9 E0 03 1C AA 96 02 02 91 E2 03 03 AA E3 37 00 F9 ? ? ? 94/FC 80 06 40 F9 1F 04 40 F2 01/1F ? ? 54 03 F4 7E 92 E0 03 16 AA E2 03 1C AA 01 00 80 52 ? ? ? 94/FC 01/1F ? ? 90/9F"
+locate = { callee_of = "CSteamUIAppController::BuildCompleteAppOverviewChange", predicate = "validated" }
 
 [steamui."CSteamUIAppController::GetAppByID"]
-follow = "none"
-pattern = "FD 7B B7 A9 FD 03 00 91 F9 6B 04 A9 1A/1F ? ? 90/9F FB 73 05 A9 5B 1C 00 12 42 03/03 40/C0 F9 F3 53 01 A9"
+locate = { string_ref = "CSteamUIAppController::GetAppByID", predicate = "validated" }
 
 [steamui."CSteamUIAppController::RunFrame"]
-follow = "none"
-pattern = "FD 7B B5 A9 FD 03 00 91 F3 53 01 A9 F4 03 00 AA F5 5B 02 A9 E8 27 06 6D ? ? ? 94/FC 81 A6 48 BD"
+locate = { virtuals = "CSteamUIAppController", predicate = "validated" }
 
 [steamui."CUpdateManager::MarkAppChange"]
-follow = "none"
-pattern = "FD 7B B9 A9 03/1F ? ? 90/9F 3F 00 00 71 FD 03 00 91 63 00/03 40/C0 F9 F3 53 01 A9 F4 03 01 2A F5 5B 02 A9"
+locate = { string_ref = "CUpdateManager::MarkAppChange", predicate = "validated" }
 
 [steamclient."CUtlMemory::Grow"]
 follow = "branch"
