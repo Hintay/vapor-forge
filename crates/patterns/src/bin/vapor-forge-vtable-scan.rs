@@ -126,7 +126,7 @@ fn next_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
 }
 
 fn usage() -> String {
-    "usage: vapor-forge-vtable-scan [--json] [--checks | --patterns WIN64_TOML] [--all | -i IFACE ...] STEAMCLIENT_SO|STEAMCLIENT64_DLL..."
+    "usage: vapor-forge-vtable-scan [--json] [--checks | --patterns WINDOWS_X86_64_TOML] [--all | -i IFACE ...] STEAMCLIENT_SO|STEAMCLIENT64_DLL..."
         .to_owned()
 }
 

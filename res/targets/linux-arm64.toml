@@ -1,5 +1,5 @@
-# Pattern definitions for arm64 Linux steamclient.so and steamui.so (the
-# steamrtarm64 client), baseline Steam public manifest 1794536281.
+# Hook targets for arm64 Linux steamclient.so and steamui.so (the steamrtarm64
+# client), baseline Steam public manifest 1794536281.
 #
 # Byte tokens may carry a mask, `VV/MM`, matching a byte whose bits under MM
 # equal VV; AArch64 opcodes rarely fill whole bytes. Matches must start on an
@@ -14,10 +14,12 @@
 #               (.eh_frame_hdr in ELF images, LC_FUNCTION_STARTS in Mach-O)
 #   "call": the match identifies a context; the target is the last direct
 #           call before the next return, optionally checked with callee_pattern
-
+#
+# Served as the online hotfix by the default runtime.targets_url.
 [hotfix]
 format = 1
-architecture = "linux-arm64"
+platform = "linux"
+arch = "arm64"
 
 [steamclient."BuildDepotDependency"]
 follow = "none"

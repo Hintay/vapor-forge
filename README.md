@@ -96,7 +96,7 @@ All configuration lives in `~/.config/vapor-forge/config.toml`. The file is opti
 
 See `res/config.default.toml` for the full generated template and commented examples.
 
-`runtime.patterns_url` configures an optional HTTPS hotfix source. The URL must contain `{arch}` and `{family}` placeholders. A downloaded candidate becomes active for a module only after that module validates it against the live Steam binary during a later hook installation, normally on the next Steam start. Source changes made after SteamClient hooks are installed also take effect on the next Steam start. Clearing the URL stops downloads and candidate promotion; it does not remove or disable an active cache, which is revalidated before every use.
+`runtime.targets_url` configures an optional HTTPS hotfix source. The URL must contain `{platform}` (`linux`, `macos` or `windows`) and `{arch}` (`x86`, `x86_64` or `arm64`) placeholders and may contain `{family}`. The default serves the per-platform files in `res/targets/`, named `{platform}-{arch}.toml`. A downloaded candidate becomes active for a module only after that module validates it against the live Steam binary during a later hook installation, normally on the next Steam start. Source changes made after SteamClient hooks are installed also take effect on the next Steam start. Clearing the URL stops downloads and candidate promotion; it does not remove or disable an active cache, which is revalidated before every use.
 
 ### Cumulus cloud saves
 

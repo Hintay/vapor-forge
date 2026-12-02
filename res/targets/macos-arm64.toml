@@ -1,4 +1,4 @@
-# Pattern definitions for arm64 macOS steamclient.dylib and steamui.dylib,
+# Hook targets for arm64 macOS steamclient.dylib and steamui.dylib,
 # baseline Steam public manifest 1794536281.
 #
 # Byte tokens may carry a mask, `VV/MM`, matching a byte whose bits under MM
@@ -14,10 +14,12 @@
 #               (.eh_frame_hdr in ELF images, LC_FUNCTION_STARTS in Mach-O)
 #   "call": the match identifies a context; the target is the last direct
 #           call before the next return, optionally checked with callee_pattern
-
+#
+# Served as the online hotfix by the default runtime.targets_url.
 [hotfix]
 format = 1
-architecture = "macos-arm64"
+platform = "macos"
+arch = "arm64"
 
 [steamclient."CUser::CheckAppOwnership"]
 follow = "function"

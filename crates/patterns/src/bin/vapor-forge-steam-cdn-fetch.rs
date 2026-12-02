@@ -16,10 +16,10 @@ use zip::ZipArchive;
 const CDN_BASE: &str = "https://client-update.akamai.steamstatic.com";
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
-const PATTERNS_X86: &str = include_str!("../../../../res/patterns/x86.toml");
-const PATTERNS_X86_64: &str = include_str!("../../../../res/patterns/x86_64.toml");
-const PATTERNS_MACOS_ARM64: &str = include_str!("../../../../res/patterns/macos-arm64.toml");
-const PATTERNS_LINUX_ARM64: &str = include_str!("../../../../res/patterns/linux-arm64.toml");
+const PATTERNS_X86: &str = include_str!("../../../../res/targets/linux-x86.toml");
+const PATTERNS_X86_64: &str = include_str!("../../../../res/targets/linux-x86_64.toml");
+const PATTERNS_MACOS_ARM64: &str = include_str!("../../../../res/targets/macos-arm64.toml");
+const PATTERNS_LINUX_ARM64: &str = include_str!("../../../../res/targets/linux-arm64.toml");
 
 fn main() {
     if let Err(error) = run() {

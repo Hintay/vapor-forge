@@ -48,7 +48,7 @@ fn run() -> Result<(), String> {
 
 #[derive(Debug)]
 struct Args {
-    arch: Option<PatternArch>,
+    arch: Option<PatternArchitecture>,
     patterns: Option<PathBuf>,
     steamclient: Option<PathBuf>,
     steamui: Option<PathBuf>,
@@ -65,7 +65,7 @@ impl Args {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--arch" => {
-                    arch = Some(PatternArch::parse(&next_value(&mut args, "--arch")?)?);
+                    arch = Some(parse_arch(&next_value(&mut args, "--arch")?)?);
                 }
                 "--patterns" => {
                     patterns = Some(next_path(&mut args, "--patterns")?);
@@ -117,46 +117,24 @@ fn next_path(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Path
 }
 
 fn usage() -> String {
-    "usage: vapor-forge-pattern-scan [--arch x86|x86_64|macos-arm64|linux-arm64] [--patterns PATH] [--steamclient PATH] [--steamui PATH]".to_owned()
+    "usage: vapor-forge-pattern-scan [--arch linux-x86|linux-x86_64|linux-arm64|macos-arm64] [--patterns PATH] [--steamclient PATH] [--steamui PATH]".to_owned()
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PatternArch {
-    X86,
-    X86_64,
-    MacosArm64,
-    LinuxArm64,
+/// The target file `--arch` names. Windows targets are located without
+/// patterns, so there is no Windows file to scan.
+fn parse_arch(value: &str) -> Result<PatternArchitecture, String> {
+    match PatternArchitecture::from_name(value) {
+        Ok(PatternArchitecture::Win64) | Err(_) => {
+            Err(format!("unsupported --arch {value:?}\n{}", usage()))
+        }
+        Ok(architecture) => Ok(architecture),
+    }
 }
 
-impl PatternArch {
-    fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "x86" | "i386" | "i686" => Ok(Self::X86),
-            "x86_64" | "amd64" => Ok(Self::X86_64),
-            "macos-arm64" => Ok(Self::MacosArm64),
-            "linux-arm64" => Ok(Self::LinuxArm64),
-            other => Err(format!("unsupported pattern arch {other:?}\n{}", usage())),
-        }
-    }
-
-    fn patterns_path(self) -> PathBuf {
-        let res_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../res");
-        match self {
-            Self::X86 => res_dir.join("patterns/x86.toml"),
-            Self::X86_64 => res_dir.join("patterns/x86_64.toml"),
-            Self::MacosArm64 => res_dir.join("patterns/macos-arm64.toml"),
-            Self::LinuxArm64 => res_dir.join("patterns/linux-arm64.toml"),
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::X86 => "x86",
-            Self::X86_64 => "x86_64",
-            Self::MacosArm64 => "macos-arm64",
-            Self::LinuxArm64 => "linux-arm64",
-        }
-    }
+fn target_file_path(architecture: PatternArchitecture) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../res/targets")
+        .join(format!("{}.toml", architecture.as_str()))
 }
 
 struct PatternSet {
@@ -171,8 +149,8 @@ impl PatternSet {
         }
 
         if let Some(arch) = args.arch {
-            let path = arch.patterns_path();
-            return Self::load_file(&path, format!("arch={} {}", arch.name(), path.display()));
+            let path = target_file_path(arch);
+            return Self::load_file(&path, format!("arch={} {}", arch.as_str(), path.display()));
         }
 
         let mut entries: Vec<_> = EMBEDDED_PATTERNS.iter().map(ScanEntry::from).collect();
@@ -975,18 +953,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_arch_aliases() {
-        assert_eq!(PatternArch::parse("x86").unwrap(), PatternArch::X86);
-        assert_eq!(PatternArch::parse("i686").unwrap(), PatternArch::X86);
-        assert_eq!(PatternArch::parse("x86_64").unwrap(), PatternArch::X86_64);
-        assert_eq!(PatternArch::parse("amd64").unwrap(), PatternArch::X86_64);
+    fn parses_arch_names() {
+        assert_eq!(parse_arch("linux-x86").unwrap(), PatternArchitecture::X86);
+        assert_eq!(
+            parse_arch("linux-x86_64").unwrap(),
+            PatternArchitecture::X86_64
+        );
+        assert_eq!(
+            parse_arch("linux-arm64").unwrap(),
+            PatternArchitecture::LinuxArm64
+        );
+        assert_eq!(
+            parse_arch("macos-arm64").unwrap(),
+            PatternArchitecture::MacosArm64
+        );
+        assert!(parse_arch("x86_64").is_err());
+        assert!(parse_arch("windows-x86_64").is_err());
     }
 
     #[test]
     fn args_accept_arch_and_modules() {
         let args = Args::parse([
             "--arch".to_owned(),
-            "x86_64".to_owned(),
+            "linux-x86_64".to_owned(),
             "--steamclient".to_owned(),
             "steamclient.so".to_owned(),
             "--steamui".to_owned(),
@@ -994,7 +983,7 @@ mod tests {
         ])
         .unwrap();
 
-        assert_eq!(args.arch, Some(PatternArch::X86_64));
+        assert_eq!(args.arch, Some(PatternArchitecture::X86_64));
         assert!(args.patterns.is_none());
         assert_eq!(args.steamclient.unwrap(), PathBuf::from("steamclient.so"));
         assert_eq!(args.steamui.unwrap(), PathBuf::from("steamui.so"));
@@ -1004,9 +993,9 @@ mod tests {
     fn args_reject_arch_with_explicit_patterns() {
         let err = Args::parse([
             "--arch".to_owned(),
-            "x86_64".to_owned(),
+            "linux-x86_64".to_owned(),
             "--patterns".to_owned(),
-            "res/patterns/x86_64.toml".to_owned(),
+            "res/targets/linux-x86_64.toml".to_owned(),
             "--steamclient".to_owned(),
             "steamclient.so".to_owned(),
         ])

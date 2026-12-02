@@ -23,9 +23,9 @@ pub(crate) fn overrides(module: &str, analysis: &Analysis<'_>) -> Overrides {
     let Some(target) = target() else {
         return Overrides::default();
     };
-    let patterns_url = super::config().runtime.patterns_url.clone();
-    if !patterns_url.is_empty() {
-        promote_candidate(&patterns_url, target, module, analysis);
+    let targets_url = super::config().runtime.targets_url.clone();
+    if !targets_url.is_empty() {
+        promote_candidate(&targets_url, target, module, analysis);
     }
     let Some(path) =
         online_patterns::pattern_cache_path(target, module).filter(|path| path.is_file())
@@ -60,13 +60,13 @@ pub(crate) fn overrides(module: &str, analysis: &Analysis<'_>) -> Overrides {
 }
 
 fn promote_candidate(
-    patterns_url: &str,
+    targets_url: &str,
     target: PatternTarget,
     module: &str,
     analysis: &Analysis<'_>,
 ) {
     let result =
-        online_patterns::validate_and_promote_candidate(patterns_url, target, module, |content| {
+        online_patterns::validate_and_promote_candidate(targets_url, target, module, |content| {
             let text = std::str::from_utf8(content)
                 .map_err(|error| format!("candidate is not UTF-8: {error}"))?;
             let registry = PatternRegistry::from_hotfix_text(text, target)
@@ -90,11 +90,11 @@ fn promote_candidate(
 
 /// Fetch the published hotfix in the background, for the next start.
 pub(crate) fn spawn_fetch() {
-    let patterns_url = super::config().runtime.patterns_url.clone();
-    if patterns_url.is_empty() {
+    let targets_url = super::config().runtime.targets_url.clone();
+    if targets_url.is_empty() {
         return;
     }
     if let Some(target) = target() {
-        online_patterns::spawn_fetch(patterns_url, target);
+        online_patterns::spawn_fetch(targets_url, target);
     }
 }

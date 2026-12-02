@@ -43,8 +43,8 @@ pub struct RuntimeSection {
     pub log_level: String,
     #[serde(default)]
     pub diagnostics: bool,
-    #[serde(default = "default_patterns_url")]
-    pub patterns_url: String,
+    #[serde(default = "default_targets_url")]
+    pub targets_url: String,
 }
 
 /// Steam internal toast notifications shown through SteamUI WebUI.
@@ -857,7 +857,7 @@ impl Default for RuntimeSection {
         Self {
             log_level: default_log_level(),
             diagnostics: false,
-            patterns_url: default_patterns_url(),
+            targets_url: default_targets_url(),
         }
     }
 }
@@ -879,13 +879,14 @@ impl Default for DebugSection {
     }
 }
 
-/// Online pattern hotfixes come from this repository's own pattern sources, so
-/// a Steam update can be answered by pushing a file instead of shipping a build.
-/// `{arch}` selects the per-architecture file; on x86 it tags the ubuntu12_32
-/// shapes with `family`, so one file serves both families. An empty value
-/// disables the fetch.
-fn default_patterns_url() -> String {
-    "https://raw.githubusercontent.com/Hintay/vapor-forge/main/res/patterns/{arch}.toml".to_owned()
+/// Online hotfixes come from this repository's own target files, so a Steam
+/// update can be answered by pushing a file instead of shipping a build.
+/// `{platform}` and `{arch}` select the file; the Linux x86 file tags its
+/// ubuntu12_32 shapes with `family`, so one file serves both families. An empty
+/// value disables the fetch.
+fn default_targets_url() -> String {
+    "https://raw.githubusercontent.com/Hintay/vapor-forge/main/res/targets/{platform}-{arch}.toml"
+        .to_owned()
 }
 
 fn default_log_level() -> String {

@@ -152,7 +152,7 @@ fn missing_semantic_validations(toml: &str, arch: SemanticArch) -> Vec<String> {
 #[test]
 fn x86_patterns_have_semantic_validation() {
     let missing = missing_semantic_validations(
-        include_str!("../../../../../../res/patterns/x86.toml"),
+        include_str!("../../../../../../res/targets/linux-x86.toml"),
         SemanticArch::X86,
     );
     assert!(
@@ -164,7 +164,7 @@ fn x86_patterns_have_semantic_validation() {
 #[test]
 fn x86_64_patterns_have_semantic_validation() {
     let missing = missing_semantic_validations(
-        include_str!("../../../../../../res/patterns/x86_64.toml"),
+        include_str!("../../../../../../res/targets/linux-x86_64.toml"),
         SemanticArch::X86_64,
     );
     assert!(
@@ -343,7 +343,7 @@ fn packet_allocator32(allocator_from_global: bool, size: i32) -> Vec<u8> {
 #[test]
 fn packet_allocator32_matches_both_allocator_lookup_forms() {
     let patterns =
-        parse_toml_patterns(include_str!("../../../../../../res/patterns/x86.toml")).unwrap();
+        parse_toml_patterns(include_str!("../../../../../../res/targets/linux-x86.toml")).unwrap();
     let entry = patterns
         .iter()
         .find(|(name, _)| name == "CNetPacket::Alloc")

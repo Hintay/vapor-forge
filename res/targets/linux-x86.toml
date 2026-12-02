@@ -1,5 +1,5 @@
-# Pattern definitions for steamclient.so and steamui.so hook targets.
-# Loaded at runtime. Update this file to adapt to Steam updates.
+# Hook targets for the 32-bit Linux client (ubuntu12_32 and steamrt32)
+# steamclient.so and steamui.so.
 #
 # follow modes, the same on every architecture:
 #   "none": the match is the function entry
@@ -16,10 +16,11 @@
 # a family with tagged shapes uses those alone. A family picks between at most
 # two shapes, and only when the calling convention changed between builds.
 #
-# Served as the online hotfix by the default runtime.patterns_url.
+# Served as the online hotfix by the default runtime.targets_url.
 [hotfix]
 format = 1
-architecture = "x86"
+platform = "linux"
+arch = "x86"
 
 [steamclient."CUser::CheckAppOwnership"]
 follow = "branch"

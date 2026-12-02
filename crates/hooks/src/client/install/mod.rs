@@ -175,9 +175,9 @@ pub(crate) fn load_pattern_registry(module: &str, code: &CodeRegion) -> Option<P
         );
         return None;
     };
-    let patterns_url = config().runtime.patterns_url.clone();
-    if !patterns_url.is_empty() {
-        validate_hotfix_candidate(&patterns_url, target, module, code);
+    let targets_url = config().runtime.targets_url.clone();
+    if !targets_url.is_empty() {
+        validate_hotfix_candidate(&targets_url, target, module, code);
     }
 
     let registry = vapor_forge_features::online_patterns::pattern_cache_path(target, module)
@@ -209,13 +209,13 @@ pub(crate) fn load_pattern_registry(module: &str, code: &CodeRegion) -> Option<P
 }
 
 fn validate_hotfix_candidate(
-    patterns_url: &str,
+    targets_url: &str,
     target: PatternTarget,
     module: &str,
     code: &CodeRegion,
 ) {
     let result = vapor_forge_features::online_patterns::validate_and_promote_candidate(
-        patterns_url,
+        targets_url,
         target,
         module,
         |content| validate_hotfix_candidate_content(content, target, module, code),
@@ -1412,11 +1412,11 @@ fn do_install() {
 
     // Background fetch of online pattern updates
     let cfg = config();
-    if !cfg.runtime.patterns_url.is_empty() {
+    if !cfg.runtime.targets_url.is_empty() {
         // The target was resolved before any page was patched.
         if let Some(target) = registry.target() {
             vapor_forge_features::online_patterns::spawn_fetch(
-                cfg.runtime.patterns_url.clone(),
+                cfg.runtime.targets_url.clone(),
                 target,
             );
         } else {
@@ -1620,13 +1620,15 @@ mod pattern_target_tests {
             r#"[hotfix]
 format = 1
 revision = 1
-architecture = "{}"
+platform = "{}"
+arch = "{}"
 binary_family = "steamrt"
 
 [steamclient."CUser::CheckAppOwnership"]
 pattern = "C3 C2 C1 C0"
 "#,
-            architecture.as_str()
+            architecture.platform(),
+            architecture.arch()
         );
         let code = CodeRegion {
             base: INVALID_HOTFIX_CODE.as_ptr() as usize,

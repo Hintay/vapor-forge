@@ -4,13 +4,14 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-/// Every shipped pattern file: architecture key, file name, generated table.
-const PATTERN_FILES: [(&str, &str, &str); 5] = [
-    ("x86", "x86.toml", "EMBEDDED_X86"),
-    ("x86_64", "x86_64.toml", "EMBEDDED_X86_64"),
-    ("macos-arm64", "macos-arm64.toml", "EMBEDDED_MACOS_ARM64"),
-    ("linux-arm64", "linux-arm64.toml", "EMBEDDED_LINUX_ARM64"),
-    ("win64", "win64.toml", "EMBEDDED_WIN64"),
+/// Every shipped target file, named `{platform}-{arch}.toml`: platform, arch,
+/// generated table.
+const TARGET_FILES: [(&str, &str, &str); 5] = [
+    ("linux", "x86", "EMBEDDED_X86"),
+    ("linux", "x86_64", "EMBEDDED_X86_64"),
+    ("macos", "arm64", "EMBEDDED_MACOS_ARM64"),
+    ("linux", "arm64", "EMBEDDED_LINUX_ARM64"),
+    ("windows", "x86_64", "EMBEDDED_WIN64"),
 ];
 
 fn main() {
@@ -18,23 +19,25 @@ fn main() {
     let res_dir = Path::new(&manifest_dir).join("../../res");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let target_architecture = match (target_os.as_str(), target_arch.as_str()) {
-        ("macos", "aarch64") => "macos-arm64",
-        ("linux", "aarch64") => "linux-arm64",
-        ("linux", "x86_64") => "x86_64",
-        ("windows", _) => "win64",
-        _ => "x86",
+    let compiled_target = match (target_os.as_str(), target_arch.as_str()) {
+        ("macos", "aarch64") => ("macos", "arm64"),
+        ("linux", "aarch64") => ("linux", "arm64"),
+        ("linux", "x86_64") => ("linux", "x86_64"),
+        ("windows", _) => ("windows", "x86_64"),
+        _ => ("linux", "x86"),
     };
 
     let mut code = String::new();
-    code.push_str("// Auto-generated from res/patterns. Do not edit.\n\n");
+    code.push_str("// Auto-generated from res/targets. Do not edit.\n\n");
 
-    // Every architecture's table is generated so hotfixes and pattern files
-    // for any architecture validate on any host.
-    for (architecture, file, table) in PATTERN_FILES {
-        let toml_path = res_dir.join("patterns").join(file);
+    // Every target's table is generated so hotfixes and target files for any
+    // platform and architecture validate on any host.
+    for (platform, arch, table) in TARGET_FILES {
+        let toml_path = res_dir
+            .join("targets")
+            .join(format!("{platform}-{arch}.toml"));
         println!("cargo:rerun-if-changed={}", toml_path.display());
-        let entries = load_entries(&toml_path, architecture);
+        let entries = load_entries(&toml_path, platform, arch);
         code.push_str(&format!(
             "pub const {table}: &[crate::registry::PatternDef; {}] = &[\n",
             entries.len()
@@ -44,8 +47,8 @@ fn main() {
         }
         code.push_str("];\n\n");
 
-        if architecture == target_architecture {
-            code.push_str("/// The pattern file compiled into this build, byte for byte.\n");
+        if (platform, arch) == compiled_target {
+            code.push_str("/// The target file compiled into this build, byte for byte.\n");
             code.push_str(&format!(
                 "pub const EMBEDDED_SOURCE: &str = include_str!({:?});\n\n",
                 toml_path.canonicalize().unwrap().display().to_string()
@@ -72,22 +75,28 @@ fn main() {
         .unwrap_or_else(|e| panic!("failed to write {}: {}", out_path.display(), e));
 }
 
-fn load_entries(toml_path: &Path, expected_architecture: &str) -> Vec<GeneratedEntry> {
+fn load_entries(toml_path: &Path, platform: &str, arch: &str) -> Vec<GeneratedEntry> {
     let toml_str = fs::read_to_string(toml_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {}", toml_path.display(), e));
     let root: TomlRoot = toml::from_str(&toml_str)
         .unwrap_or_else(|e| panic!("failed to parse {}: {}", toml_path.display(), e));
 
     // The file is also served as the online hotfix, so it must carry the
-    // `[hotfix]` block and name the architecture it is compiled for.
+    // `[hotfix]` block and name the platform and arch it is compiled for.
     let hotfix = root
         .hotfix
         .as_ref()
         .unwrap_or_else(|| panic!("{} has no [hotfix] block", toml_path.display()));
     assert_eq!(
-        hotfix.architecture,
-        expected_architecture,
-        "{} declares the wrong architecture",
+        hotfix.platform,
+        platform,
+        "{} declares the wrong platform",
+        toml_path.display()
+    );
+    assert_eq!(
+        hotfix.arch,
+        arch,
+        "{} declares the wrong arch",
         toml_path.display()
     );
 
@@ -198,7 +207,8 @@ struct TomlRoot {
 /// validates the whole block when the file is loaded as a hotfix.
 #[derive(serde::Deserialize)]
 struct TomlHotfix {
-    architecture: String,
+    platform: String,
+    arch: String,
 }
 
 #[derive(serde::Deserialize)]

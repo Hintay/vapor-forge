@@ -1,4 +1,5 @@
-# Pattern definitions for the 64-bit Linux client (steamrt64) steamclient.so and steamui.so.
+# Hook targets for the 64-bit Linux client (steamrt64) steamclient.so and
+# steamui.so.
 #
 # follow modes, the same on every architecture:
 #   "none": the match is the function entry
@@ -13,10 +14,11 @@
 # A [[...variants]] table adds another shape of the same function, only for a
 # calling-convention change between builds; at most two shapes per pattern.
 #
-# Served as the online hotfix by the default runtime.patterns_url.
+# Served as the online hotfix by the default runtime.targets_url.
 [hotfix]
 format = 1
-architecture = "x86_64"
+platform = "linux"
+arch = "x86_64"
 
 [steamclient."CUser::CheckAppOwnership"]
 follow = "none"

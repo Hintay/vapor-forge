@@ -43,25 +43,62 @@ impl PatternArchitecture {
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
+    /// The operating system the target files are for.
+    pub const fn platform(self) -> &'static str {
         match self {
-            Self::X86 => "x86",
-            Self::X86_64 => "x86_64",
-            Self::MacosArm64 => "macos-arm64",
-            Self::LinuxArm64 => "linux-arm64",
-            Self::Win64 => "win64",
+            Self::X86 | Self::X86_64 | Self::LinuxArm64 => "linux",
+            Self::MacosArm64 => "macos",
+            Self::Win64 => "windows",
         }
     }
 
-    fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "x86" => Ok(Self::X86),
-            "x86_64" => Ok(Self::X86_64),
-            "macos-arm64" => Ok(Self::MacosArm64),
-            "linux-arm64" => Ok(Self::LinuxArm64),
-            "win64" => Ok(Self::Win64),
-            _ => Err(format!("unsupported hotfix architecture {value:?}")),
+    /// The CPU architecture the target files are for.
+    pub const fn arch(self) -> &'static str {
+        match self {
+            Self::X86 => "x86",
+            Self::X86_64 | Self::Win64 => "x86_64",
+            Self::MacosArm64 | Self::LinuxArm64 => "arm64",
         }
+    }
+
+    /// `{platform}-{arch}`, the stem of the target file name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::X86 => "linux-x86",
+            Self::X86_64 => "linux-x86_64",
+            Self::MacosArm64 => "macos-arm64",
+            Self::LinuxArm64 => "linux-arm64",
+            Self::Win64 => "windows-x86_64",
+        }
+    }
+
+    /// Every supported platform and architecture.
+    pub const ALL: [Self; 5] = [
+        Self::X86,
+        Self::X86_64,
+        Self::MacosArm64,
+        Self::LinuxArm64,
+        Self::Win64,
+    ];
+
+    /// The target for a `platform` and `arch` pair, as a target file header
+    /// names them.
+    pub fn from_parts(platform: &str, arch: &str) -> Result<Self, String> {
+        if !matches!(platform, "linux" | "macos" | "windows") {
+            return Err(format!("unsupported hotfix platform {platform:?}"));
+        }
+        Self::ALL
+            .into_iter()
+            .find(|candidate| candidate.platform() == platform && candidate.arch() == arch)
+            .ok_or_else(|| format!("unsupported hotfix platform {platform:?} with arch {arch:?}"))
+    }
+
+    /// The target for a combined `{platform}-{arch}` name.
+    pub fn from_name(name: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|candidate| candidate.as_str() == name)
+            .ok_or_else(|| format!("unsupported hotfix platform {name:?}"))
     }
 }
 
@@ -142,7 +179,7 @@ pub struct PatternDef {
     pub module: &'static str,
 }
 
-// Generated at compile time from res/patterns
+// Generated at compile time from res/targets
 include!(concat!(env!("OUT_DIR"), "/patterns_generated.rs"));
 
 /// The shipped pattern table for one architecture.
@@ -308,7 +345,7 @@ impl PatternRegistry {
     }
 }
 
-/// Parse a complete TOML pattern file (same format as res/patterns/x86.toml).
+/// Parse a complete TOML target file (same format as res/targets/linux-x86.toml).
 /// A leading `[hotfix]` block is read past; only the patterns are returned.
 pub fn parse_toml_patterns(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, String> {
     let (_, patterns) = split_hotfix(text)?;
@@ -383,7 +420,7 @@ impl<'a> PatternVariantLookup<'a> {
     }
 }
 
-/// Parse TOML overrides (same format as res/patterns/x86.toml).
+/// Parse TOML overrides (same format as res/targets/linux-x86.toml).
 fn parse_toml_overrides(text: &str) -> Result<HashMap<String, Vec<RuntimePatternEntry>>, String> {
     let mut result = HashMap::new();
     for (name, entry) in parse_toml_entries(text)? {
@@ -401,16 +438,17 @@ struct ParsedHotfix {
     overrides: HashMap<String, Vec<RuntimePatternEntry>>,
 }
 
-/// The `[hotfix]` block that heads a pattern file served as a hotfix.
+/// The `[hotfix]` block that heads a target file served as a hotfix.
 #[derive(Default)]
 struct HotfixEnvelope {
     format: Option<u32>,
     revision: Option<u64>,
-    architecture: Option<PatternArchitecture>,
+    platform: Option<String>,
+    arch: Option<String>,
     binary_family: Option<SteamBinaryFamily>,
 }
 
-/// Split a pattern file into its `[hotfix]` block, if it has one, and the
+/// Split a target file into its `[hotfix]` block, if it has one, and the
 /// pattern text. Envelope lines become blank lines in the pattern text so line
 /// numbers in later errors still point into the file.
 fn split_hotfix(text: &str) -> Result<(Option<HotfixEnvelope>, String), String> {
@@ -468,11 +506,16 @@ fn split_hotfix(text: &str) -> Result<(Option<HotfixEnvelope>, String), String> 
                         return Err(format!("line {line_no}: duplicate revision"));
                     }
                 }
-                "architecture" => {
+                "platform" => {
                     let value = parse_quoted_string(value, line_no, key)?;
-                    let parsed = PatternArchitecture::parse(&value)?;
-                    if envelope.architecture.replace(parsed).is_some() {
-                        return Err(format!("line {line_no}: duplicate architecture"));
+                    if envelope.platform.replace(value).is_some() {
+                        return Err(format!("line {line_no}: duplicate platform"));
+                    }
+                }
+                "arch" => {
+                    let value = parse_quoted_string(value, line_no, key)?;
+                    if envelope.arch.replace(value).is_some() {
+                        return Err(format!("line {line_no}: duplicate arch"));
                     }
                 }
                 "binary_family" => {
@@ -502,10 +545,14 @@ fn parse_hotfix(text: &str) -> Result<ParsedHotfix, String> {
     if format != HOTFIX_FORMAT {
         return Err(format!("unsupported hotfix format {format}"));
     }
+    let platform = envelope
+        .platform
+        .ok_or_else(|| "missing hotfix platform".to_owned())?;
+    let arch = envelope
+        .arch
+        .ok_or_else(|| "missing hotfix arch".to_owned())?;
     Ok(ParsedHotfix {
-        architecture: envelope
-            .architecture
-            .ok_or_else(|| "missing hotfix architecture".to_owned())?,
+        architecture: PatternArchitecture::from_parts(&platform, &arch)?,
         binary_family: envelope.binary_family,
         revision: envelope.revision,
         overrides: parse_toml_overrides(&patterns)?,
@@ -956,8 +1003,14 @@ mod tests {
             "SetEnvString",
         ];
         for (architecture, source) in [
-            ("x86", include_str!("../../../res/patterns/x86.toml")),
-            ("x86_64", include_str!("../../../res/patterns/x86_64.toml")),
+            (
+                "linux-x86",
+                include_str!("../../../res/targets/linux-x86.toml"),
+            ),
+            (
+                "linux-x86_64",
+                include_str!("../../../res/targets/linux-x86_64.toml"),
+            ),
         ] {
             let entries = parse_toml_patterns(source).unwrap();
             for name in REQUIRED {
@@ -1184,7 +1237,7 @@ pattern = "AA ? CC"
     fn windows_hotfix_may_name_overridable_targets_only() {
         let named = |name: &str| {
             format!(
-                "[hotfix]\nformat = 1\narchitecture = \"win64\"\n\n\
+                "[hotfix]\nformat = 1\nplatform = \"windows\"\narch = \"x86_64\"\n\n\
                  [steamclient.\"{name}\"]\npattern = \"48 8B ? 24\"\n"
             )
         };
@@ -1202,7 +1255,7 @@ pattern = "AA ? CC"
 
     #[test]
     fn windows_hotfix_is_not_served_to_linux_targets() {
-        let text = "[hotfix]\nformat = 1\narchitecture = \"win64\"\n\n\
+        let text = "[hotfix]\nformat = 1\nplatform = \"windows\"\narch = \"x86_64\"\n\n\
                     [steamclient.\"CUser::RemoveSiteLicenses\"]\npattern = \"48 8B ? 24\"\n";
         for architecture in [PatternArchitecture::X86, PatternArchitecture::X86_64] {
             let target = PatternTarget {
@@ -1212,13 +1265,13 @@ pattern = "AA ? CC"
             let error = PatternRegistry::from_hotfix_text(text, target)
                 .err()
                 .unwrap();
-            assert!(error.contains("hotfix target is win64"), "{error}");
+            assert!(error.contains("hotfix target is windows-x86_64"), "{error}");
         }
     }
 
     #[test]
     fn shipped_windows_file_is_a_win64_hotfix() {
-        let text = include_str!("../../../res/patterns/win64.toml");
+        let text = include_str!("../../../res/targets/windows-x86_64.toml");
         let parsed = parse_hotfix(text).unwrap();
         assert_eq!(parsed.architecture, PatternArchitecture::Win64);
         assert!(parsed.overrides.keys().all(|name| WINDOWS_OVERRIDABLE
@@ -1229,19 +1282,60 @@ pattern = "AA ? CC"
 
     #[test]
     fn only_windows_hotfixes_may_be_empty() {
-        let empty = |architecture: &str| {
-            format!("[hotfix]\nformat = 1\narchitecture = \"{architecture}\"\n")
+        let empty = |architecture: PatternArchitecture| {
+            format!(
+                "[hotfix]\nformat = 1\nplatform = \"{}\"\narch = \"{}\"\n",
+                architecture.platform(),
+                architecture.arch()
+            )
         };
-        let registry = PatternRegistry::from_hotfix_text(&empty("win64"), WIN64).unwrap();
+        let registry =
+            PatternRegistry::from_hotfix_text(&empty(PatternArchitecture::Win64), WIN64).unwrap();
         assert!(registry.override_names_for_module("steamclient").is_empty());
         let x86_64 = PatternTarget {
             architecture: PatternArchitecture::X86_64,
             binary_family: SteamBinaryFamily::Ordinary,
         };
-        let error = PatternRegistry::from_hotfix_text(&empty("x86_64"), x86_64)
+        let error = PatternRegistry::from_hotfix_text(&empty(PatternArchitecture::X86_64), x86_64)
             .err()
             .unwrap();
         assert!(error.contains("no pattern entries"), "{error}");
+    }
+
+    #[test]
+    fn hotfix_header_names_platform_and_arch() {
+        for architecture in PatternArchitecture::ALL {
+            assert_eq!(
+                PatternArchitecture::from_parts(architecture.platform(), architecture.arch()),
+                Ok(architecture)
+            );
+            assert_eq!(
+                PatternArchitecture::from_name(architecture.as_str()),
+                Ok(architecture)
+            );
+            assert_eq!(
+                architecture.as_str(),
+                format!("{}-{}", architecture.platform(), architecture.arch())
+            );
+        }
+        let error = |header: &str| {
+            parse_hotfix(&format!("[hotfix]\nformat = 1\n{header}"))
+                .err()
+                .unwrap()
+        };
+        assert!(error("arch = \"x86_64\"\n").contains("missing hotfix platform"));
+        assert!(error("platform = \"linux\"\n").contains("missing hotfix arch"));
+        let unsupported = error("platform = \"freebsd\"\narch = \"x86_64\"\n");
+        assert!(
+            unsupported.contains("unsupported hotfix platform"),
+            "{unsupported}"
+        );
+        let unsupported = error("platform = \"macos\"\narch = \"x86\"\n");
+        assert!(
+            unsupported.contains("unsupported hotfix platform"),
+            "{unsupported}"
+        );
+        assert!(error("architecture = \"x86_64\"\n").contains("unknown hotfix key"));
     }
 
     #[test]
@@ -1255,26 +1349,26 @@ pattern = "AA ? CC"
             .all(|(module, _)| matches!(*module, "steamclient" | "steamui")));
     }
 
-    /// The default `patterns_url` serves these files as they are, so each must
+    /// The default `targets_url` serves these files as they are, so each must
     /// load as a hotfix for every family of its architecture.
     #[test]
     fn shipped_pattern_files_load_as_hotfixes() {
         let shipped = [
             (
                 PatternArchitecture::X86,
-                include_str!("../../../res/patterns/x86.toml"),
+                include_str!("../../../res/targets/linux-x86.toml"),
             ),
             (
                 PatternArchitecture::X86_64,
-                include_str!("../../../res/patterns/x86_64.toml"),
+                include_str!("../../../res/targets/linux-x86_64.toml"),
             ),
             (
                 PatternArchitecture::MacosArm64,
-                include_str!("../../../res/patterns/macos-arm64.toml"),
+                include_str!("../../../res/targets/macos-arm64.toml"),
             ),
             (
                 PatternArchitecture::LinuxArm64,
-                include_str!("../../../res/patterns/linux-arm64.toml"),
+                include_str!("../../../res/targets/linux-arm64.toml"),
             ),
         ];
         for (architecture, text) in shipped {
@@ -1300,7 +1394,8 @@ pattern = "AA ? CC"
         let text = r#"
 [hotfix]
 format = 1
-architecture = "x86_64"
+platform = "linux"
+arch = "x86_64"
 
 [steamclient."CUser::CheckAppOwnership"]
 pattern = "AA BB CC"
@@ -1324,7 +1419,7 @@ pattern = "DD ? FF"
             .err()
             .unwrap();
         assert!(
-            error.contains("hotfix target is x86_64, expected x86/ordinary"),
+            error.contains("hotfix target is linux-x86_64, expected linux-x86/ordinary"),
             "{error}"
         );
     }
@@ -1335,7 +1430,8 @@ pattern = "DD ? FF"
 [hotfix]
 format = 1
 revision = 1
-architecture = "x86_64"
+platform = "linux"
+arch = "x86_64"
 binary_family = "ordinary"
 
 [steamclient."CUser::CheckAppOwnership"]
@@ -1381,7 +1477,8 @@ pattern = "AA ? CC"
 [hotfix]
 format = 1
 {revision}
-architecture = "x86_64"
+platform = "linux"
+arch = "x86_64"
 binary_family = "ordinary"
 
 [steamclient."CUser::CheckAppOwnership"]
@@ -1403,7 +1500,8 @@ pattern = "AA ? CC"
 format = 1
 revision = 1
 revision = 2
-architecture = "x86_64"
+platform = "linux"
+arch = "x86_64"
 binary_family = "ordinary"
 
 [steamclient."CUser::CheckAppOwnership"]
@@ -1427,7 +1525,8 @@ pattern = "AA ? CC"
 [hotfix]
 format = 1
 revision = 1
-architecture = "x86"
+platform = "linux"
+arch = "x86"
 binary_family = "steamrt"
 
 [steamclient."Unknown::Function"]
@@ -1449,7 +1548,8 @@ pattern = "AA BB CC"
 [hotfix]
 format = 1
 revision = 1
-architecture = "x86"
+platform = "linux"
+arch = "x86"
 binary_family = "ordinary"
 
 [steamclient."CUser::CheckAppOwnership"]
@@ -1494,10 +1594,14 @@ pattern = "DD EE FF"
         let declared = family
             .map(|family| format!("binary_family = \"{family}\"\n"))
             .unwrap_or_default();
-        let text =
-            format!("[hotfix]\nformat = 1\narchitecture = \"{architecture}\"\n{declared}\n{body}");
+        let architecture = PatternArchitecture::from_name(architecture).unwrap();
+        let text = format!(
+            "[hotfix]\nformat = 1\nplatform = \"{}\"\narch = \"{}\"\n{declared}\n{body}",
+            architecture.platform(),
+            architecture.arch()
+        );
         let target = PatternTarget {
-            architecture: PatternArchitecture::parse(architecture).unwrap(),
+            architecture,
             binary_family: family
                 .map(|family| SteamBinaryFamily::parse(family).unwrap())
                 .unwrap_or(SteamBinaryFamily::SteamRt),
@@ -1510,7 +1614,7 @@ pattern = "DD EE FF"
     #[test]
     fn hotfix_family_tags_are_x86_only() {
         let error = hotfix_error(
-            "x86_64",
+            "linux-x86_64",
             None,
             r#"
 [steamclient."CUser::CheckAppOwnership"]
@@ -1528,7 +1632,7 @@ pattern = "DD ? FF"
     fn hotfix_shapes_must_serve_a_declared_family() {
         // An ordinary hotfix never selects the untagged shape here.
         let error = hotfix_error(
-            "x86",
+            "linux-x86",
             Some("ordinary"),
             r#"
 [steamclient."CUser::CheckAppOwnership"]
@@ -1554,7 +1658,7 @@ pattern = "DD ? FF"
         let primary = "[steamclient.\"CUser::CheckAppOwnership\"]\npattern = \"AA ? CC\"\n";
         let ordinary = "family = \"ordinary\"\n";
         let error = hotfix_error(
-            "x86",
+            "linux-x86",
             None,
             &format!(
                 "{primary}{}{}{}",
@@ -1565,14 +1669,14 @@ pattern = "DD ? FF"
         );
         assert!(error.contains("more than 2 ordinary shapes"), "{error}");
         let error = hotfix_error(
-            "x86_64",
+            "linux-x86_64",
             None,
             &format!("{primary}{}{}", shape(""), shape("")),
         );
         assert!(error.contains("more than 2 shapes"), "{error}");
 
         let text = format!(
-            "[hotfix]\nformat = 1\narchitecture = \"x86\"\n\n{primary}{}{}{}",
+            "[hotfix]\nformat = 1\nplatform = \"linux\"\narch = \"x86\"\n\n{primary}{}{}{}",
             shape(""),
             shape(ordinary),
             shape(ordinary)
@@ -1597,7 +1701,8 @@ pattern = "DD ? FF"
 [hotfix]
 format = 1
 revision = 1
-architecture = "x86_64"
+platform = "linux"
+arch = "x86_64"
 binary_family = "steamrt"
 
 [steamclient."CUser::CheckAppOwnership"]

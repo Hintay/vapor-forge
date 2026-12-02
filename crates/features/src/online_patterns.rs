@@ -3,7 +3,7 @@
 //! A download is stored as a target candidate. Each hook module publishes its
 //! own active cache only after validating the candidate against that live
 //! module.
-//! Removing `patterns_url` stops downloads and candidate promotion but does not
+//! Removing `targets_url` stops downloads and candidate promotion but does not
 //! deactivate a validated target-specific cache.
 //!
 //! A download is cached only when it is newer than the pattern set compiled into
@@ -351,7 +351,7 @@ pub fn validate_and_promote_candidate(
 
 fn active_pattern_file_name(target: PatternTarget, module: &str) -> String {
     format!(
-        "patterns.{}.{}.{}.toml",
+        "targets.{}.{}.{}.toml",
         target.architecture.as_str(),
         target.binary_family.as_str(),
         module,
@@ -360,7 +360,7 @@ fn active_pattern_file_name(target: PatternTarget, module: &str) -> String {
 
 fn candidate_pattern_file_name(target: PatternTarget, expanded_url: &str) -> String {
     format!(
-        "patterns.{}.{}.{}.candidate.toml",
+        "targets.{}.{}.{}.candidate.toml",
         target.architecture.as_str(),
         target.binary_family.as_str(),
         source_sha256(expanded_url),
@@ -368,14 +368,17 @@ fn candidate_pattern_file_name(target: PatternTarget, expanded_url: &str) -> Str
 }
 
 fn expand_source_url(template: &str, target: PatternTarget) -> Result<String, String> {
-    if !template.contains("{arch}") {
-        return Err("patterns_url must contain {arch}".to_owned());
+    for placeholder in ["{platform}", "{arch}"] {
+        if !template.contains(placeholder) {
+            return Err(format!("targets_url must contain {placeholder}"));
+        }
     }
-    // `{family}` is optional: a pattern file tags family-specific shapes and
-    // they are picked at match time, so one file per architecture already
+    // `{family}` is optional: a target file tags family-specific shapes and
+    // they are picked at match time, so one file per platform and arch already
     // serves both. A template may still split by family.
     let expanded = template
-        .replace("{arch}", target.architecture.as_str())
+        .replace("{platform}", target.architecture.platform())
+        .replace("{arch}", target.architecture.arch())
         .replace("{family}", target.binary_family.as_str());
     if !expanded.starts_with("https://") {
         return Err("hotfix URL must use HTTPS".to_owned());
@@ -624,18 +627,20 @@ mod tests {
         format!(
             r#"[hotfix]
 format = 1
-architecture = "{architecture}"
+platform = "{platform}"
+arch = "{arch}"
 
 [steamclient."CUser::CheckAppOwnership"]
 pattern = "{pattern}"
 "#,
-            architecture = ARCHITECTURE.as_str(),
+            platform = ARCHITECTURE.platform(),
+            arch = ARCHITECTURE.arch(),
         )
         .into_bytes()
     }
 
     const OFFICIAL: &str =
-        "https://raw.githubusercontent.com/Hintay/vapor-forge/main/res/patterns/x86_64.toml";
+        "https://raw.githubusercontent.com/Hintay/vapor-forge/main/res/targets/linux-x86_64.toml";
     const BUILD_COMMIT: &str = "652c8078575296823da813ccac1ca9d7cd60aae2";
 
     fn build(source: &'static str) -> Build {
@@ -661,7 +666,7 @@ pattern = "{pattern}"
         );
         assert_eq!(
             github_source(
-                "https://raw.githubusercontent.com/a/b/refs/heads/next/res/patterns/x86.toml"
+                "https://raw.githubusercontent.com/a/b/refs/heads/next/res/targets/linux-x86.toml"
             )
             .map(|source| source.reference),
             Some("refs/heads/next".to_owned())
@@ -670,14 +675,17 @@ pattern = "{pattern}"
             github_source("https://raw.githubusercontent.com/a/b/main"),
             None
         );
-        assert_eq!(github_source("https://patterns.example/x86_64.toml"), None);
+        assert_eq!(
+            github_source("https://targets.example/linux-x86_64.toml"),
+            None
+        );
     }
 
     #[test]
     fn the_shipped_default_is_judged_by_commit() {
         let default_url = vapor_forge_config::RuntimeConfig::default()
             .runtime
-            .patterns_url;
+            .targets_url;
         let expanded = expand_source_url(&default_url, TARGET).unwrap();
         assert!(github_source(&expanded).is_some(), "{expanded}");
     }
@@ -767,55 +775,84 @@ pattern = "{pattern}"
             r#"[hotfix]
 format = 1
 revision = {revision}
-architecture = "{architecture}"
+platform = "{platform}"
+arch = "{arch}"
 binary_family = "steamrt"
 
 [steamclient."CUser::CheckAppOwnership"]
 pattern = "{pattern}"
 "#,
-            architecture = ARCHITECTURE.as_str(),
+            platform = ARCHITECTURE.platform(),
+            arch = ARCHITECTURE.arch(),
         )
         .into_bytes()
     }
 
     #[test]
-    fn url_template_selects_architecture_and_family() {
-        let url =
-            expand_source_url("https://patterns.example/{arch}/{family}.toml", NAMED).unwrap();
-        assert_eq!(url, "https://patterns.example/x86_64/steamrt.toml");
+    fn url_template_selects_platform_arch_and_family() {
+        let url = expand_source_url(
+            "https://targets.example/{platform}/{arch}/{family}.toml",
+            NAMED,
+        )
+        .unwrap();
+        assert_eq!(url, "https://targets.example/linux/x86_64/steamrt.toml");
     }
 
     #[test]
-    fn url_template_requires_arch_and_https() {
-        // A hard-coded architecture would feed 64-bit offsets to a 32-bit client.
-        assert!(expand_source_url("https://patterns.example/x86_64.toml", TARGET).is_err());
-        assert!(expand_source_url("http://patterns.example/{arch}/{family}.toml", TARGET).is_err());
+    fn url_template_requires_platform_arch_and_https() {
+        // A hard-coded target would feed 64-bit offsets to a 32-bit client, or
+        // Linux patterns to a Windows client.
+        assert!(expand_source_url("https://targets.example/linux-x86_64.toml", TARGET).is_err());
+        assert!(expand_source_url("https://targets.example/linux-{arch}.toml", TARGET).is_err());
+        assert!(
+            expand_source_url("https://targets.example/{platform}-x86_64.toml", TARGET).is_err()
+        );
+        assert!(
+            expand_source_url("http://targets.example/{platform}-{arch}.toml", TARGET).is_err()
+        );
     }
 
     #[test]
     fn url_template_may_omit_family() {
-        // One file per architecture is the normal layout: family-specific
+        // One file per platform and arch is the normal layout: family-specific
         // shapes are tagged inside it, so demanding {family} would force two
         // byte-identical files.
-        let expanded =
-            expand_source_url("https://patterns.example/patterns/{arch}.toml", NAMED).unwrap();
-        assert_eq!(expanded, "https://patterns.example/patterns/x86_64.toml");
+        let expanded = expand_source_url(
+            "https://targets.example/targets/{platform}-{arch}.toml",
+            NAMED,
+        )
+        .unwrap();
+        assert_eq!(
+            expanded,
+            "https://targets.example/targets/linux-x86_64.toml"
+        );
     }
 
     #[test]
     fn shipped_default_url_satisfies_its_own_contract() {
         let default_url = vapor_forge_config::RuntimeConfig::default()
             .runtime
-            .patterns_url;
+            .targets_url;
         assert!(
             !default_url.is_empty(),
             "online pattern hotfixes ship enabled"
         );
 
         for (architecture, expected) in [
-            (PatternArchitecture::X86, "patterns/x86.toml"),
-            (PatternArchitecture::X86_64, "patterns/x86_64.toml"),
-            (PatternArchitecture::Win64, "patterns/win64.toml"),
+            (PatternArchitecture::X86, "res/targets/linux-x86.toml"),
+            (PatternArchitecture::X86_64, "res/targets/linux-x86_64.toml"),
+            (
+                PatternArchitecture::LinuxArm64,
+                "res/targets/linux-arm64.toml",
+            ),
+            (
+                PatternArchitecture::MacosArm64,
+                "res/targets/macos-arm64.toml",
+            ),
+            (
+                PatternArchitecture::Win64,
+                "res/targets/windows-x86_64.toml",
+            ),
         ] {
             let target = PatternTarget {
                 architecture,
@@ -839,7 +876,7 @@ pattern = "{pattern}"
     #[test]
     fn atomic_publish_replaces_the_complete_file() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("patterns.x86_64.steamrt.toml");
+        let path = directory.path().join("targets.linux-x86_64.steamrt.toml");
         std::fs::write(&path, b"old").unwrap();
 
         publish_atomically(&path, b"new content").unwrap();
@@ -852,15 +889,15 @@ pattern = "{pattern}"
         let candidate_a = candidate_pattern_file_name(NAMED, SOURCE_A);
         let candidate_b = candidate_pattern_file_name(NAMED, SOURCE_B);
         assert_ne!(candidate_a, candidate_b);
-        assert!(candidate_a.starts_with("patterns.x86_64.steamrt."));
+        assert!(candidate_a.starts_with("targets.linux-x86_64.steamrt."));
         assert!(candidate_a.ends_with(".candidate.toml"));
         assert_eq!(
             candidate_a.len(),
-            "patterns.x86_64.steamrt.".len() + 64 + ".candidate.toml".len()
+            "targets.linux-x86_64.steamrt.".len() + 64 + ".candidate.toml".len()
         );
         assert_eq!(
             active_pattern_file_name(NAMED, "steamui"),
-            "patterns.x86_64.steamrt.steamui.toml"
+            "targets.linux-x86_64.steamrt.steamui.toml"
         );
     }
 
@@ -1049,8 +1086,12 @@ pattern = "{pattern}"
         let active = directory.path().join("active.toml");
         let active_content = hotfix(1, "AA BB CC");
         let wrong_architecture = String::from_utf8(hotfix(2, "11 22 33")).unwrap().replace(
-            &format!("architecture = \"{}\"", ARCHITECTURE.as_str()),
-            "architecture = \"x86\"",
+            &format!(
+                "platform = \"{}\"\narch = \"{}\"",
+                ARCHITECTURE.platform(),
+                ARCHITECTURE.arch()
+            ),
+            "platform = \"linux\"\narch = \"x86\"",
         );
         std::fs::write(&candidate, wrong_architecture).unwrap();
         std::fs::write(&active, &active_content).unwrap();
@@ -1060,7 +1101,7 @@ pattern = "{pattern}"
         })
         .unwrap_err();
 
-        assert!(error.contains("hotfix target is x86/steamrt"));
+        assert!(error.contains("hotfix target is linux-x86/steamrt"));
         assert_eq!(std::fs::read(active).unwrap(), active_content);
     }
 
