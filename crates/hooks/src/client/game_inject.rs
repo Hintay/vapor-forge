@@ -13,7 +13,9 @@ use tracing::{debug, info, warn};
 use vapor_forge_config::{AppId, LibraryInjectEntry};
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::detour_or_return;
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_BAD_LENGTH, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
@@ -26,8 +28,8 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Threading::{
     CreateRemoteThread, GetCurrentProcessId, GetExitCodeThread, GetProcessTimes, IsWow64Process,
     OpenProcess, QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_CREATE_THREAD,
-    PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
+    PROCESS_VM_WRITE,
 };
 
 pub(crate) const IPC_DISPATCH_NAME: &str = "CIPCServer::ProcessMessage";
@@ -48,6 +50,8 @@ const UTL_BUFFER_PUT: usize = 0x14;
 /// holds Steam's IPC dispatch, so it is shared by every library.
 const REMOTE_LOAD_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_ENVIRONMENT_BYTES: usize = 1 << 20;
+/// Module snapshots taken before giving up on a changing module list.
+const SNAPSHOT_ATTEMPTS: u32 = 10;
 const STEAM_PROCESS_NAMES: [&str; 6] = [
     "steam.exe",
     "steamwebhelper.exe",
@@ -157,8 +161,7 @@ fn on_handshake(pid: u32) {
     if libraries.is_empty() || pid == 0 || pid == unsafe { GetCurrentProcessId() } {
         return;
     }
-    let Some(process) = Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)
-    else {
+    let Some(process) = Process::open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ) else {
         return;
     };
     let Some(created) = process.creation_time() else {
@@ -483,12 +486,21 @@ fn remote_modules(pid: u32, architecture: Architecture) -> Vec<RemoteModule> {
         Architecture::X86 => TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32,
         Architecture::X64 => TH32CS_SNAPMODULE,
     };
-    // SAFETY: no pointer arguments.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(flags, pid) };
-    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
-        return Vec::new();
-    }
-    let snapshot = Process(snapshot);
+    // The snapshot fails with ERROR_BAD_LENGTH while the module list changes.
+    let mut attempts = 0;
+    let snapshot = loop {
+        // SAFETY: no pointer arguments.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(flags, pid) };
+        if !snapshot.is_null() && snapshot != INVALID_HANDLE_VALUE {
+            break Process(snapshot);
+        }
+        attempts += 1;
+        // SAFETY: no preconditions.
+        if attempts == SNAPSHOT_ATTEMPTS || unsafe { GetLastError() } != ERROR_BAD_LENGTH {
+            return Vec::new();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     let mut modules = Vec::new();
     // SAFETY: MODULEENTRY32W is plain data; dwSize is set before use.
     let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
@@ -514,28 +526,39 @@ fn remote_modules(pid: u32, architecture: Architecture) -> Vec<RemoteModule> {
     modules
 }
 
-/// Address of `module!symbol` in the process whose modules are `modules`,
-/// following export forwarders.
-fn remote_export(modules: &[RemoteModule], module: &str, symbol: &str) -> Option<usize> {
+/// Address of `module!symbol` in `process`, whose modules are `modules`,
+/// following export forwarders. Exports are read from the images as mapped in
+/// the process, so a 32-bit process resolves against its own system DLLs.
+fn remote_export(
+    process: &Process,
+    architecture: Architecture,
+    modules: &[RemoteModule],
+    module: &str,
+    symbol: &str,
+) -> Option<usize> {
     let mut module = module.to_ascii_lowercase();
     let mut symbol = symbol.to_owned();
     for _ in 0..8 {
-        let found = modules
+        let name = if module.starts_with("api-ms-win-") {
+            "kernelbase.dll"
+        } else {
+            module.as_str()
+        };
+        let (base, export) = modules
             .iter()
-            .find(|candidate| candidate.name == module)
-            .or_else(|| {
-                module
-                    .starts_with("api-ms-win-")
-                    .then(|| {
-                        modules
-                            .iter()
-                            .find(|candidate| candidate.name == "kernelbase.dll")
-                    })
-                    .flatten()
+            .filter(|candidate| candidate.name == name)
+            .find_map(|candidate| {
+                let read = |rva: u32, destination: &mut [u8]| {
+                    candidate
+                        .base
+                        .checked_add(rva as usize)
+                        .and_then(|address| process.read(address, destination))
+                        == Some(destination.len())
+                };
+                Some((candidate.base, mapped_export(&read, architecture, &symbol)?))
             })?;
-        let file = std::fs::read(&found.path).ok()?;
-        match pe_export(&file, &symbol)? {
-            Export::Rva(rva) => return found.base.checked_add(rva as usize),
+        match export {
+            Export::Rva(rva) => return base.checked_add(rva as usize),
             Export::Forward(target) => {
                 let (forward_module, forward_symbol) = target.split_once('.')?;
                 if forward_symbol.starts_with('#') {
@@ -554,64 +577,67 @@ enum Export {
     Forward(String),
 }
 
-/// A named export of a PE32 or PE32+ file.
-fn pe_export(file: &[u8], symbol: &str) -> Option<Export> {
-    let u16_at = |offset: usize| {
-        Some(u16::from_le_bytes(
-            file.get(offset..offset + 2)?.try_into().ok()?,
-        ))
+/// A named export of a mapped PE image whose bytes `read` copies by RVA.
+/// Images of the other architecture have no exports here.
+fn mapped_export(
+    read: &dyn Fn(u32, &mut [u8]) -> bool,
+    architecture: Architecture,
+    symbol: &str,
+) -> Option<Export> {
+    let u16_at = |rva: u32| {
+        let mut bytes = [0u8; 2];
+        read(rva, &mut bytes).then(|| u16::from_le_bytes(bytes))
     };
-    let u32_at = |offset: usize| {
-        Some(u32::from_le_bytes(
-            file.get(offset..offset + 4)?.try_into().ok()?,
-        ))
+    let u32_at = |rva: u32| {
+        let mut bytes = [0u8; 4];
+        read(rva, &mut bytes).then(|| u32::from_le_bytes(bytes))
     };
-    let pe = u32_at(0x3c)? as usize;
-    if file.get(pe..pe + 4)? != b"PE\0\0" {
+    let cstring = |rva: u32| -> Option<Vec<u8>> {
+        let mut text = Vec::new();
+        let mut chunk = [0u8; 64];
+        while text.len() < 512 {
+            let at = rva.checked_add(u32::try_from(text.len()).ok()?)?;
+            if !read(at, &mut chunk) {
+                return None;
+            }
+            match chunk.iter().position(|&byte| byte == 0) {
+                Some(end) => {
+                    text.extend_from_slice(&chunk[..end]);
+                    return Some(text);
+                }
+                None => text.extend_from_slice(&chunk),
+            }
+        }
+        None
+    };
+    let pe = u32_at(0x3c)?;
+    if u32_at(pe)? != u32::from_le_bytes(*b"PE\0\0") {
         return None;
     }
-    let sections = u16_at(pe + 6)? as usize;
-    let optional_size = u16_at(pe + 20)? as usize;
-    let optional = pe + 24;
-    let directories = match u16_at(optional)? {
-        0x10b => optional + 96,
-        0x20b => optional + 112,
+    let optional = pe.checked_add(24)?;
+    let directories = match (u16_at(optional)?, architecture) {
+        (0x10b, Architecture::X86) => optional + 96,
+        (0x20b, Architecture::X64) => optional + 112,
         _ => return None,
     };
     let export_rva = u32_at(directories)?;
     let export_size = u32_at(directories + 4)?;
-    let table = optional + optional_size;
-    let offset = |rva: u32| -> Option<usize> {
-        (0..sections).find_map(|index| {
-            let section = table + index * 40;
-            let virtual_size = u32_at(section + 8)?;
-            let virtual_address = u32_at(section + 12)?;
-            let raw_size = u32_at(section + 16)?;
-            let raw_offset = u32_at(section + 20)?;
-            let within = rva.checked_sub(virtual_address)?;
-            (within < virtual_size.max(raw_size)).then(|| (raw_offset + within) as usize)
-        })
-    };
-    let directory = offset(export_rva)?;
-    let names = u32_at(directory + 0x18)? as usize;
-    let functions = offset(u32_at(directory + 0x1c)?)?;
-    let name_table = offset(u32_at(directory + 0x20)?)?;
-    let ordinals = offset(u32_at(directory + 0x24)?)?;
-    let cstring = |at: usize| -> Option<&str> {
-        let bytes = file.get(at..)?;
-        let end = bytes.iter().position(|&byte| byte == 0)?;
-        std::str::from_utf8(&bytes[..end]).ok()
-    };
+    if export_rva == 0 {
+        return None;
+    }
+    let names = u32_at(export_rva.checked_add(0x18)?)?;
+    let functions = u32_at(export_rva + 0x1c)?;
+    let name_table = u32_at(export_rva + 0x20)?;
+    let ordinals = u32_at(export_rva + 0x24)?;
     let index = (0..names).find(|&index| {
-        u32_at(name_table + index * 4)
-            .and_then(offset)
+        u32_at(name_table.wrapping_add(index.wrapping_mul(4)))
             .and_then(cstring)
-            == Some(symbol)
+            .is_some_and(|name| name == symbol.as_bytes())
     })?;
-    let ordinal = u16_at(ordinals + index * 2)? as usize;
-    let rva = u32_at(functions + ordinal * 4)?;
-    if (export_rva..export_rva + export_size).contains(&rva) {
-        Some(Export::Forward(cstring(offset(rva)?)?.to_owned()))
+    let ordinal = u32::from(u16_at(ordinals.checked_add(index.checked_mul(2)?)?)?);
+    let rva = u32_at(functions.checked_add(ordinal.checked_mul(4)?)?)?;
+    if (export_rva..export_rva.saturating_add(export_size)).contains(&rva) {
+        Some(Export::Forward(String::from_utf8(cstring(rva)?).ok()?))
     } else {
         Some(Export::Rva(rva))
     }
@@ -635,8 +661,14 @@ fn inject_library(
         | PROCESS_VM_READ;
     let process = Process::open(pid, access).ok_or("the process cannot be opened")?;
     let modules = remote_modules(pid, architecture);
-    let load_library = remote_export(&modules, "kernel32.dll", "LoadLibraryW")
-        .ok_or("LoadLibraryW is not resolved in the process")?;
+    let load_library = remote_export(
+        &process,
+        architecture,
+        &modules,
+        "kernel32.dll",
+        "LoadLibraryW",
+    )
+    .ok_or("LoadLibraryW is not resolved in the process")?;
 
     use std::os::windows::ffi::OsStrExt;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
@@ -758,8 +790,30 @@ mod tests {
         let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap();
         let kernel32 = system.join("System32").join("kernel32.dll");
         assert_eq!(pe_machine(&kernel32), Some(IMAGE_FILE_MACHINE_AMD64));
-        let file = std::fs::read(&kernel32).unwrap();
-        assert!(pe_export(&file, "LoadLibraryW").is_some());
-        assert!(pe_export(&file, "NoSuchExport").is_none());
+    }
+
+    #[test]
+    fn mapped_kernel32_exports_load_library_for_its_architecture() {
+        let kernel32 = crate::platform::LoadedModule::open(c"kernel32.dll").unwrap();
+        let image = kernel32.image().unwrap();
+        let read = |rva: u32, destination: &mut [u8]| {
+            let start = rva as usize;
+            match image.get(start..start + destination.len()) {
+                Some(bytes) => {
+                    destination.copy_from_slice(bytes);
+                    true
+                }
+                None => false,
+            }
+        };
+        let Some(Export::Rva(rva)) = mapped_export(&read, Architecture::X64, "LoadLibraryW") else {
+            panic!("LoadLibraryW is not a direct export");
+        };
+        assert_eq!(
+            kernel32.base() + rva as usize,
+            kernel32.symbol(c"LoadLibraryW") as usize
+        );
+        assert!(mapped_export(&read, Architecture::X64, "NoSuchExport").is_none());
+        assert!(mapped_export(&read, Architecture::X86, "LoadLibraryW").is_none());
     }
 }
