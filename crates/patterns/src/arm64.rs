@@ -897,7 +897,7 @@ enum SpChange {
     Unknown,
 }
 
-fn sp_change(insn: Insn) -> Option<SpChange> {
+fn sp_change(insn: Insn, word: u32) -> Option<SpChange> {
     match insn {
         Insn::AddImm {
             rd: ZR_OR_SP,
@@ -930,10 +930,28 @@ fn sp_change(insn: Insn) -> Option<SpChange> {
         Insn::Other(word) if reg(word, 5) == ZR_OR_SP && writeback_imm9(word).is_some() => {
             writeback_imm9(word).map(SpChange::By)
         }
-        _ => insn
-            .written()
-            .contains(&Some(ZR_OR_SP))
-            .then_some(SpChange::Unknown),
+        _ => writes_sp(insn, word).then_some(SpChange::Unknown),
+    }
+}
+
+/// Whether `insn` sets SP to a value this tracker does not follow. Register
+/// 31 is SP only as the destination of non-flag-setting immediate arithmetic
+/// and logic and of extended-register add/subtract; elsewhere it is XZR or a
+/// SIMD register.
+fn writes_sp(insn: Insn, word: u32) -> bool {
+    match insn {
+        Insn::AddImm { rd, .. }
+        | Insn::SubImm { rd, .. }
+        | Insn::AndImm { rd, .. }
+        | Insn::OrrImm { rd, .. } => rd == ZR_OR_SP,
+        // MOVZ and MOVN write XZR; ORR (immediate) writes SP.
+        Insn::MovImm { rd, .. } => rd == ZR_OR_SP && word & 0x7F80_0000 == 0x3200_0000,
+        Insn::Other(word) => {
+            let extended = matches!(word & 0x7FE0_0000, 0x0B20_0000 | 0x4B20_0000);
+            let eor_immediate = word & 0x7F80_0000 == 0x5200_0000;
+            reg(word, 0) == ZR_OR_SP && (extended || eor_immediate)
+        }
+        _ => false,
     }
 }
 
@@ -1199,7 +1217,7 @@ fn transfer(word: u32, insn: Insn, mut state: Provenance, offset: usize) -> Prov
             }
         }
     }
-    match sp_change(insn) {
+    match sp_change(insn, word) {
         Some(SpChange::By(delta)) => state.move_sp(delta),
         Some(SpChange::Unknown) => state.lose_sp(),
         None => {}
@@ -1357,6 +1375,17 @@ mod tests {
             "x0 holds the call's result"
         );
         assert_eq!(steps[3].origin(8), Some(Origin::Argument(0)));
+    }
+
+    #[test]
+    fn writes_to_xzr_and_v31_keep_the_stack_slots() {
+        // str x0, [sp, #0x60] ; tst x0, x1 ; fmov d31, x0 ; ldr x8, [sp, #0x60] ; ret
+        let steps = trace_words(&[0xF900_33E0, 0xEA01_001F, 0x9E67_001F, 0xF940_33E8, RET]);
+        assert_eq!(steps[4].origin(8), Some(Origin::Argument(0)));
+
+        // str x0, [sp, #0x60] ; add sp, sp, x16, uxtx ; ldr x8, [sp, #0x60] ; ret
+        let steps = trace_words(&[0xF900_33E0, 0x8B30_63FF, 0xF940_33E8, RET]);
+        assert_eq!(steps[3].origin(8), None);
     }
 
     #[test]
