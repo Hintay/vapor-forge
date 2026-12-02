@@ -859,7 +859,8 @@ mod tests {
         assert!(script.contains("const receipt = function()"));
         assert!(script.contains("VaporForgeConfirmCloudConflict(ack.token)"));
         assert!(script.contains("VaporForgeRetryCloudConflict(ack.token)"));
-        assert!(script.contains("'aria-disabled': 'true'"));
+        assert!(script.contains("'aria-disabled': canContinue ? 'false' : 'true'"));
+        assert!(script.contains("onCancel: cancel"));
         assert!(script.contains("IgnorePendingCloudSessions"));
         assert!(script.contains("SteamClient.Apps.CancelGameAction"));
         assert!(script.contains("new Observer"));

@@ -317,49 +317,6 @@
         return true;
       }
 
-      // React is taken from the imports of the module that defines Focusable,
-      // so no other module is loaded early.
-      function findComponents() {
-        const req = bridge.req;
-        const factories = req && req.m;
-        if (!factories) return;
-        for (const id of Object.keys(factories)) {
-          var text = '';
-          try { text = String(factories[id]); } catch (_) {}
-          if (!bridge.hasAll(text, ['flow-children', 'focusClassName', 'focusWithinClassName', 'onOKButton'])) {
-            continue;
-          }
-          var exports;
-          try { exports = req(id); } catch (_) { continue; }
-          var focusable = null;
-          Object.keys(exports || {}).some(function(key) {
-            var exp;
-            try { exp = exports[key]; } catch (_) { return false; }
-            const render = typeof exp === 'function'
-              ? exp
-              : exp && typeof exp.render === 'function' ? exp.render : null;
-            if (render && bridge.hasAll(String(render), [
-              'flow-children', 'focusClassName', 'focusWithinClassName', 'onOKButton'
-            ])) {
-              focusable = exp;
-              return true;
-            }
-            return false;
-          });
-          if (!focusable) continue;
-          const local = /\(0,([A-Za-z_$][\w$]*)\.useContext\)/.exec(text);
-          const imported = local &&
-            new RegExp('[,\\s]' + local[1].replace(/\$/g, '\\$') + '=[A-Za-z_$][\\w$]*\\((\\d+)\\)').exec(text);
-          var react = null;
-          try { react = imported && req(imported[1]); } catch (_) {}
-          if (react && typeof react.useState === 'function' && typeof react.useEffect === 'function') {
-            state.focusable = focusable;
-            state.react = react;
-            return;
-          }
-        }
-      }
-
       function setUpdateState(update) {
         if (!update || typeof update.phase !== 'string') return false;
         state.update = update;
@@ -380,7 +337,13 @@
         state.jsx = state.jsx || bridge.findJsx();
         state.modal = state.modal || bridge.findModal();
         state.windowStore = state.windowStore || bridge.findWindowStore();
-        if (!state.react || !state.focusable) findComponents();
+        if (!state.react || !state.focusable) {
+          const components = bridge.findFocusableComponents();
+          if (components) {
+            state.react = components.react;
+            state.focusable = components.focusable;
+          }
+        }
         return !!(state.jsx && state.react && state.focusable && state.modal && state.windowStore);
       }
 

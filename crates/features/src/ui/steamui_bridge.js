@@ -175,6 +175,49 @@
       return found;
     }
 
+    // Steam's focusable panel, which a controller can navigate, with the React
+    // instance it renders with. React is taken from the imports of the module
+    // that defines the panel, so no other module is loaded early.
+    function findFocusableComponents() {
+      const req = bridge.req;
+      const factories = req && req.m;
+      if (!factories) return null;
+      for (const id of Object.keys(factories)) {
+        var text = '';
+        try { text = String(factories[id]); } catch (_) {}
+        if (!hasAll(text, ['flow-children', 'focusClassName', 'focusWithinClassName', 'onOKButton'])) {
+          continue;
+        }
+        var exports;
+        try { exports = req(id); } catch (_) { continue; }
+        var focusable = null;
+        Object.keys(exports || {}).some(function(key) {
+          var exp;
+          try { exp = exports[key]; } catch (_) { return false; }
+          const render = typeof exp === 'function'
+            ? exp
+            : exp && typeof exp.render === 'function' ? exp.render : null;
+          if (render && hasAll(String(render), [
+            'flow-children', 'focusClassName', 'focusWithinClassName', 'onOKButton'
+          ])) {
+            focusable = exp;
+            return true;
+          }
+          return false;
+        });
+        if (!focusable) continue;
+        const local = /\(0,([A-Za-z_$][\w$]*)\.useContext\)/.exec(text);
+        const imported = local &&
+          new RegExp('[,\\s]' + local[1].replace(/\$/g, '\\$') + '=[A-Za-z_$][\\w$]*\\((\\d+)\\)').exec(text);
+        var react = null;
+        try { react = imported && req(imported[1]); } catch (_) {}
+        if (react && typeof react.useState === 'function' && typeof react.useEffect === 'function') {
+          return { react: react, focusable: focusable };
+        }
+      }
+      return null;
+    }
+
     bridge.isTargetSteamUiContext = isTargetSteamUiContext;
     bridge.hasAll = hasAll;
     bridge.eachExport = eachExport;
@@ -182,6 +225,7 @@
     bridge.findJsx = findJsx;
     bridge.findModal = findModal;
     bridge.findWindowStore = findWindowStore;
+    bridge.findFocusableComponents = findFocusableComponents;
 
     bridge.registerFeatureOnce = function(name, install) {
       const current = bridge.features[name];

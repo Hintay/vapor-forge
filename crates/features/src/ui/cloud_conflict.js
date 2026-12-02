@@ -26,9 +26,13 @@
     bridge.registerFeatureOnce('cloud-conflict', function(bridge) {
       const state = {
         jsx: null,
+        react: null,
+        focusable: null,
         modal: null,
         windowStore: null,
         dialogs: {},
+        /** Each open dialog's view setter, by app id. */
+        views: {},
         waiting: {},
         handles: {},
         close: {},
@@ -141,21 +145,12 @@
         catch (_) { return translate('unknown_time'); }
       }
 
-      function setCloudBusy(root, busy, message) {
-        if (!root) return;
-        const selected = root.getAttribute('data-selected-token') || '';
-        root.querySelectorAll('button').forEach(function(button) {
-          const isContinue = button.getAttribute('data-action') === 'continue';
-          const enabled = !busy && (!isContinue || !!selected);
-          button.disabled = !enabled;
-          if (isContinue) {
-            button.setAttribute('aria-disabled', enabled ? 'false' : 'true');
-            button.style.opacity = enabled ? '1' : '0.45';
-            button.style.cursor = enabled ? 'pointer' : 'default';
-          }
+      function setCloudBusy(appId, busy, message) {
+        const setView = state.views[String(appId)];
+        if (typeof setView !== 'function') return;
+        setView(function(view) {
+          return Object.assign({}, view, { busy: busy, message: message || '' });
         });
-        const status = root.querySelector('[data-cloud-status]');
-        if (status) status.textContent = message || '';
       }
 
       function finishGameAction(appId, cancel, onComplete, onError) {
@@ -184,80 +179,106 @@
         }
       }
 
-      function submitCloudChoice(dialog, token, cancel, root, closeModal) {
+      function submitCloudChoice(dialog, token, cancel) {
         if (!token || state.waiting[token]) return;
-        setCloudBusy(root, true, translate(cancel ? 'cancelling' : 'saving_selection'));
-        state.waiting[token] = { appId: dialog.app_id, root: root, closeModal: closeModal };
+        setCloudBusy(dialog.app_id, true, translate(cancel ? 'cancelling' : 'saving_selection'));
+        state.waiting[token] = { appId: dialog.app_id };
         try {
           window.SteamClient.Apps.VaporForgeResolveCloudConflict(token);
         } catch (_) {
           delete state.waiting[token];
-          setCloudBusy(root, false, translate(cancel ? 'cancel_failed' : 'submit_failed'));
+          setCloudBusy(dialog.app_id, false, translate(cancel ? 'cancel_failed' : 'submit_failed'));
         }
       }
 
+      // Candidates and buttons are Steam's own focusable panels, so a
+      // controller can reach them: activation covers both the mouse and the A
+      // button, B cancels, and the highlighted panel carries the gpfocus class.
+      const FOCUS_CSS =
+        '[data-vapor-cloud-conflict] .vf-cloud-focus.gpfocus{outline:2px solid #fff;outline-offset:2px}';
+
       function CloudConflictModal(props) {
+        return state.jsx.jsx('div', {
+          style: {
+            width: '100%', height: '100%', display: 'flex',
+            alignItems: 'center', justifyContent: 'center'
+          },
+          children: state.jsx.jsx(CloudConflictBody, props)
+        });
+      }
+
+      function CloudConflictBody(props) {
         const jsx = state.jsx;
+        const React = state.react;
+        const Focusable = state.focusable;
         /** @type {ConflictDialog} */
         const dialog = props.dialog;
         const appId = Number(dialog.app_id);
-        state.close[String(appId)] = props.closeModal;
+        const key = String(appId);
+        state.close[key] = props.closeModal;
+        const [view, setView] = React.useState({ selected: '', busy: false, message: '' });
+        React.useEffect(function() {
+          state.views[key] = setView;
+          return function() {
+            if (state.views[key] === setView) delete state.views[key];
+          };
+        }, [key]);
+        const cancel = function() {
+          if (!view.busy) submitCloudChoice(dialog, dialog.cancel_token, true);
+        };
+        const canContinue = !view.busy && !!view.selected;
         const rows = dialog.candidates.map(function(candidate) {
           const title = (candidate.machine_name || translate('unknown_device')) +
             (candidate.is_local ? translate('this_device_suffix') : '');
           const names = Array.isArray(candidate.file_names) && candidate.file_names.length
-            ? candidate.file_names.join(state.language === 'english' ? ', ' : '\u3001')
+            ? candidate.file_names.join(state.language === 'english' ? ', ' : '、')
             : translate('no_files');
           const metadata = translate('metadata', {
             time: formatTime(candidate.created_at_ms),
             files: formatFileCount(candidate.file_count),
             size: formatCloudBytes(candidate.total_bytes)
           });
-          return jsx.jsxs('button', {
-            type: 'button',
+          const selected = view.selected === candidate.token;
+          return jsx.jsxs(Focusable, {
+            className: 'vf-cloud-focus',
             'data-cloud-token': candidate.token,
-            onClick: function(event) {
-              const root = event.currentTarget.closest('[data-vapor-cloud-conflict]');
-              if (!root) return;
-              root.setAttribute('data-selected-token', candidate.token);
-              root.querySelectorAll('[data-cloud-token]').forEach(function(button) {
-                const selected = button.getAttribute('data-cloud-token') === candidate.token;
-                button.style.borderColor = selected ? '#66c0f4' : '#4a515a';
-                button.style.backgroundColor = selected ? '#303b45' : '#292d33';
-              });
-              setCloudBusy(root, false, '');
+            onActivate: function() {
+              if (!view.busy) setView({ selected: candidate.token, busy: false, message: '' });
             },
             style: {
               width: '100%', minHeight: '76px', padding: '12px 14px', textAlign: 'left',
-              color: '#f2f2f2', backgroundColor: '#292d33', border: '1px solid #4a515a',
-              borderRadius: '3px', cursor: 'pointer', display: 'grid',
+              color: '#f2f2f2', backgroundColor: selected ? '#303b45' : '#292d33',
+              border: '1px solid ' + (selected ? '#66c0f4' : '#4a515a'),
+              borderRadius: '3px', cursor: view.busy ? 'default' : 'pointer', display: 'grid',
               gridTemplateColumns: '1fr auto', gap: '6px 14px', boxSizing: 'border-box'
             },
             children: [
               jsx.jsx('div', {
                 style: { fontSize: '15px', fontWeight: '600' },
                 children: title
-              }),
+              }, 'title'),
               jsx.jsx('div', {
                 style: { color: '#b8bdc3', fontSize: '12px', textAlign: 'right' },
                 children: translate('revision', { revision: formatNumber(candidate.revision) })
-              }),
+              }, 'revision'),
               jsx.jsx('div', {
                 style: {
                   color: '#c7cbd0', fontSize: '12px', overflow: 'hidden',
                   textOverflow: 'ellipsis', whiteSpace: 'nowrap'
                 },
                 children: names
-              }),
+              }, 'names'),
               jsx.jsx('div', {
                 style: { color: '#b8bdc3', fontSize: '12px', textAlign: 'right' },
                 children: metadata
-              })
+              }, 'metadata')
             ]
           }, candidate.token);
         });
-        return jsx.jsxs('div', {
-          'data-vapor-cloud-conflict': String(appId),
+        return jsx.jsxs(Focusable, {
+          'data-vapor-cloud-conflict': key,
+          'flow-children': 'column',
+          onCancel: cancel,
           style: {
             width: 'min(760px, calc(100vw - 48px))', maxHeight: 'calc(100vh - 48px)',
             overflow: 'auto', backgroundColor: '#202328', color: '#f2f2f2',
@@ -265,60 +286,65 @@
             fontFamily: 'Motiva Sans, Arial, sans-serif'
           },
           children: [
+            jsx.jsx('style', { children: FOCUS_CSS }, 'css'),
             jsx.jsx('div', {
               style: { fontSize: '22px', fontWeight: '600', marginBottom: '8px' },
               children: translate('title')
-            }),
+            }, 'title'),
             jsx.jsx('div', {
               style: {
                 color: '#b8bdc3', fontSize: '14px', lineHeight: '20px',
                 marginBottom: '18px'
               },
               children: translate('description')
-            }),
-            jsx.jsx('div', { style: { display: 'grid', gap: '8px' }, children: rows }),
+            }, 'description'),
+            jsx.jsx(Focusable, {
+              'flow-children': 'column',
+              style: { display: 'grid', gap: '8px' },
+              children: rows
+            }, 'rows'),
             jsx.jsx('div', {
               'data-cloud-status': '1',
               style: {
                 minHeight: '20px', marginTop: '12px', color: '#ffb454', fontSize: '13px'
               },
-              children: ''
-            }),
-            jsx.jsxs('div', {
+              children: view.message
+            }, 'status'),
+            jsx.jsxs(Focusable, {
+              'flow-children': 'row',
               style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '12px' },
               children: [
-                jsx.jsx('button', {
-                  type: 'button',
-                  onClick: function(event) {
-                    const root = event.currentTarget.closest('[data-vapor-cloud-conflict]');
-                    submitCloudChoice(dialog, dialog.cancel_token, true, root, props.closeModal);
-                  },
+                jsx.jsx(Focusable, {
+                  className: 'vf-cloud-focus',
+                  onActivate: cancel,
                   style: {
                     minWidth: '96px', height: '38px', border: '1px solid #69727d',
                     borderRadius: '3px', backgroundColor: '#343941', color: '#fff',
-                    cursor: 'pointer', fontSize: '14px'
+                    cursor: view.busy ? 'default' : 'pointer', fontSize: '14px',
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    boxSizing: 'border-box', opacity: view.busy ? '0.45' : '1'
                   },
                   children: translate('cancel')
-                }),
-                jsx.jsx('button', {
-                  type: 'button',
-                  disabled: true,
-                  'aria-disabled': 'true',
+                }, 'cancel'),
+                jsx.jsx(Focusable, {
+                  className: 'vf-cloud-focus',
                   'data-action': 'continue',
-                  onClick: function(event) {
-                    const root = event.currentTarget.closest('[data-vapor-cloud-conflict]');
-                    const token = root && root.getAttribute('data-selected-token');
-                    submitCloudChoice(dialog, token, false, root, props.closeModal);
+                  'aria-disabled': canContinue ? 'false' : 'true',
+                  onActivate: function() {
+                    if (canContinue) submitCloudChoice(dialog, view.selected, false);
                   },
                   style: {
                     minWidth: '112px', height: '38px', border: '0', borderRadius: '3px',
-                    backgroundColor: '#1a9fff', color: '#fff', cursor: 'default', opacity: '0.45',
-                    fontSize: '14px', fontWeight: '600'
+                    backgroundColor: '#1a9fff', color: '#fff',
+                    cursor: canContinue ? 'pointer' : 'default',
+                    opacity: canContinue ? '1' : '0.45', fontSize: '14px', fontWeight: '600',
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    boxSizing: 'border-box'
                   },
                   children: translate('continue')
-                })
+                }, 'continue')
               ]
-            })
+            }, 'buttons')
           ]
         });
       }
@@ -344,7 +370,8 @@
           return false;
         }
         if (state.handles[key] || state.opening[key]) return true;
-        if (!state.languageReady || !state.jsx || !state.modal || !state.windowStore) return false;
+        if (!state.languageReady || !state.jsx || !state.react || !state.focusable ||
+            !state.modal || !state.windowStore) return false;
         const owner = state.windowStore.ActiveWindowInstance &&
           state.windowStore.ActiveWindowInstance.BrowserWindow;
         if (!owner) return false;
@@ -493,9 +520,7 @@
       function ackCloudConflict(ack) {
         if (!ack || !ack.token) return false;
         if (state.acknowledging[ack.token]) return true;
-        const waiting = state.waiting[ack.token] || {
-          appId: Number(ack.app_id), root: null, closeModal: null
-        };
+        const waiting = state.waiting[ack.token] || { appId: Number(ack.app_id) };
         delete state.waiting[ack.token];
         const retry = function() {
           try {
@@ -517,7 +542,7 @@
         };
         if (!ack.accepted) {
           const key = ack.error === 'stale_choice' ? 'choice_stale' : 'selection_save_failed';
-          setCloudBusy(waiting.root, false, translate(key));
+          setCloudBusy(waiting.appId, false, translate(key));
           return receipt();
         }
         state.acknowledging[ack.token] = true;
@@ -530,7 +555,7 @@
         };
         const fail = function(message) {
           delete state.acknowledging[ack.token];
-          try { setCloudBusy(waiting.root, false, message); }
+          try { setCloudBusy(waiting.appId, false, message); }
           finally { retry(); }
         };
         if (ack.cancel_launch) finishGameAction(ack.app_id, true, finish, fail);
@@ -546,7 +571,14 @@
         state.jsx = state.jsx || bridge.findJsx();
         state.modal = state.modal || bridge.findModal();
         state.windowStore = state.windowStore || bridge.findWindowStore();
-        if (state.jsx && state.modal && state.windowStore) {
+        if (!state.react || !state.focusable) {
+          const components = bridge.findFocusableComponents();
+          if (components) {
+            state.react = components.react;
+            state.focusable = components.focusable;
+          }
+        }
+        if (state.jsx && state.react && state.focusable && state.modal && state.windowStore) {
           if (!confirmReady()) return false;
           Object.keys(state.dialogs).forEach(function(appId) {
             if (!state.handles[appId] && !state.opening[appId]) {
