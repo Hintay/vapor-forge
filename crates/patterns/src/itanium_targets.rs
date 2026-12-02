@@ -19,13 +19,23 @@ use crate::recipe::{self, Locate, Table, Vocabulary};
 /// The predicates, relations and decoders ELF and Mach-O recipes may name.
 pub const VOCABULARY: Vocabulary = Vocabulary {
     predicates: &[VALIDATED],
-    relations: &[],
+    relations: &[API_CALL_RESULT_POSTER, COMPANION_CALLEE],
     decoders: &[],
 };
 
 /// The predicate holding for the functions the target's semantic validator
 /// accepts.
 pub const VALIDATED: &str = "validated";
+
+/// The relation from `IClientUtils::SetAPICallResultWithoutPostingCallback`
+/// to the other functions calling the result lookup it calls first, as
+/// `CSteamEngine::SetAPICallResult` does before posting the completion.
+pub const API_CALL_RESULT_POSTER: &str = "api_call_result_poster";
+
+/// The relation from a function to the functions only its callers call, as
+/// `CNetPacket::Alloc` is called only where the packet it returns is then
+/// filled by `CNetPacket::Init`.
+pub const COMPANION_CALLEE: &str = "companion_callee";
 
 /// Checks that an address is the target it names: the target's semantic
 /// validator.
@@ -57,6 +67,48 @@ impl<'i, 'a, 'c> Analysis<'i, 'a, 'c> {
     fn code_at(&self, function: u64) -> Option<(&'a [u8], usize)> {
         let code = self.image.code();
         Some((code.bytes, code.offset(function)?))
+    }
+
+    /// The functions other than `without_posting` that call the lookup
+    /// `without_posting` calls first.
+    fn api_call_result_posters(&self, without_posting: u64) -> Result<Vec<u64>, String> {
+        let end = self
+            .image
+            .function_end(without_posting)
+            .ok_or_else(|| format!("0x{without_posting:x} has no bounds"))?;
+        let &(_, lookup) = self
+            .image
+            .calls_in(without_posting, end)
+            .first()
+            .ok_or("the function makes no direct call")?;
+        Ok(self
+            .image
+            .callers(lookup)
+            .into_iter()
+            .filter(|&caller| caller != without_posting)
+            .collect())
+    }
+
+    /// The functions other than `function` that its callers call and no
+    /// other function does.
+    fn companion_callees(&self, function: u64) -> Vec<u64> {
+        let callers = self.image.callers(function);
+        let mut companions: Vec<u64> = Vec::new();
+        for &caller in &callers {
+            for callee in self.image.callees(caller) {
+                if callee != function
+                    && !companions.contains(&callee)
+                    && self
+                        .image
+                        .callers(callee)
+                        .iter()
+                        .all(|other| callers.binary_search(other).is_ok())
+                {
+                    companions.push(callee);
+                }
+            }
+        }
+        companions
     }
 
     fn arguments_read(&self, function: u64) -> Vec<u8> {
@@ -144,10 +196,14 @@ impl<'a> recipe::Host<'a> for Analysis<'_, 'a, '_> {
     fn relation(
         &self,
         name: &str,
-        _function: u64,
+        function: u64,
         _subobject: Option<u64>,
     ) -> Result<Vec<u64>, String> {
-        Err(format!("unknown relation {name:?}"))
+        match name {
+            API_CALL_RESULT_POSTER => self.api_call_result_posters(function),
+            COMPANION_CALLEE => Ok(self.companion_callees(function)),
+            _ => Err(format!("unknown relation {name:?}")),
+        }
     }
 }
 
@@ -384,6 +440,63 @@ mod tests {
         assert_eq!(result("Caller"), Ok(at[2]));
         assert!(result("Rejected").unwrap_err().contains("no candidate"));
         assert!(locate(&image, &table, "steamui", &check).is_empty());
+    }
+
+    /// Functions calling the given labels in order, each ending in `ret`,
+    /// laid out one after another; returns the code and each function's
+    /// address.
+    fn functions(calls: &[&[usize]]) -> (Vec<u8>, Vec<u64>) {
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut labels: Vec<CodeLabel> = calls.iter().map(|_| a.create_label()).collect();
+        for (index, callees) in calls.iter().enumerate() {
+            a.set_label(&mut labels[index]).unwrap();
+            for &callee in *callees {
+                a.call(labels[callee]).unwrap();
+            }
+            a.ret().unwrap();
+        }
+        let result = a
+            .assemble_options(BASE, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)
+            .unwrap();
+        let at = labels
+            .iter()
+            .map(|label| result.label_ip(label).unwrap())
+            .collect();
+        (result.inner.code_buffer, at)
+    }
+
+    #[test]
+    fn relates_the_result_lookup_to_its_other_callers() {
+        // 0 lookup, 1 without posting (calls the lookup first), 2 poster,
+        // 3 an unrelated helper.
+        let (code, at) = functions(&[&[], &[0, 3], &[3, 0], &[]]);
+        let image = Image::x86_64_for_tests(&code, BASE, &[], &at);
+        let check = |_: &str, _: u64| Ok(());
+        let analysis = Analysis::new(&image, &check);
+        use recipe::Host;
+        assert_eq!(
+            analysis.relation(API_CALL_RESULT_POSTER, at[1], None),
+            Ok(vec![at[2]])
+        );
+        assert!(analysis
+            .relation(API_CALL_RESULT_POSTER, at[0], None)
+            .is_err());
+    }
+
+    #[test]
+    fn relates_a_function_to_the_callees_only_its_callers_share() {
+        // 0 init, 1 alloc, 2 release; 3 and 4 call alloc, init and release;
+        // 5 calls release alone.
+        let (code, at) = functions(&[&[], &[], &[], &[1, 0, 2], &[1, 0, 2], &[2]]);
+        let image = Image::x86_64_for_tests(&code, BASE, &[], &at);
+        let check = |_: &str, _: u64| Ok(());
+        let analysis = Analysis::new(&image, &check);
+        use recipe::Host;
+        assert_eq!(
+            analysis.relation(COMPANION_CALLEE, at[0], None),
+            Ok(vec![at[1]])
+        );
+        assert_eq!(analysis.relation(COMPANION_CALLEE, at[5], None), Ok(vec![]));
     }
 
     #[test]

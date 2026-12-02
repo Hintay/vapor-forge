@@ -343,15 +343,26 @@ impl Image<'_> {
     }
 
     /// Direct calls in `start..end` as `(site, target)`, in address order.
+    /// i686 calls that only read the program counter (a
+    /// `__x86.get_pc_thunk.*` or `call $+5`) are not calls to a function and
+    /// are left out.
     pub fn calls_in(&self, start: u64, end: u64) -> Vec<(u64, u64)> {
         let mut calls = Vec::new();
         self.walk(start, end, usize::MAX, |event| {
             if let Event::Call { site, target } = event {
-                calls.push((site, target));
+                if !self.reads_program_counter(site, target) {
+                    calls.push((site, target));
+                }
             }
             true
         });
         calls
+    }
+
+    /// Whether the i686 call at `site` to `target` only loads the program
+    /// counter.
+    fn reads_program_counter(&self, site: u64, target: u64) -> bool {
+        self.arch == Arch::X86 && (target == site + 5 || self.pc_thunk_register(target).is_some())
     }
 
     /// Distinct targets of the direct calls `function` makes within its

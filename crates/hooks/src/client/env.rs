@@ -575,15 +575,11 @@ pub(crate) fn own_library_dir() -> Option<String> {
 }
 
 pub(crate) fn resolve_set_env_string(registry: &PatternRegistry, code: &CodeRegion) {
-    let entry = match registry.get("SetEnvString") {
-        Some(e) => e,
-        None => return,
+    let Some(call_addr) =
+        crate::pattern_resolver::resolve_target(registry, code, "steamclient", "SetEnvString")
+    else {
+        return;
     };
-    let call_addr =
-        match crate::pattern_resolver::resolve_pattern_entry(code, "SetEnvString", &entry) {
-            Some(a) => a,
-            None => return,
-        };
     if !crate::pattern_resolver::validate_resolved_pattern(
         "steamclient",
         code,

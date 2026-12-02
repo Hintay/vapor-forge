@@ -44,7 +44,7 @@ locate = { callee_of = { impl = { class = "CUserAppManager", interface = "IClien
 locate = { string_ref = ["threaded work (proxy/dns)", "checking cache"] }
 
 [steamclient."CNetPacket::Alloc"]
-locate = { callee_of = "CCMConnection::RecvPkt", depth = 3, predicate = "validated" }
+locate = { target = "CNetPacket::Init", via = "companion_callee", predicate = "validated" }
 
 [steamclient."CNetPacket::Init"]
 locate = { string_ref = "pubData", predicate = "validated" }
@@ -62,7 +62,7 @@ locate = { string_ref = "shadercachedepot" }
 locate = { string_ref = "callback->m_pRegisteredWithMgr == nullptr", predicate = "validated" }
 
 [steamclient."CSteamEngine::SetAPICallResult"]
-locate = { calls = { impl = { class = "CSteamEngine", interface = "IClientUtils", method = "SetAPICallResultWithoutPostingCallback" }, nth_call = 0 }, predicate = "validated" }
+locate = { impl = { class = "CSteamEngine", interface = "IClientUtils", method = "SetAPICallResultWithoutPostingCallback" }, via = "api_call_result_poster", predicate = "validated" }
 
 [steamclient."CUser::BuildSpawnEnvBlock"]
 locate = { callee_of = "CUser::SpawnProcess", predicate = "validated" }
@@ -92,19 +92,16 @@ locate = { string_ref = "m_cRefCount == 0" }
 locate = { string_ref = "CWebSocketConnection::BBuildAndAsyncSendFrame" }
 
 [steamclient."CWebSocketConnection::PostDelayedCloseWorkItem"]
-follow = "none"
-pattern = "FD 7B BE A9 FD 03 00 91 F3 53 01 A9 F3 03 00 AA 00 10 40 B9 1F 08 00 71 01/1F ? ? 54 60 72 45 39"
+locate = { vtable_ref = "CWebSocketConnectionDelayedCloseConnectionWorkItem", predicate = "validated" }
 
 [steamclient."CWorkThreadPool::AddWorkItem"]
-follow = "none"
-pattern = "FD 7B BC A9 FD 03 00 91 F3 53 01 A9 F3 03 00 AA F4 03 01 AA F5 5B 02 A9 00 10 47 39 1F 1C 00 72"
+locate = { string_ref = "Failed to create first worker thread in AddWorkItem()" }
 
 [steamclient."LoadDepotDecryptionKey"]
 locate = { string_ref = 'Software\Valve\Steam\Depots\%u\DecryptionKey', predicate = "validated" }
 
 [steamclient."SetEnvString"]
-follow = "none"
-pattern = "FD 7B B7 A9 FD 03 00 91 F3 53 01 A9 F3 03 00 AA F4 03 02 AA F5 5B 02 A9 F5 03 01 AA F6 03 03 2A"
+locate = { callee_of = "CUser::BuildSpawnEnvBlock", predicate = "validated" }
 
 [steamui."CSteamApp::IsVisibleInGamesList"]
 locate = { string_ref = "IsVisibleInGamesList" }
@@ -125,8 +122,7 @@ locate = { virtuals = "CSteamUIAppController", predicate = "validated" }
 locate = { string_ref = "CUpdateManager::MarkAppChange", predicate = "validated" }
 
 [steamclient."CUtlMemory::Grow"]
-follow = "branch"
-pattern = "? ? ? 94/FC E0 C3 40 B9 00 04 00 11 ? ? ? 14/FC A0 42 1C 91 01/1F ? ? 90/9F 00 00 01 91 21 00/03 00/C0 91"
+locate = { callee_of = { string_ref = "Corrupt data in buffer for package %u, CLN %u," }, predicate = "validated" }
 
 [steamui."google::protobuf::RepeatedField<uint32>::Reserve"]
 follow = "branch"

@@ -455,6 +455,9 @@ mod i686 {
             [at[1], at[4]]
         );
         assert_eq!(image.callers(at[0]), [at[1]]);
+        // Program counter reads are not calls to a function.
+        assert!(image.callees(at[1]).is_empty());
+        assert!(image.callees(at[4]).is_empty());
     }
 }
 

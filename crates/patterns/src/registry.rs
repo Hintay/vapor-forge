@@ -1126,15 +1126,23 @@ mod tests {
 
     #[test]
     fn registry_finds_embedded() {
-        for (architecture, follow) in [
-            (PatternArchitecture::X86, FollowMode::Branch),
-            (PatternArchitecture::X86_64, FollowMode::Branch),
+        for (architecture, name, follow) in [
+            (
+                PatternArchitecture::X86,
+                "CUtlMemory::Grow",
+                FollowMode::Branch,
+            ),
+            (
+                PatternArchitecture::X86_64,
+                "CWebSocketConnection::PostDelayedCloseWorkItem",
+                FollowMode::None,
+            ),
         ] {
             let reg = PatternRegistry::embedded_for_target(PatternTarget {
                 architecture,
                 binary_family: SteamBinaryFamily::Ordinary,
             });
-            let lookup = reg.get("CUtlMemory::Grow").expect("should find");
+            let lookup = reg.get(name).expect("should find");
             assert_eq!(lookup.follow(), follow);
             assert!(!lookup.pattern().is_empty());
         }
@@ -1784,8 +1792,8 @@ pattern = "DD EE FF"
             architecture: PatternArchitecture::X86,
             binary_family: SteamBinaryFamily::SteamRt,
         });
-        let ordinary_entry = ordinary.get("CWorkThreadPool::AddWorkItem").unwrap();
-        let steamrt_entry = steamrt.get("CWorkThreadPool::AddWorkItem").unwrap();
+        let ordinary_entry = ordinary.get("CUtlMemory::Grow").unwrap();
+        let steamrt_entry = steamrt.get("CUtlMemory::Grow").unwrap();
 
         assert_eq!(ordinary_entry.variants().count(), 1);
         assert_eq!(steamrt_entry.variants().count(), 1);

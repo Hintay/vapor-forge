@@ -34,7 +34,7 @@ locate = { string_ref = "CheckAppOwnership" }
 locate = { impl = { class = "CUser", interface = "IClientUser", method = "GetSubscribedApps" } }
 
 [steamclient."CSteamEngine::SetAPICallResult"]
-locate = { calls = { impl = { class = "CSteamEngine", interface = "IClientUtils", method = "SetAPICallResultWithoutPostingCallback" }, nth_call = 0 }, predicate = "validated" }
+locate = { impl = { class = "CSteamEngine", interface = "IClientUtils", method = "SetAPICallResultWithoutPostingCallback" }, via = "api_call_result_poster", predicate = "validated" }
 
 [steamclient."CSteamEngine::RegisterInternalCallback"]
 locate = { string_ref = "callback->m_pRegisteredWithMgr == nullptr", predicate = "validated" }
@@ -64,7 +64,7 @@ locate = { string_ref = "CWebSocketConnection::BBuildAndAsyncSendFrame" }
 locate = { string_ref = "CCMConnection::RecvPkt() multi" }
 
 [steamclient."CNetPacket::Alloc"]
-locate = { callee_of = "CCMConnection::RecvPkt", depth = 3, predicate = "validated" }
+locate = { target = "CNetPacket::Init", via = "companion_callee", predicate = "validated" }
 
 [steamclient."CNetPacket::Init"]
 locate = { string_ref = "pubData", predicate = "validated" }
@@ -73,8 +73,7 @@ locate = { string_ref = "pubData", predicate = "validated" }
 locate = { callee_of = "CCMConnection::RecvPkt", depth = 3, predicate = "validated" }
 
 [steamclient."CWorkThreadPool::AddWorkItem"]
-follow = "function"
-pattern = "48 83 EC ? 64 48 8B 2C 25 28 00 00 00 48 89 6C 24 18 48 89 F5 0F B6 87 ? ? 00 00 84 C0 0F 85"
+locate = { string_ref = "Failed to create first worker thread in AddWorkItem()" }
 
 # Read, not hooked.
 [steamclient."CWebSocketConnection::PostDelayedCloseWorkItem"]
@@ -91,8 +90,7 @@ locate = { callee_of = { string_ref = "BUpdateLicenses" }, predicate = "validate
 locate = { calls = "CUser::MarkLicenseAsChanged", predicate = "validated" }
 
 [steamclient."CUtlMemory::Grow"]
-follow = "branch"
-pattern = "E8 ? ? ? ? 8B ? 10 8D 70 01 EB ? 66 0F 1F 44 00 00 29 C6 48 89 ? E8 ? ? ? ? 8B ? 10 8D 70 01 E9 ? FF FF FF 0F 1F 00 48 8D 15 ? ?"
+locate = { callee_of = { string_ref = "Corrupt data in buffer for package %u, CLN %u," }, predicate = "validated" }
 
 [steamclient."CPackageInfo::GetPackageInfo"]
 locate = { callee_of = "CUser::GetSubscribedApps", predicate = "validated" }
@@ -107,11 +105,7 @@ locate = { string_ref = ["SpawnProcessInternal", 'Failed running GameID %s: "%s"
 locate = { callee_of = "CUser::SpawnProcess", predicate = "validated" }
 
 [steamclient."SetEnvString"]
-follow = "none"
-pattern = "41 57 49 89 FF 41 56 41 55 41 54 55 53 48 89 F3 48 83 EC ? 48 85 F6 64 4C 8B 2C 25 28 00 00 00 ? ? ? ? ? 49 89 D5 0F 84 ? ? ? ? 4D 85 ED 0F 84 ? ? ? ? 41 8B 87 A4 00 00 00"
-
-[[steamclient."SetEnvString".variants]]
-pattern = "41 57 49 89 FF 41 56 41 55 41 54 41 89 CC 55 48 89 D5 53 48 89 F3 48 83 EC ? 48 85 F6 64 4C 8B 2C 25 28 00 00 00 4C 89 6C 24 ? 45 89 C5 0F 84 ? ? ? ? 48 85 ED 75 ? 41 83 FC 01"
+locate = { callee_of = "CUser::BuildSpawnEnvBlock", predicate = "validated" }
 
 # steamui.so targets.
 
