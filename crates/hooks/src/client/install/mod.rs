@@ -150,73 +150,6 @@ fn steamui_hooks_supported() -> bool {
         && std::env::var_os("VAPOR_FORGE_SKIP_STEAMUI_HOOKS").is_none()
 }
 
-/// Steam functions whose hooks and helpers have been checked against the
-/// arm64 build: the pattern, its semantic validator, the hook's own reads and
-/// the function signature. Everything else stays off on arm64 until ported,
-/// rather than running x86-derived layouts against arm64 code.
-#[cfg(target_arch = "aarch64")]
-const ARM64_PORTED: &[&str] = &[
-    "CCMConnection::RecvPkt",
-    "CWebSocketConnection::BBuildAndAsyncSendFrame",
-    "CNetPacket::Alloc",
-    "CNetPacket::Init",
-    "CNetPacket::Release",
-    "CWorkThreadPool::AddWorkItem",
-    "CUser::CheckAppOwnership",
-    "CUser::GetSubscribedApps",
-    "CShaderCacheManager::GetShaderCacheDepot",
-    "CFamilySharing::GetLockingAccount",
-    "CSteamEngine::SetAPICallResult",
-    "CSteamEngine::RegisterInternalCallback",
-    "IClientUser::GetSteamID",
-    "IClientConfigStore::SetUint64",
-    "CUserInterface::Init",
-    "CUserInterface::~CUserInterface",
-    "IClientAppManager::IsAppDlcInstalled",
-    "IClientAppManager::BIsDlcEnabled",
-    "IClientRemoteStorage::IsCloudEnabledForApp",
-    "IClientRemoteStorage::SetCloudEnabledForApp",
-    "IClientRemoteStorage::IsCloudEnabledForAccount",
-    "CConfigStore::WriteVdfFile",
-    "IClientUser::RequiresLegacyCDKey",
-    "CUser::GetSteamID",
-    "current IPC AppID resolver",
-    "IClientUser::GetAppOwnershipTicketExtendedData",
-    "IClientUser::BUpdateAppOwnershipTicket",
-    "IClientUser::IsUserSubscribedAppInTicket",
-    "IClientUser::GetEncryptedAppTicket",
-    "CWebSocketConnection::PostDelayedCloseWorkItem",
-    "BuildDepotDependency",
-    "LoadDepotDecryptionKey",
-    "CUser::MarkLicenseAsChanged",
-    "CUser::RemoveSiteLicenses",
-    "CUtlMemory::Grow",
-    "CPackageInfo::GetPackageInfo",
-    "CHTTPRequestJob layout",
-    "CHTTPRequestJob::Start",
-    "CUser::SpawnProcess",
-    "CUser::BuildSpawnEnvBlock",
-    "SetEnvString",
-    "CSteamEngine::GetAppID",
-];
-
-/// Whether `name` may be resolved and hooked on this architecture.
-pub(crate) fn ported_to_this_architecture(name: &str) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    {
-        let ported = ARM64_PORTED.contains(&name);
-        if !ported {
-            info!(hook = name, "hook-install: not ported to arm64, left off");
-        }
-        ported
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let _ = name;
-        true
-    }
-}
-
 fn current_hook_architecture() -> &'static str {
     if cfg!(target_arch = "aarch64") {
         "arm64"
@@ -449,9 +382,6 @@ pub(crate) fn resolve_address_from_registry(
     code: &CodeRegion,
     name: &str,
 ) -> Option<usize> {
-    if !ported_to_this_architecture(name) {
-        return None;
-    }
     let entry = registry.get(name).or_else(|| {
         warn!(hook = name, "pattern not found in registry");
         None
@@ -467,9 +397,6 @@ fn resolve_from_address<F: vapor_forge_hook_engine::detour::HookFn>(
     addr: usize,
     replacement: F,
 ) -> Option<PendingDetour<F>> {
-    if !ported_to_this_architecture(name) {
-        return None;
-    }
     // SAFETY: F is a function pointer type; its bit pattern is the address.
     let replacement_addr: usize = unsafe { std::mem::transmute_copy(&replacement) };
 
@@ -553,9 +480,6 @@ fn resolve_interface_method_address(
     interface: &str,
     method: &str,
 ) -> Option<usize> {
-    if !ported_to_this_architecture(name) {
-        return None;
-    }
     if interface == "IClientConfigStore" {
         let method_kind = match method {
             "GetUint64" => vapor_forge_patterns::vtable_scan::ConfigStoreUint64Method::Get,
@@ -633,9 +557,6 @@ fn resolve_cuser_adapter<F: vapor_forge_hook_engine::detour::HookFn>(
     check_ownership: Option<usize>,
     replacement: F,
 ) -> Option<PendingDetour<F>> {
-    if !ported_to_this_architecture(name) {
-        return None;
-    }
     let slots = crate::vtable_scan::slots_of("IClientUser", public_method);
     if slots.len() != 1 {
         error!(
@@ -899,9 +820,7 @@ fn do_install() {
         "BIsDlcEnabled",
         super::dlc::hk_b_is_dlc_enabled as super::dlc::BIsDlcEnabledFn,
     );
-    if ported_to_this_architecture("current IPC AppID resolver") {
-        super::current_app::resolve(&code);
-    }
+    super::current_app::resolve(&code);
     let d_get_pkg_info = package_info::create_detour();
     let check_ownership = d_ownership.as_ref().map(|detour| detour.callee_addr);
     let mut d_ticket_ext = resolve_cuser_adapter(
@@ -1018,9 +937,7 @@ fn do_install() {
         crate::netpacket::wake_source(source)
     }));
     #[cfg(not(windows))]
-    if ported_to_this_architecture("CHTTPRequestJob layout") {
-        super::cloud_http::resolve_layout(&code);
-    }
+    super::cloud_http::resolve_layout(&code);
     let d_http_job_start = resolve_from_registry(
         &registry,
         &code,

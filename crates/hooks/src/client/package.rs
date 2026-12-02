@@ -816,9 +816,6 @@ fn resolve_engine_work_item_site(code: &CodeRegion) {
 }
 
 fn resolve_raw_address(registry: &PatternRegistry, code: &CodeRegion, name: &str) -> Option<usize> {
-    if !crate::client::install::ported_to_this_architecture(name) {
-        return None;
-    }
     let entry = match registry.get(name) {
         Some(e) => e,
         None => {
