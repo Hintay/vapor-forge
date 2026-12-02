@@ -85,9 +85,81 @@ jobs:
       - name: Check workspace
         run: cargo check --workspace --all-features --locked
 
+  check-platforms:
+    name: Check (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+          - name: Windows
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+          components: clippy
+
+      - name: Cache cargo registry + build
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: check-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: check-${{ runner.os }}-
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+      tag_version: ${{ steps.version.outputs.tag_version }}
+      artifact: ${{ steps.version.outputs.artifact }}
+    steps:
+      - name: Compute version metadata
+        id: version
+        env:
+          HEAD_TIMESTAMP: ${{ github.event.head_commit.timestamp || '' }}
+          PR_UPDATED_AT: ${{ github.event.pull_request.updated_at || '' }}
+        run: |
+          set -eux
+          version_source="${HEAD_TIMESTAMP:-$PR_UPDATED_AT}"
+          if [ -n "$version_source" ]; then
+            version="$(date -u -d "$version_source" '+%Y%m%d%H%M%S')"
+          else
+            version="$(date -u '+%Y%m%d%H%M%S')"
+          fi
+          commit="${GITHUB_SHA:0:12}"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag_version="${GITHUB_REF_NAME#v}"
+          else
+            tag_version=""
+          fi
+
+          {
+            echo "version=$version"
+            echo "commit=$commit"
+            echo "tag_version=$tag_version"
+            echo "artifact=vapor-forge-${GITHUB_REF_NAME//\//-}"
+          } >> "$GITHUB_OUTPUT"
+
   build:
-    name: Build
-    needs: check
+    name: Build (Linux)
+    needs: [check, version]
     runs-on: ubuntu-latest
     steps:
       - name: Install system packages
@@ -144,32 +216,6 @@ jobs:
             cargo install cargo-zigbuild --locked --force --version "${CARGO_ZIGBUILD_VERSION}"
           fi
 
-      - name: Compute version metadata
-        id: version
-        env:
-          HEAD_TIMESTAMP: ${{ github.event.head_commit.timestamp || '' }}
-          PR_UPDATED_AT: ${{ github.event.pull_request.updated_at || '' }}
-        run: |
-          set -eux
-          version_source="${HEAD_TIMESTAMP:-$PR_UPDATED_AT}"
-          if [ -n "$version_source" ]; then
-            version="$(date -u -d "$version_source" '+%Y%m%d%H%M%S')"
-          else
-            version="$(date -u '+%Y%m%d%H%M%S')"
-          fi
-          commit="${GITHUB_SHA:0:12}"
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            tag_version="${GITHUB_REF_NAME#v}"
-          else
-            tag_version=""
-          fi
-
-          {
-            echo "version=$version"
-            echo "commit=$commit"
-            echo "tag_version=$tag_version"
-          } >> "$GITHUB_OUTPUT"
-
       - name: Clippy (i686 + x86_64)
         run: |
           set -eux
@@ -181,8 +227,8 @@ jobs:
         env:
           CFLAGS_i686_unknown_linux_gnu: -DLUAJIT_NO_UNWIND
           CFLAGS_x86_64_unknown_linux_gnu: -DLUAJIT_NO_UNWIND
-          GIT_COMMIT: ${{ steps.version.outputs.commit }}
-          VAPOR_FORGE_BUILD_VERSION: ${{ steps.version.outputs.tag_version || steps.version.outputs.version }}
+          GIT_COMMIT: ${{ needs.version.outputs.commit }}
+          VAPOR_FORGE_BUILD_VERSION: ${{ needs.version.outputs.tag_version || needs.version.outputs.version }}
         run: |
           set -eux
           cargo zigbuild --release -p vapor-forge-audit-loader --target "i686-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
@@ -209,19 +255,117 @@ jobs:
           cp target/x86_64-unknown-linux-gnu/release/libvapor_forge_proton_inject.so dist/x86_64/
           cp LICENSE README.md scripts/install.sh dist/
 
-      - name: Compute artifact name
-        id: meta
-        run: echo "name=vapor-forge-${GITHUB_REF_NAME//\//-}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.version.outputs.artifact }}-linux
+          path: dist/
+          if-no-files-found: error
+
+  build-macos:
+    name: Build (macOS)
+    needs: [check-platforms, version]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+
+      - name: Cache cargo registry + build
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: build-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: build-${{ runner.os }}-
+
+      # The launcher script bundles target/release/libvapor_forge.dylib, the
+      # host (arm64) build.
+      - name: Build release
+        env:
+          GIT_COMMIT: ${{ needs.version.outputs.commit }}
+          VAPOR_FORGE_BUILD_VERSION: ${{ needs.version.outputs.tag_version || needs.version.outputs.version }}
+        run: cargo build --release -p vapor-forge-audit-loader --locked
+
+      - name: Build launcher
+        run: scripts/macos-build-launcher.sh
+
+      - name: Generate third-party notices
+        run: scripts/generate-third-party-licenses.py dist/THIRD_PARTY_LICENSES.md
+
+      # Zipped here with ditto: artifact uploads drop the app bundle's file
+      # modes and its ad-hoc signatures would no longer match.
+      - name: Package
+        env:
+          ROOT: ${{ needs.version.outputs.artifact }}-macos-arm64
+        run: |
+          set -eux
+          ditto "target/macos/Vapor Forge Steam.app" "dist/Vapor Forge Steam.app"
+          cp LICENSE README.md dist/
+          mv dist "$ROOT"
+          ditto -c -k --norsrc --noextattr --keepParent "$ROOT" "$ROOT.zip"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.meta.outputs.name }}
-          path: dist/
+          name: ${{ needs.version.outputs.artifact }}-macos
+          path: ${{ needs.version.outputs.artifact }}-macos-arm64.zip
+          if-no-files-found: error
+
+  build-windows:
+    name: Build (Windows)
+    needs: [check-platforms, version]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo registry + build
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: build-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: build-${{ runner.os }}-
+
+      - name: Build release
+        env:
+          GIT_COMMIT: ${{ needs.version.outputs.commit }}
+          VAPOR_FORGE_BUILD_VERSION: ${{ needs.version.outputs.tag_version || needs.version.outputs.version }}
+        run: cargo build --release -p vapor-forge-win-loader --target x86_64-pc-windows-msvc --locked
+
+      - name: Generate third-party notices
+        run: python scripts/generate-third-party-licenses.py dist/THIRD_PARTY_LICENSES.md
+
+      - name: Package
+        env:
+          ROOT: ${{ needs.version.outputs.artifact }}-windows-x64
+        run: |
+          set -eux
+          cp target/x86_64-pc-windows-msvc/release/version.dll dist/
+          cp LICENSE README.md dist/
+          mv dist "$ROOT"
+          7z a "$ROOT.zip" "$ROOT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.version.outputs.artifact }}-windows
+          path: ${{ needs.version.outputs.artifact }}-windows-x64.zip
           if-no-files-found: error
 
   release:
     name: Release
-    needs: build
+    needs: [version, build, build-macos, build-windows]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
     permissions:
@@ -232,24 +376,30 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
-          merge-multiple: true
 
       # Artifact uploads drop symlinks and file modes, so both are restored here.
       # The 32-bit library finds the 64-bit Proton helper in its own directory.
       - name: Package
+        env:
+          ARTIFACT: ${{ needs.version.outputs.artifact }}
         run: |
           set -eux
           root="vapor-forge-${GITHUB_REF_NAME}"
           mkdir -p "bundle/${root}"
-          cp -R artifacts/. "bundle/${root}/"
+          cp -R "artifacts/${ARTIFACT}-linux/." "bundle/${root}/"
           chmod 755 "bundle/${root}/install.sh"
           ln -s ../x86_64/libvapor_forge_proton_inject.so "bundle/${root}/i686/libvapor_forge_proton_inject.so"
           tar -C bundle -czf "${root}-linux.tar.gz" "${root}"
+          cp "artifacts/${ARTIFACT}-macos/${ARTIFACT}-macos-arm64.zip" "${root}-macos-arm64.zip"
+          cp "artifacts/${ARTIFACT}-windows/${ARTIFACT}-windows-x64.zip" "${root}-windows-x64.zip"
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           name: Vapor Forge ${{ github.ref_name }}
-          files: vapor-forge-*-linux.tar.gz
+          files: |
+            vapor-forge-*-linux.tar.gz
+            vapor-forge-*-macos-arm64.zip
+            vapor-forge-*-windows-x64.zip
           generate_release_notes: true
           draft: true
