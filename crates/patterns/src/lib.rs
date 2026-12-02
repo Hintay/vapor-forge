@@ -313,13 +313,29 @@ const ENTRY_PUSH_SCAN: usize = 0x20;
 /// one pattern covers builds whose entry saves a different number of them: the
 /// same code then resolves to the real entry instead of two bytes into it.
 ///
-/// Only `push r32`/`push r64` encodings are crossed, which keeps the stop
-/// condition unambiguous. The bytes ahead of a function are padding or a
+/// Only `push r32`/`push r64` encodings are crossed, plus a frame pointer
+/// set up as `push ebp/rbp; mov ebp/rbp, esp/rsp`, which keeps the stop
+/// condition unambiguous: builds that keep or drop the frame pointer resolve
+/// to the same entry. The bytes ahead of a function are padding or a
 /// terminator, neither of which decodes as a push.
 ///
 /// `bitness` is 32 or 64. Bytes 0x40..=0x4f are REX prefixes only in 64-bit
 /// code; in 32-bit code they are one-byte `inc`/`dec`, which must stop the walk
 /// rather than be read as part of a push.
+/// Length of a `push ebp/rbp; mov ebp/rbp, esp/rsp` frame setup that ends
+/// `code`, in either `mov` encoding.
+fn frame_setup_len(code: &[u8], bitness: u32) -> Option<usize> {
+    let setups: &[&[u8]] = if bitness == 64 {
+        &[&[0x55, 0x48, 0x89, 0xE5], &[0x55, 0x48, 0x8B, 0xEC]]
+    } else {
+        &[&[0x55, 0x89, 0xE5], &[0x55, 0x8B, 0xEC]]
+    };
+    setups
+        .iter()
+        .find(|setup| code.ends_with(setup))
+        .map(|setup| setup.len())
+}
+
 pub fn find_entry_pushes(
     haystack: &[u8],
     body_offset: usize,
@@ -340,10 +356,13 @@ pub fn find_entry_pushes(
         let one = (entry >= 1 && consumed < limit)
             .then(|| haystack[entry - 1])
             .filter(|&byte| is_push_opcode(byte));
-        entry -= match (two, one) {
-            (Some(_), _) => 2,
-            (None, Some(_)) => 1,
-            (None, None) => break,
+        let frame =
+            frame_setup_len(&haystack[..entry], bitness).filter(|&len| consumed + len <= limit);
+        entry -= match (frame, two, one) {
+            (Some(len), _, _) => len,
+            (None, Some(_), _) => 2,
+            (None, None, Some(_)) => 1,
+            (None, None, None) => break,
         };
     }
     if entry == body_offset {
@@ -550,6 +569,22 @@ mod tests {
         // first push, wherever that is.
         assert_eq!(find_entry_pushes(FIVE_SAVES, 10, 64), Ok(2));
         assert_eq!(find_entry_pushes(FOUR_SAVES, 8, 64), Ok(2));
+    }
+
+    #[test]
+    fn entry_push_scan_crosses_a_frame_pointer_setup() {
+        // `push rbp; mov rbp, rsp; push r15; push rbx; sub rsp, 0x20`: the
+        // same body as a build without the frame pointer resolves to `push rbp`.
+        let code = [
+            0xcc, 0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20,
+        ];
+        assert_eq!(find_entry_pushes(&code, 8, 64), Ok(1));
+        // `push ebp; mov ebp, esp; push edi; push esi` in 32-bit code.
+        let code = [0xc3, 0x55, 0x89, 0xe5, 0x57, 0x56, 0x83, 0xec, 0x10];
+        assert_eq!(find_entry_pushes(&code, 6, 32), Ok(1));
+        // A `mov` with no `push rbp` ahead of it is not a frame setup.
+        let code = [0xc3, 0x48, 0x89, 0xe5, 0x53, 0x90];
+        assert_eq!(find_entry_pushes(&code, 5, 64), Ok(4));
     }
 
     #[test]

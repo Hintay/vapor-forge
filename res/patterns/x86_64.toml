@@ -106,12 +106,11 @@ follow = "upward"
 prologue = "E5 89 48 55"
 pattern = "41 80 78 03 02 48 C7 85 ? ? FF FF 00 00 00 00 0F 84 ? ? 00 00"
 
+# Matches past the register saves: builds differ in whether the entry sets up
+# a frame pointer.
 [steamclient."CUser::BuildSpawnEnvBlock"]
-follow = "none"
-pattern = "55 48 89 E5 41 57 41 56 41 55 41 54 53 48 81 EC ? 31 00 00 48 8B 45 ? 48 89 B5 ? CE FF FF ?"
-
-[[steamclient."CUser::BuildSpawnEnvBlock".variants]]
-pattern = "41 57 41 56 41 55 41 54 55 53 48 81 EC ? 31 00 00 48 8B 84 24 ? 32 00 00 48 89 74 24 ? 48 89 4C 24"
+follow = "entry"
+pattern = "48 81 EC ? 31 00 00 48 8B"
 
 [steamclient."SetEnvString"]
 follow = "none"
