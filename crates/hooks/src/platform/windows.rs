@@ -403,8 +403,14 @@ fn watch_directory(
         }
         // SAFETY: the event is owned by this thread.
         unsafe { ResetEvent(read_event.0) };
-        let bytes = (returned as usize).min(std::mem::size_of_val(&pending.buffer));
-        let events = parse_notifications(&pending.buffer, bytes, watch);
+        // A read that succeeds with nothing returned means the changes did
+        // not fit in the buffer and were discarded.
+        let events = if returned == 0 {
+            vec![super::DirEvent::Overflow]
+        } else {
+            let bytes = (returned as usize).min(std::mem::size_of_val(&pending.buffer));
+            parse_notifications(&pending.buffer, bytes, watch)
+        };
         // Re-arm before forwarding so changes made in reaction to these events
         // are captured.
         // SAFETY: as for the first read.
@@ -447,7 +453,7 @@ fn parse_notifications(
         // SAFETY: the name lies inside the filled buffer (checked above).
         let name =
             unsafe { std::slice::from_raw_parts(base.add(name_start).cast::<u16>(), name_len) };
-        events.push(super::DirEvent {
+        events.push(super::DirEvent::Entry {
             watch,
             name: std::ffi::OsString::from_wide(name),
             removed: record.Action == FILE_ACTION_REMOVED

@@ -107,14 +107,7 @@ impl DirWatcher {
             match self.inotify.read_events_blocking(&mut self.buf[..]) {
                 Ok(events) => {
                     let events = events
-                        .filter_map(|event| {
-                            Some(DirEvent {
-                                watch: *self.ids.get(&event.wd)?,
-                                name: event.name?.to_owned(),
-                                removed: event.mask.contains(inotify::EventMask::DELETE)
-                                    || event.mask.contains(inotify::EventMask::MOVED_FROM),
-                            })
-                        })
+                        .filter_map(|event| dir_event(&self.ids, event))
                         .collect();
                     return Ok(events);
                 }
@@ -130,14 +123,7 @@ impl DirWatcher {
             match self.inotify.read_events(&mut self.buf[..]) {
                 Ok(events) => {
                     let before = out.len();
-                    out.extend(events.filter_map(|event| {
-                        Some(DirEvent {
-                            watch: *self.ids.get(&event.wd)?,
-                            name: event.name?.to_owned(),
-                            removed: event.mask.contains(inotify::EventMask::DELETE)
-                                || event.mask.contains(inotify::EventMask::MOVED_FROM),
-                        })
-                    }));
+                    out.extend(events.filter_map(|event| dir_event(&self.ids, event)));
                     if out.len() == before {
                         return Ok(out);
                     }
@@ -146,5 +132,55 @@ impl DirWatcher {
                 Err(error) => return Err(error),
             }
         }
+    }
+}
+
+/// The event for one inotify record. The queue overflow record names no
+/// watch; records of removed watches are dropped.
+fn dir_event(
+    ids: &HashMap<WatchDescriptor, WatchId>,
+    event: inotify::Event<&std::ffi::OsStr>,
+) -> Option<DirEvent> {
+    if event.mask.contains(inotify::EventMask::Q_OVERFLOW) {
+        return Some(DirEvent::Overflow);
+    }
+    Some(DirEvent::Entry {
+        watch: *ids.get(&event.wd)?,
+        name: event.name?.to_owned(),
+        removed: event.mask.contains(inotify::EventMask::DELETE)
+            || event.mask.contains(inotify::EventMask::MOVED_FROM),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DirEvent, DirWatcher};
+
+    #[test]
+    fn reports_a_queue_overflow() {
+        let limit: usize = std::fs::read_to_string("/proc/sys/fs/inotify/max_queued_events")
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // A raised limit takes too many files to overflow in a unit test.
+        if limit > 1 << 16 {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("vf-inotify-overflow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut watcher = DirWatcher::new().unwrap();
+        watcher.add(&dir).unwrap();
+
+        // Each new file queues a create and a close-after-write event.
+        for index in 0..=limit / 2 {
+            std::fs::write(dir.join(index.to_string()), b"").unwrap();
+        }
+        let events = watcher.drain().unwrap();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, DirEvent::Overflow)));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

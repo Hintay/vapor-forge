@@ -337,7 +337,7 @@ impl DirWatcher {
             let current = snapshot(&watched.path);
             for (name, stamp) in &current {
                 if watched.snapshot.get(name) != Some(stamp) {
-                    events.push(DirEvent {
+                    events.push(DirEvent::Entry {
                         watch,
                         name: name.clone(),
                         removed: false,
@@ -349,7 +349,7 @@ impl DirWatcher {
                 .keys()
                 .filter(|name| !current.contains_key(*name))
             {
-                events.push(DirEvent {
+                events.push(DirEvent::Entry {
                     watch,
                     name: name.clone(),
                     removed: true,
@@ -365,7 +365,7 @@ impl DirWatcher {
 
 #[cfg(test)]
 mod tests {
-    use super::DirWatcher;
+    use super::{DirEvent, DirWatcher};
     use std::io::Write;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -387,7 +387,12 @@ mod tests {
             let elapsed = start.elapsed();
             let names = events
                 .iter()
-                .map(|event| (event.name.to_string_lossy().into_owned(), event.removed))
+                .filter_map(|event| match event {
+                    DirEvent::Entry { name, removed, .. } => {
+                        Some((name.to_string_lossy().into_owned(), *removed))
+                    }
+                    DirEvent::Overflow => None,
+                })
                 .collect::<Vec<_>>();
             sender.send((watcher, names, elapsed)).unwrap();
         });

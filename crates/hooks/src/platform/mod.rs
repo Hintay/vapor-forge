@@ -164,14 +164,22 @@ impl Drop for LoadedModule {
 /// Identifies one watched directory.
 pub(crate) type WatchId = u64;
 
-/// A change to one entry of a watched directory.
+/// A change reported for the watched directories.
 #[derive(Debug, Clone)]
-pub(crate) struct DirEvent {
-    pub(crate) watch: WatchId,
-    pub(crate) name: OsString,
-    /// The entry disappeared (deleted or renamed away) rather than appearing
-    /// or being rewritten.
-    pub(crate) removed: bool,
+pub(crate) enum DirEvent {
+    /// A change to one entry of a watched directory.
+    Entry {
+        watch: WatchId,
+        name: OsString,
+        /// The entry disappeared (deleted or renamed away) rather than
+        /// appearing or being rewritten.
+        removed: bool,
+    },
+    /// Changes came faster than they were read and some were dropped, so the
+    /// watched directories must be read again. The macOS watcher compares
+    /// directory snapshots and never drops changes.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Overflow,
 }
 
 /// Watches directories for entries that are written, created, renamed or
@@ -238,26 +246,32 @@ mod tests {
 
         let file = dir.join("a.lua");
         std::fs::write(&file, b"x").unwrap();
-        let created = wait_for(&mut watcher, |event| !event.removed);
-        assert_eq!(created.watch, watch);
-        assert_eq!(created.name, "a.lua");
+        let created = wait_for(&mut watcher, false);
+        assert_eq!(created, (watch, "a.lua".into()));
 
         std::fs::remove_file(&file).unwrap();
-        let removed = wait_for(&mut watcher, |event| event.removed);
-        assert_eq!(removed.name, "a.lua");
+        let removed = wait_for(&mut watcher, true);
+        assert_eq!(removed, (watch, "a.lua".into()));
 
         watcher.remove(watch);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The watch and name of the next entry event with `removed`.
     fn wait_for(
         watcher: &mut super::DirWatcher,
-        matches: impl Fn(&super::DirEvent) -> bool,
-    ) -> super::DirEvent {
+        removed: bool,
+    ) -> (super::WatchId, std::ffi::OsString) {
         loop {
-            let events = watcher.wait().unwrap();
-            if let Some(event) = events.into_iter().find(|event| matches(event)) {
-                return event;
+            for event in watcher.wait().unwrap() {
+                match event {
+                    super::DirEvent::Entry {
+                        watch,
+                        name,
+                        removed: found,
+                    } if found == removed => return (watch, name),
+                    _ => {}
+                }
             }
         }
     }

@@ -19,6 +19,23 @@ enum LuaChange {
     Remove,
 }
 
+/// What a batch of watcher events changed.
+#[derive(Default)]
+struct Changes {
+    config: bool,
+    lua: HashMap<PathBuf, LuaChange>,
+    lua_order: Vec<PathBuf>,
+    script_dirs: bool,
+    /// Events were dropped, so any watched file may have changed.
+    lost: bool,
+}
+
+impl Changes {
+    fn any(&self) -> bool {
+        self.config || !self.lua.is_empty() || self.script_dirs || self.lost
+    }
+}
+
 #[derive(Default)]
 struct WatchTarget {
     config_names: HashSet<OsString>,
@@ -69,39 +86,41 @@ fn watch_loop(
             }
         };
 
-        let mut config_changed = false;
-        let mut lua_changes: HashMap<PathBuf, LuaChange> = HashMap::new();
-        let mut lua_order: Vec<PathBuf> = Vec::new();
-        let mut script_dirs_changed = false;
+        let mut changes = Changes::default();
         for event in &events {
-            classify_event(
-                &watches,
-                event,
-                &mut config_changed,
-                &mut lua_changes,
-                &mut lua_order,
-                &mut script_dirs_changed,
-            );
+            classify_event(&watches, event, &mut changes);
         }
 
-        if config_changed || !lua_changes.is_empty() || script_dirs_changed {
+        if changes.any() {
             std::thread::sleep(std::time::Duration::from_millis(50));
             match watcher.drain() {
                 Ok(events) => {
-                    for event in events {
-                        classify_event(
-                            &watches,
-                            &event,
-                            &mut config_changed,
-                            &mut lua_changes,
-                            &mut lua_order,
-                            &mut script_dirs_changed,
-                        );
+                    for event in &events {
+                        classify_event(&watches, event, &mut changes);
                     }
                 }
                 Err(error) => warn!(%error, "watcher: failed to drain debounced events"),
             }
-            if config_changed {
+            if changes.lost {
+                warn!("watcher: change events were dropped, reloading config and Lua scripts");
+                let reloaded = reload_config(&path, |base_config| {
+                    publish_full_rebuild(
+                        base_config,
+                        base_config_store,
+                        runtime_store,
+                        "config and Lua scripts reloaded",
+                    );
+                });
+                if !reloaded {
+                    publish_full_rebuild(
+                        (**base_config_store.load()).clone(),
+                        base_config_store,
+                        runtime_store,
+                        "Lua scripts reloaded",
+                    );
+                }
+                refresh_script_watches(&mut watcher, &mut watches, &base_config_store.load());
+            } else if changes.config {
                 if reload_config(&path, |base_config| {
                     publish_full_rebuild(
                         base_config,
@@ -113,11 +132,16 @@ fn watch_loop(
                     refresh_script_watches(&mut watcher, &mut watches, &base_config_store.load());
                 }
             } else {
-                if script_dirs_changed {
+                if changes.script_dirs {
                     refresh_script_watches(&mut watcher, &mut watches, &base_config_store.load());
                 }
-                if !lua_changes.is_empty() {
-                    apply_lua_changes(&lua_order, &lua_changes, base_config_store, runtime_store);
+                if !changes.lua.is_empty() {
+                    apply_lua_changes(
+                        &changes.lua_order,
+                        &changes.lua,
+                        base_config_store,
+                        runtime_store,
+                    );
                 }
             }
         }
@@ -167,37 +191,40 @@ fn apply_lua_changes(
     publish_incremental(&handle, base_config_store, runtime_store);
 }
 
-fn classify_event(
-    watches: &WatchSet,
-    event: &DirEvent,
-    config_changed: &mut bool,
-    lua_changes: &mut HashMap<PathBuf, LuaChange>,
-    lua_order: &mut Vec<PathBuf>,
-    script_dirs_changed: &mut bool,
-) {
-    let Some(target) = watches.targets.get(&event.watch) else {
+fn classify_event(watches: &WatchSet, event: &DirEvent, changes: &mut Changes) {
+    let (watch, name, removed) = match event {
+        DirEvent::Entry {
+            watch,
+            name,
+            removed,
+        } => (*watch, name.as_os_str(), *removed),
+        DirEvent::Overflow => {
+            changes.lost = true;
+            return;
+        }
+    };
+    let Some(target) = watches.targets.get(&watch) else {
         return;
     };
-    let name = event.name.as_os_str();
     if target.config_names.contains(name) {
-        *config_changed = true;
+        changes.config = true;
     }
     if target.scripts && Path::new(name).extension() == Some(OsStr::new("lua")) {
-        let Some(dir) = watches.dirs.get(&event.watch) else {
+        let Some(dir) = watches.dirs.get(&watch) else {
             return;
         };
         let full = dir.join(name);
-        let action = if event.removed {
+        let action = if removed {
             LuaChange::Remove
         } else {
             LuaChange::Upsert
         };
-        if lua_changes.insert(full.clone(), action).is_none() {
-            lua_order.push(full);
+        if changes.lua.insert(full.clone(), action).is_none() {
+            changes.lua_order.push(full);
         }
     }
     if target.script_dir_names.contains(name) {
-        *script_dirs_changed = true;
+        changes.script_dirs = true;
     }
 }
 
@@ -464,22 +491,11 @@ mod tests {
     /// snapshot comparison reads the directory now. That makes draining the right
     /// way to assert an event did *not* happen.
     fn drain_flags(watcher: &mut DirWatcher, watches: &WatchSet) -> (bool, bool, bool) {
-        let mut config_changed = false;
-        let mut lua_changes: HashMap<PathBuf, LuaChange> = HashMap::new();
-        let mut lua_order: Vec<PathBuf> = Vec::new();
-        let mut script_dirs_changed = false;
-
+        let mut changes = Changes::default();
         for event in watcher.drain().expect("drain watched directories") {
-            classify_event(
-                watches,
-                &event,
-                &mut config_changed,
-                &mut lua_changes,
-                &mut lua_order,
-                &mut script_dirs_changed,
-            );
+            classify_event(watches, &event, &mut changes);
         }
-        (config_changed, !lua_changes.is_empty(), script_dirs_changed)
+        (changes.config, !changes.lua.is_empty(), changes.script_dirs)
     }
 
     /// Drain until an event this test is waiting for shows up, or the limit expires.
@@ -520,6 +536,15 @@ mod tests {
 
         drop(watcher);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dropped_events_mark_every_file_changed() {
+        let watches = WatchSet::default();
+        let mut changes = Changes::default();
+        classify_event(&watches, &DirEvent::Overflow, &mut changes);
+        assert!(changes.lost);
+        assert!(changes.any());
     }
 
     #[test]
