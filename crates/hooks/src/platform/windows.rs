@@ -44,40 +44,48 @@ fn copy_memory(address: usize, destination: &mut [u8]) -> Option<usize> {
     (ok != 0).then_some(read)
 }
 
-pub(super) fn range_access(address: usize, len: usize) -> Option<super::RangeAccess> {
-    use windows_sys::Win32::System::Memory::{
-        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, PAGE_GUARD,
-        PAGE_NOACCESS,
+fn query(address: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+    let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+    // SAFETY: VirtualQuery fills at most the given size and reports how much
+    // it wrote; any address is a valid query.
+    let written = unsafe {
+        VirtualQuery(
+            address as *const c_void,
+            info.as_mut_ptr(),
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
     };
+    // SAFETY: a non-zero return means the structure was filled in.
+    (written != 0).then(|| unsafe { info.assume_init() })
+}
+
+/// Access of a committed, accessible region; `None` otherwise.
+fn region_access(
+    info: &windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION,
+) -> Option<super::RangeAccess> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, PAGE_GUARD, PAGE_NOACCESS,
+    };
+    if info.State != MEM_COMMIT || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+        return None;
+    }
+    let protect = info.Protect & 0xff;
+    Some(super::RangeAccess {
+        read: matches!(protect, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80),
+        write: matches!(protect, 0x04 | 0x08 | 0x40 | 0x80),
+        execute: matches!(protect, 0x10 | 0x20 | 0x40 | 0x80),
+        file_backed: info.Type == MEM_IMAGE || info.Type == MEM_MAPPED,
+    })
+}
+
+pub(super) fn range_access(address: usize, len: usize) -> Option<super::RangeAccess> {
     let end = address.checked_add(len.max(1))?;
     let mut cursor = address;
     let mut access: Option<super::RangeAccess> = None;
     while cursor < end {
-        let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
-        // SAFETY: VirtualQuery fills at most the given size and reports how
-        // much it wrote; any address is a valid query.
-        let written = unsafe {
-            VirtualQuery(
-                cursor as *const c_void,
-                info.as_mut_ptr(),
-                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if written == 0 {
-            return None;
-        }
-        // SAFETY: a non-zero return means the structure was filled in.
-        let info = unsafe { info.assume_init() };
-        if info.State != MEM_COMMIT || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
-            return None;
-        }
-        let protect = info.Protect & 0xff;
-        let region = super::RangeAccess {
-            read: matches!(protect, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80),
-            write: matches!(protect, 0x04 | 0x08 | 0x40 | 0x80),
-            execute: matches!(protect, 0x10 | 0x20 | 0x40 | 0x80),
-            file_backed: info.Type == MEM_IMAGE || info.Type == MEM_MAPPED,
-        };
+        let info = query(cursor)?;
+        let region = region_access(&info)?;
         match access {
             Some(previous) if previous != region => return None,
             _ => access = Some(region),
@@ -88,26 +96,9 @@ pub(super) fn range_access(address: usize, len: usize) -> Option<super::RangeAcc
 }
 
 pub(super) fn readable_end(address: usize) -> Option<usize> {
-    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
     let mut end = address;
-    loop {
-        let mut info = std::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
-        // SAFETY: VirtualQuery fills at most the given size; any address is
-        // a valid query.
-        let written = unsafe {
-            VirtualQuery(
-                end as *const c_void,
-                info.as_mut_ptr(),
-                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if written == 0 {
-            break;
-        }
-        // SAFETY: a non-zero return means the structure was filled in.
-        let info = unsafe { info.assume_init() };
-        let readable = range_access(end, 1).is_some_and(|access| access.read);
-        if !readable {
+    while let Some(info) = query(end) {
+        if !region_access(&info).is_some_and(|access| access.read) {
             break;
         }
         end = (info.BaseAddress as usize).checked_add(info.RegionSize)?;

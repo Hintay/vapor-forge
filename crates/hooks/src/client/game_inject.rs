@@ -106,7 +106,9 @@ pub(crate) unsafe extern "C" fn hk_ipc_dispatch(
     write: *mut c_void,
 ) -> bool {
     let original = detour_or_return!(IPC_DISPATCH_NAME, IPC_DISPATCH_DETOUR, false);
-    if crate::capability::is_ready(crate::capability::Capability::LaunchEnvironment) {
+    if crate::capability::is_ready(crate::capability::Capability::LaunchEnvironment)
+        && injects_libraries()
+    {
         if let Some(pid) = handshake_pid(read) {
             // Before Steam answers, so the libraries are loaded by the time
             // the game's SteamAPI_Init returns.
@@ -117,21 +119,43 @@ pub(crate) unsafe extern "C" fn hk_ipc_dispatch(
     unsafe { original(server, pipe, read, write) }
 }
 
+fn is_dll(path: &str) -> bool {
+    path.len() >= 4 && path.as_bytes()[path.len() - 4..].eq_ignore_ascii_case(b".dll")
+}
+
+/// Whether any configured library can be injected, checked before touching
+/// a dispatched message.
+fn injects_libraries() -> bool {
+    crate::client::install::runtime_snapshot()
+        .config
+        .library_inject
+        .libs
+        .iter()
+        .any(|entry| is_dll(&entry.path))
+}
+
 /// The client PID of a handshake message waiting in `read`.
 fn handshake_pid(read: *mut c_void) -> Option<u32> {
     if read.is_null() {
         return None;
     }
-    let base = read as usize;
-    let data = crate::platform::read_value::<usize>(base)?;
-    let get = usize::try_from(crate::platform::read_value::<i32>(base + UTL_BUFFER_GET)?).ok()?;
-    let put = usize::try_from(crate::platform::read_value::<i32>(base + UTL_BUFFER_PUT)?).ok()?;
+    // The CUtlBuffer head: data pointer, then the get and put offsets.
+    let mut head = [0u8; UTL_BUFFER_PUT + 4];
+    if crate::platform::read_memory(read as usize, &mut head) != head.len() {
+        return None;
+    }
+    let field =
+        |at: usize| i32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    let data = usize::from_le_bytes(head[..size_of::<usize>()].try_into().ok()?);
+    let get = usize::try_from(field(UTL_BUFFER_GET)).ok()?;
+    let put = usize::try_from(field(UTL_BUFFER_PUT)).ok()?;
     if data == 0 || put < get + HANDSHAKE_LEN {
         return None;
     }
     let mut message = [0u8; HANDSHAKE_LEN];
-    if crate::platform::read_memory(data + get, &mut message) != HANDSHAKE_LEN
+    if crate::platform::read_memory(data + get, &mut message[..1]) != 1
         || message[0] != IPC_HANDSHAKE
+        || crate::platform::read_memory(data + get, &mut message) != HANDSHAKE_LEN
     {
         return None;
     }
@@ -146,7 +170,7 @@ fn on_handshake(pid: u32) {
         .library_inject
         .libs
         .iter()
-        .filter(|entry| entry.path.to_ascii_lowercase().ends_with(".dll"))
+        .filter(|entry| is_dll(&entry.path))
         .collect();
     // SAFETY: no preconditions.
     if libraries.is_empty() || pid == 0 || pid == unsafe { GetCurrentProcessId() } {

@@ -10,6 +10,7 @@
 //! on_launch_app receives the already-read launch options string.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use tracing::{debug, info};
@@ -19,14 +20,19 @@ use vapor_forge_steam_protocol::app_id_from_game_id;
 // Runtime flag-driven mappings set for each process launch.
 // Writes happen on Steam main thread; reads on IPC threads.
 static RUNTIME_MAP: Mutex<Option<HashMap<AppId, AppId>>> = Mutex::new(None);
+/// Set once a launch adds a runtime mapping, so lookups before that skip the
+/// lock; GetAppID reaches them on every game IPC call.
+static RUNTIME_MAP_USED: AtomicBool = AtomicBool::new(false);
 
 /// Resolve the avatar AppId for a given real AppId.
 /// Returns None if no mapping is configured.
 pub fn get_avatar(app_id: AppId, static_map: &HashMap<AppId, AppId>) -> Option<AppId> {
     // 1. Runtime flag-driven map (per-launch).
-    if let Some(map) = RUNTIME_MAP.lock().unwrap().as_ref() {
-        if let Some(&avatar) = map.get(&app_id) {
-            return Some(avatar);
+    if RUNTIME_MAP_USED.load(Ordering::Acquire) {
+        if let Some(map) = RUNTIME_MAP.lock().unwrap().as_ref() {
+            if let Some(&avatar) = map.get(&app_id) {
+                return Some(avatar);
+            }
         }
     }
     // 2. Static map (config + lua).
@@ -124,6 +130,7 @@ pub fn on_launch_app(app_id: AppId, rules: &[AppAvatarRule], launch_opts: &str) 
             .unwrap()
             .get_or_insert_with(HashMap::new)
             .insert(app_id, rule.avatar);
+        RUNTIME_MAP_USED.store(true, Ordering::Release);
         info!(
             app = app_id.0,
             avatar = rule.avatar.0,
