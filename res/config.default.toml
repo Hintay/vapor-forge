@@ -9,8 +9,9 @@ log_level = "info"          # trace, debug, info, warn, error
 diagnostics = false         # write extra hook/module diagnostics to logs
 # Online pattern hotfixes, enabled by default against this project's own pattern
 # sources, so a Steam update can be answered by pushing a file rather than
-# shipping a build. {arch} picks the per-architecture file (x86, x86_64, or
-# win64 on Windows); ordinary and steamrt live inside it as variants, and an
+# shipping a build. {arch} picks the per-architecture file (x86, x86_64,
+# linux-arm64, macos-arm64, or win64 on Windows). The x86 file tags its
+# ubuntu12_32 shapes with `family`, so one file serves both families; an
 # optional {family} can split them instead.
 # A download is adopted only after it validates against the live module, so a
 # stale or bad file cannot break hooks. Set to "" to stop fetching; that leaves
