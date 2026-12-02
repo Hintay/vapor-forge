@@ -1,1 +1,4 @@
+# Embedded files (include_str!) are compared byte for byte, so every platform
+# checks text out with LF.
+* text=auto eol=lf
 res/build-commit export-subst
