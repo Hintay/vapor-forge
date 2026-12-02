@@ -17,6 +17,8 @@
         nextId: 10000,
         pending: [],
         seen: {},
+        bellStore: null,
+        bellEntries: {},
         renderPatched: false,
         jsxPatched: false,
         renderer: null,
@@ -375,6 +377,136 @@
         return found;
       }
 
+      // Entries kept in the desktop bell. The bell lists only server
+      // notifications, so each entry is added to Steam's server notification
+      // store as a General notification whose id carries BELL_PREFIX. The store
+      // forwards it to the tray like any server notification. Read and hidden
+      // ids with the prefix never reach the server, and an entry leaves the
+      // bell when its toast is acted on.
+      var BELL_PREFIX = 'vaporforge_';
+      var BELL_TYPE_GENERAL = 10;
+
+      function isBellId(id) {
+        return String(id).indexOf(BELL_PREFIX) === 0;
+      }
+
+      function findBellStore() {
+        var found = null;
+        bridge.eachExport(function(exp) {
+          if (exp && typeof exp === 'object' && Array.isArray(exp.m_rgNotificationRollups) &&
+              typeof exp.ProcessNotifications === 'function' &&
+              typeof exp.AddNotificationToRollups === 'function' &&
+              typeof exp.NotifyServerNotificationsRead === 'function' &&
+              typeof exp.NotifyServerNotificationsHidden === 'function') {
+            found = exp;
+            return true;
+          }
+          return false;
+        }, function(text) {
+          return bridge.hasAll(text, ['OnServerNotification', 'm_rgNotificationTray']);
+        });
+        return found;
+      }
+
+      function ensureBellStore() {
+        if (state.bellStore) return state.bellStore;
+        var store = findBellStore();
+        if (!store) return null;
+        var notifyRead = store.NotifyServerNotificationsRead;
+        var notifyHidden = store.NotifyServerNotificationsHidden;
+        var addToRollups = store.AddNotificationToRollups;
+        var process = store.ProcessNotifications;
+        function serverIds(ids) {
+          return (ids || []).filter(function(id) { return !isBellId(id); });
+        }
+        store.NotifyServerNotificationsRead = function(ids) {
+          var kept = serverIds(ids);
+          if (kept.length) return notifyRead.call(this, kept);
+        };
+        store.NotifyServerNotificationsHidden = function(ids) {
+          var kept = serverIds(ids);
+          if (kept.length) return notifyHidden.call(this, kept);
+        };
+        store.AddNotificationToRollups = function(rollups, item) {
+          var result = addToRollups.apply(this, arguments);
+          var entry = item && isBellId(item.notification_id) && bellEntryFor(item);
+          if (entry && Array.isArray(rollups)) {
+            var rollup = rollups.find(function(candidate) {
+              return candidate && candidate.item === item;
+            });
+            if (rollup) Object.assign(rollup, entry.toast, { vaporForge: true });
+          }
+          return result;
+        };
+        store.ProcessNotifications = function() {
+          mergeBellEntries(this);
+          return process.apply(this, arguments);
+        };
+        state.bellStore = store;
+        bridge.log('bell store ready');
+        return store;
+      }
+
+      // Server payloads replace the store's notification list, so the entries
+      // are merged in again before every rebuild.
+      function mergeBellEntries(store) {
+        var data = store.m_currentNotificationsData;
+        if (!data || !Array.isArray(data.notifications)) return;
+        data.notifications = data.notifications.filter(function(item) {
+          return !(item && isBellId(item.notification_id));
+        });
+        Object.keys(state.bellEntries).forEach(function(key) {
+          data.notifications.push(state.bellEntries[key].item);
+        });
+      }
+
+      function bellEntryFor(item) {
+        var keys = Object.keys(state.bellEntries);
+        for (var i = 0; i < keys.length; i++) {
+          if (state.bellEntries[keys[i]].item === item) return state.bellEntries[keys[i]];
+        }
+        return null;
+      }
+
+      function refreshBell() {
+        var store = ensureBellStore();
+        if (!store || !store.m_currentNotificationsData) return;
+        try {
+          store.ProcessNotifications();
+        } catch (error) {
+          bridge.log('bell refresh error: ' + error);
+        }
+      }
+
+      function putBellEntry(toast) {
+        var key = String(toast.bellKey);
+        var now = Math.floor(Date.now() / 1000);
+        // A new id for every entry: the store announces an id to the tray only
+        // the first time it sees it unread.
+        state.bellEntries[key] = {
+          toast: toast,
+          item: {
+            notification_id: BELL_PREFIX + key + '_' + toast.id,
+            notification_targets: 3,
+            notification_type: BELL_TYPE_GENERAL,
+            body_data: '{}',
+            read: false,
+            hidden: false,
+            timestamp: now,
+            // Viewed already: the toast is shown by Vapor Forge, not again by
+            // the store's server notification path.
+            viewed: now
+          }
+        };
+        refreshBell();
+      }
+
+      function removeBellEntry(key) {
+        if (!state.bellEntries[key]) return;
+        delete state.bellEntries[key];
+        refreshBell();
+      }
+
       function dismissTrayNotification(notification) {
         var store = state.store;
         if (!store || !notification ||
@@ -573,6 +705,7 @@
         }
         if (result === 'pending') return false;
         dismissTrayNotification(notification);
+        if (data && data.bellKey) removeBellEntry(data.bellKey);
         var navigation = state.navigation;
         if (navigation && typeof navigation.CloseSideMenus === 'function') {
           navigation.CloseSideMenus();
@@ -1667,12 +1800,17 @@
             // so this call keeps the sound in step with the native popup; the
             // tray entry follows after login.
             processNotification(toast, toastData, false, toast.playSound !== false, false);
-            state.trayPending.push({ toast: toast, toastData: toastData });
+            if (toast.bellKey) {
+              putBellEntry(toast);
+            } else {
+              state.trayPending.push({ toast: toast, toastData: toastData });
+            }
             bridge.log('toast shown natively id=' + id);
             continue;
           }
           if (flushedKey) state.seen[flushedKey] = true;
-          processNotification(toast, toastData, true, toast.playSound !== false, true);
+          processNotification(toast, toastData, true, toast.playSound !== false, !toast.bellKey);
+          if (toast.bellKey) putBellEntry(toast);
           bridge.log('toast delivered id=' + id);
         }
         return true;

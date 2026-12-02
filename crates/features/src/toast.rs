@@ -26,6 +26,9 @@ pub struct ToastRequest {
     message_key: String,
     /// Values substituted for `{name}` in the localized title and body.
     params: Vec<(String, String)>,
+    /// Also keep the toast in the desktop notification bell under this key; a
+    /// later toast with the same key replaces it.
+    bell_key: String,
     title: String,
     body: String,
     logo: ToastLogo,
@@ -80,6 +83,7 @@ impl ToastRequest {
             action,
             message_key: String::new(),
             params: Vec::new(),
+            bell_key: String::new(),
             title: if title.is_empty() {
                 DEFAULT_TITLE.to_owned()
             } else {
@@ -98,6 +102,11 @@ impl ToastRequest {
 
     fn with_param(mut self, name: &str, value: &str) -> Self {
         self.params.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    fn with_bell_key(mut self, key: &str) -> Self {
+        self.bell_key = key.to_owned();
         self
     }
 }
@@ -325,7 +334,8 @@ fn show_update_toast(
             action,
         )
         .with_message_key(message_key)
-        .with_param("version", version),
+        .with_param("version", version)
+        .with_bell_key("update"),
     );
 }
 
@@ -379,12 +389,13 @@ pub fn toast_script(toast: &ToastRequest) -> String {
         toast.duration_ms
     };
     format!(
-        "(function(){{try{{if(!window.VaporForgeToastBridge||!window.VaporForgeToastBridge.showToast){{return false;}}window.VaporForgeToastBridge.showToast({{id:{},kind:\"{}\",style:\"{}\",messageKey:\"{}\",params:{{{}}},title:\"{}\",body:\"{}\",logoMode:\"{}\",icon:\"{}\",duration:{},playSound:true,sound:{},eType:{},critical:{},action:{{kind:\"{}\",target:\"{}\"}}}});return true;}}catch(e){{try{{console.log('[VaporForgeToast] show error: '+e);}}catch(_){{}}}}}})();",
+        "(function(){{try{{if(!window.VaporForgeToastBridge||!window.VaporForgeToastBridge.showToast){{return false;}}window.VaporForgeToastBridge.showToast({{id:{},kind:\"{}\",style:\"{}\",messageKey:\"{}\",params:{{{}}},bellKey:\"{}\",title:\"{}\",body:\"{}\",logoMode:\"{}\",icon:\"{}\",duration:{},playSound:true,sound:{},eType:{},critical:{},action:{{kind:\"{}\",target:\"{}\"}}}});return true;}}catch(e){{try{{console.log('[VaporForgeToast] show error: '+e);}}catch(_){{}}}}}})();",
         toast.id,
         toast.kind.as_js_str(),
         toast.style.as_js_str(),
         js_escape(&toast.message_key),
         js_params(&toast.params),
+        js_escape(&toast.bell_key),
         js_escape(&toast.title),
         js_escape(&toast.body),
         toast.logo.as_js_mode(),
@@ -478,6 +489,7 @@ mod tests {
             action: ToastAction::Dismiss,
             message_key: String::new(),
             params: Vec::new(),
+            bell_key: String::new(),
             title: "t".to_owned(),
             body: "b".to_owned(),
             logo: ToastLogo::Default,
@@ -503,6 +515,7 @@ mod tests {
             action: ToastAction::Dismiss,
             message_key: String::new(),
             params: Vec::new(),
+            bell_key: String::new(),
             title: "t".to_owned(),
             body: "b".to_owned(),
             logo: ToastLogo::Hidden,
@@ -523,6 +536,7 @@ mod tests {
             action: ToastAction::OpenSteamUrl("steam://open/downloads".to_owned()),
             message_key: String::new(),
             params: Vec::new(),
+            bell_key: String::new(),
             title: "t".to_owned(),
             body: "b".to_owned(),
             logo: ToastLogo::Custom("https://example.invalid/icon.png".to_owned()),
@@ -546,11 +560,12 @@ mod tests {
             ToastAction::Dismiss,
         )
         .with_message_key("update_available")
-        .with_param("version", "v1.2\"3");
+        .with_param("version", "v1.2\"3")
+        .with_bell_key("update");
         let script = toast_script(&toast);
-        assert!(
-            script.contains("messageKey:\"update_available\",params:{\"version\":\"v1.2\\\"3\"}")
-        );
+        assert!(script.contains(
+            "messageKey:\"update_available\",params:{\"version\":\"v1.2\\\"3\"},bellKey:\"update\""
+        ));
     }
 
     #[test]
@@ -562,6 +577,7 @@ mod tests {
             action: ToastAction::OpenDeckyRoute("/decky/settings/plugins".to_owned()),
             message_key: String::new(),
             params: Vec::new(),
+            bell_key: String::new(),
             title: "t".to_owned(),
             body: "b".to_owned(),
             logo: ToastLogo::Default,
@@ -668,6 +684,7 @@ mod tests {
         assert!(script.contains("app.InitAfterLogin = function()"));
         assert!(script.contains("if (!beforeServices && !state.afterLoginReady) return false"));
         assert!(script.contains("state.trayPending.push({ toast: toast, toastData: toastData })"));
+        assert!(script.contains("if (toast.bellKey) putBellEntry(toast)"));
         assert!(
             script.contains("processNotification(held.toast, held.toastData, false, false, true)")
         );
@@ -675,7 +692,7 @@ mod tests {
             "processNotification(toast, toastData, false, toast.playSound !== false, false)"
         ));
         assert!(script.contains(
-            "processNotification(toast, toastData, true, toast.playSound !== false, true)"
+            "processNotification(toast, toastData, true, toast.playSound !== false, !toast.bellKey)"
         ));
         assert!(script.contains(
             "function processNotification(toast, toastData, showToast, playSound, withTray)"
