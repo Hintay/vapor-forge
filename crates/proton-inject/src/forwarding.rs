@@ -9,6 +9,7 @@ use crate::forwarding_state::{absolute_jump, relative_jump, valid_trampoline, Pe
 use crate::loader::{log, log_args};
 use crate::loader_fix::{read, read_into, write};
 use crate::maps::{self, MapEntry};
+use crate::pe_context::UnixScope;
 
 type GetProcAddressFn = unsafe extern "win64" fn(usize, usize) -> usize;
 
@@ -33,6 +34,7 @@ thread_local! {
     static QUERY: Cell<Option<Query>> = const { Cell::new(None) };
 }
 
+/// Start the observer thread. Must run in Unix context.
 pub fn start() {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
@@ -200,6 +202,15 @@ fn try_install() -> bool {
 }
 
 unsafe extern "win64" fn forwarding_guard(module: usize, name: usize) -> usize {
+    // SAFETY: the guard runs on the Wine PE thread that called GetProcAddress.
+    let mut scope = unsafe { UnixScope::enter() };
+    // SAFETY: the guard forwards its own arguments.
+    unsafe { forward(module, name, &mut scope) }
+}
+
+/// # Safety
+/// Must run inside `scope` with GetProcAddress's arguments.
+unsafe fn forward(module: usize, name: usize, scope: &mut UnixScope) -> usize {
     let Some(state) = FORWARDING.get() else {
         return 0;
     };
@@ -218,7 +229,7 @@ unsafe extern "win64" fn forwarding_guard(module: usize, name: usize) -> usize {
     // are validated before publishing the guard in the pointer slot.
     let function: GetProcAddressFn = unsafe { std::mem::transmute(address) };
     // SAFETY: forward the original query using the same Microsoft x64 ABI.
-    let result = unsafe { function(module, name) };
+    let result = scope.call_pe(|| unsafe { function(module, name) });
     QUERY.with(|active| active.set(previous));
     result
 }
@@ -236,11 +247,17 @@ mod tests {
         module ^ name
     }
 
+    /// Run the guard body on a plain test thread, which has no TEB.
+    unsafe fn guarded(module: usize, name: usize) -> usize {
+        // SAFETY: the caller supplies ordinary integer query arguments.
+        unsafe { forward(module, name, &mut UnixScope::detached()) }
+    }
+
     unsafe extern "win64" fn hooked(module: usize, name: usize) -> usize {
         HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
         if name == 7 {
             // SAFETY: the test supplies ordinary integer query arguments.
-            unsafe { forwarding_guard(module, name) }
+            unsafe { guarded(module, name) }
         } else {
             // SAFETY: the test original uses the matching ABI.
             unsafe { original(module, name) }
@@ -292,13 +309,13 @@ mod tests {
             .unwrap();
         // SAFETY: test addresses use the same ABI and remain live throughout.
         unsafe {
-            assert_eq!(forwarding_guard(0x1000, 5), 0x1005);
+            assert_eq!(guarded(0x1000, 5), 0x1005);
             assert!(!RECURSIVE.load(Ordering::Acquire));
             assert_eq!(HOOK_CALLS.load(Ordering::Relaxed), 1);
-            assert_eq!(forwarding_guard(0x1000, 7), 0x1007);
+            assert_eq!(guarded(0x1000, 7), 0x1007);
             assert!(RECURSIVE.load(Ordering::Acquire));
             assert_eq!(HOOK_CALLS.load(Ordering::Relaxed), 2);
-            assert_eq!(forwarding_guard(0x1000, 9), 0x1009);
+            assert_eq!(guarded(0x1000, 9), 0x1009);
             assert_eq!(HOOK_CALLS.load(Ordering::Relaxed), 2);
             assert_eq!(ORIGINAL_CALLS.load(Ordering::Relaxed), 3);
             assert!(QUERY.with(|active| active.get().is_none()));

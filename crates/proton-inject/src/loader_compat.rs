@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use crate::loader::{log, log_args};
 use crate::loader_fix::{read, write};
 use crate::loader_state::{shared_list_repairs, snapshot_heaps, ListNode, LoaderList};
+use crate::pe_context::UnixScope;
 
 const PEB_LDR: usize = 0x18;
 const PEB_PROCESS_HEAP: usize = 0x30;
@@ -132,7 +133,9 @@ unsafe extern "win64" fn create_heap_guard(
     // SAFETY: forwards the caller's heap creation arguments unchanged.
     let heap = unsafe { original(flags, base, reserve, commit, lock, parameters) };
     if heap != 0 {
-        refresh_current_heaps();
+        // SAFETY: the hook runs on the Wine PE thread that called RtlCreateHeap.
+        let mut scope = unsafe { UnixScope::enter() };
+        refresh_current_heaps(&mut scope);
     }
     heap
 }
@@ -144,14 +147,16 @@ unsafe extern "win64" fn destroy_heap_guard(heap: usize) -> usize {
     // SAFETY: forwards the caller's heap handle unchanged.
     let result = unsafe { original(heap) };
     if result == 0 {
-        refresh_current_heaps();
+        // SAFETY: the hook runs on the Wine PE thread that called RtlDestroyHeap.
+        let mut scope = unsafe { UnixScope::enter() };
+        refresh_current_heaps(&mut scope);
     }
     result
 }
 
-fn refresh_current_heaps() {
+fn refresh_current_heaps(scope: &mut UnixScope) {
     if let (Some(api), Some(peb)) = (API.get(), current_peb()) {
-        refresh_heaps(peb, api);
+        refresh_heaps(peb, api, scope);
     }
 }
 
@@ -183,7 +188,12 @@ unsafe extern "win64" fn lookup_guard(
     name: *mut crate::nt_types::UnicodeString,
     handle: *mut *mut core::ffi::c_void,
 ) -> i32 {
-    repair_current_peb();
+    {
+        // SAFETY: the guard runs on the Wine PE thread that called
+        // LdrGetDllHandleEx.
+        let mut scope = unsafe { UnixScope::enter() };
+        repair_current_peb(&mut scope);
+    }
     // SAFETY: installation publishes the matching trampoline before activating the guard.
     let original: LookupFn =
         unsafe { std::mem::transmute(LOOKUP_TRAMPOLINE.load(Ordering::Acquire)) };
@@ -191,19 +201,8 @@ unsafe extern "win64" fn lookup_guard(
     unsafe { original(flags, path, characteristics, name, handle) }
 }
 
-pub fn before_load() {
-    if crate::loader_fix::enabled() {
-        crate::forwarding::start();
-    }
-    repair_current_peb();
-}
-
-pub fn after_load() {
-    repair_current_peb();
-}
-
-/// Called only on PE threads entering loader APIs.
-pub(crate) fn repair_current_peb() {
+/// Called only on PE threads inside a Unix scope around loader APIs.
+pub(crate) fn repair_current_peb(scope: &mut UnixScope) {
     if !crate::loader_fix::enabled() {
         return;
     }
@@ -217,13 +216,13 @@ pub(crate) fn repair_current_peb() {
         Ok(_) => peb,
         Err(original) => original,
     };
-    let Some(_loader_lock) = LoaderLock::try_acquire(api) else {
+    let Some(mut loader_lock) = LoaderLock::try_acquire(api, scope) else {
         return;
     };
     if peb != original {
         repair_shared_loader(peb, original);
     }
-    refresh_heaps(peb, api);
+    refresh_heaps(peb, api, loader_lock.scope());
 }
 
 fn current_peb() -> Option<usize> {
@@ -238,25 +237,35 @@ fn current_peb() -> Option<usize> {
     read::<usize>(teb + 0x60).filter(|peb| *peb != 0)
 }
 
+/// Loader-lock acquisition that keeps the scope it was taken in, so the
+/// release also runs as PE code.
 struct LoaderLock<'a> {
     api: &'a NtdllApi,
+    scope: &'a mut UnixScope,
     cookie: usize,
 }
 
 impl<'a> LoaderLock<'a> {
-    fn try_acquire(api: &'a NtdllApi) -> Option<Self> {
+    fn try_acquire(api: &'a NtdllApi, scope: &'a mut UnixScope) -> Option<Self> {
         let mut disposition = 0u32;
         let mut cookie = 0usize;
         // SAFETY: both output pointers are writable for the matching NT API.
-        let status = unsafe { (api.lock_loader)(LDR_LOCK_TRY_ONLY, &mut disposition, &mut cookie) };
-        (status >= 0 && disposition == LDR_LOCK_ACQUIRED).then(|| Self { api, cookie })
+        let status = scope.call_pe(|| unsafe {
+            (api.lock_loader)(LDR_LOCK_TRY_ONLY, &mut disposition, &mut cookie)
+        });
+        (status >= 0 && disposition == LDR_LOCK_ACQUIRED).then(|| Self { api, scope, cookie })
+    }
+
+    fn scope(&mut self) -> &mut UnixScope {
+        self.scope
     }
 }
 
 impl Drop for LoaderLock<'_> {
     fn drop(&mut self) {
+        let (unlock, cookie) = (self.api.unlock_loader, self.cookie);
         // SAFETY: this thread owns the loader-lock acquisition represented by cookie.
-        unsafe { (self.api.unlock_loader)(0, self.cookie) };
+        self.scope.call_pe(|| unsafe { unlock(0, cookie) });
     }
 }
 
@@ -365,13 +374,16 @@ fn repair_shared_loader(peb: usize, original_peb: usize) -> bool {
     {
         return false;
     }
-    for repair in repairs {
-        if !write(repair.address, &repair.value) {
-            return false;
-        }
-    }
+    let written = repairs
+        .iter()
+        .take_while(|repair| write(repair.address, &repair.value))
+        .count();
     // Preserve the canonical head, including modules appended after the copy.
-    if !write(peb + PEB_LDR, &original) {
+    if written < repairs.len() || !write(peb + PEB_LDR, &original) {
+        // Put back the links already changed, so the copied list stays whole.
+        for repair in repairs[..written].iter().rev() {
+            write(repair.address, &repair.expected);
+        }
         return false;
     }
     log("loader compatibility: restored shared module lists to the process loader");
@@ -406,7 +418,7 @@ impl HeapTable {
     }
 }
 
-fn refresh_heaps(peb: usize, api: &NtdllApi) {
+fn refresh_heaps(peb: usize, api: &NtdllApi, scope: &mut UnixScope) {
     // The primary heap is assigned after early RtlCreateHeap initialization.
     if read::<usize>(peb + PEB_PROCESS_HEAP).is_none_or(|heap| heap == 0) {
         return;
@@ -418,7 +430,7 @@ fn refresh_heaps(peb: usize, api: &NtdllApi) {
     }
     loop {
         HEAP_DIRTY.store(false, Ordering::Release);
-        synchronize_heaps(OBSERVED_PEB.load(Ordering::Acquire), api);
+        synchronize_heaps(OBSERVED_PEB.load(Ordering::Acquire), api, scope);
         HEAP_BUSY.store(false, Ordering::Release);
         if !HEAP_DIRTY.load(Ordering::Acquire)
             || HEAP_BUSY
@@ -430,15 +442,16 @@ fn refresh_heaps(peb: usize, api: &NtdllApi) {
     }
 }
 
-fn synchronize_heaps(peb: usize, api: &NtdllApi) {
+fn synchronize_heaps(peb: usize, api: &NtdllApi, scope: &mut UnixScope) {
     let Some(heaps) = snapshot_heaps(|buffer| {
+        let length = buffer.len() as u32;
         let pointer = if buffer.is_empty() {
             core::ptr::null_mut()
         } else {
             buffer.as_mut_ptr()
         };
         // SAFETY: the query receives either a null size-query buffer or a complete array.
-        unsafe { (api.get_heaps)(buffer.len() as u32, pointer) }
+        scope.call_pe(|| unsafe { (api.get_heaps)(length, pointer) })
     }) else {
         return;
     };
@@ -447,10 +460,10 @@ fn synchronize_heaps(peb: usize, api: &NtdllApi) {
     let previous = unsafe { previous.as_ref() };
     let original = ORIGINAL_PEB.load(Ordering::Acquire);
     // SAFETY: this PE thread pairs the lock with the release below.
-    unsafe { (api.acquire_peb)() };
-    update_heap_tables(peb, original, api, previous, &heaps);
+    scope.call_pe(|| unsafe { (api.acquire_peb)() });
+    update_heap_tables(peb, original, api, previous, &heaps, scope);
     // SAFETY: this thread owns the acquisition above.
-    unsafe { (api.release_peb)() };
+    scope.call_pe(|| unsafe { (api.release_peb)() });
 }
 
 fn needs_heap_table(peb: usize, previous: Option<&HeapTable>) -> bool {
@@ -467,6 +480,7 @@ fn update_heap_tables(
     api: &NtdllApi,
     previous: Option<&'static HeapTable>,
     heaps: &[usize],
+    scope: &mut UnixScope,
 ) {
     if !needs_heap_table(peb, previous)
         && (original == peb || !needs_heap_table(original, previous))
@@ -476,7 +490,7 @@ fn update_heap_tables(
     let table = match previous.filter(|table| table.matches(heaps)) {
         Some(table) => table,
         None => {
-            let Some(table) = allocate_heap_table(api, heaps, previous) else {
+            let Some(table) = allocate_heap_table(api, heaps, previous, scope) else {
                 return;
             };
             HEAP_TABLE.store(
@@ -496,11 +510,13 @@ fn allocate_heap_table(
     api: &NtdllApi,
     heaps: &[usize],
     previous: Option<&'static HeapTable>,
+    scope: &mut UnixScope,
 ) -> Option<&'static HeapTable> {
     let mut pointer = 0usize;
     let mut size = std::mem::size_of_val(heaps);
     // SAFETY: the outputs are writable locals; the current process receives a new committed region.
-    let status = unsafe { (api.allocate)(usize::MAX, &mut pointer, 0, &mut size, 0x3000, 4) };
+    let status = scope
+        .call_pe(|| unsafe { (api.allocate)(usize::MAX, &mut pointer, 0, &mut size, 0x3000, 4) });
     if status < 0 || pointer == 0 || pointer % std::mem::align_of::<usize>() != 0 {
         return None;
     }
@@ -541,15 +557,18 @@ fn publish_heaps(peb: usize, table: &HeapTable) -> bool {
     if pointer == table.pointer && old_count == table.count && old_maximum == table.capacity {
         return true;
     }
-    if write(peb + PEB_NUMBER_OF_HEAPS, &table.count)
-        && write(peb + PEB_MAXIMUM_NUMBER_OF_HEAPS, &table.capacity)
-        && write(peb + PEB_PROCESS_HEAPS, &table.pointer)
-    {
-        return true;
+    // Lock-free readers index ProcessHeaps by NumberOfHeaps. Lower the count
+    // before switching arrays and raise it only after the new array and its
+    // capacity are visible, so no reader sees a count beyond its array.
+    if old_count > table.count && !write(peb + PEB_NUMBER_OF_HEAPS, &table.count) {
+        return false;
     }
-    let _ = write(peb + PEB_NUMBER_OF_HEAPS, &old_count);
-    let _ = write(peb + PEB_MAXIMUM_NUMBER_OF_HEAPS, &old_maximum);
-    false
+    if !write(peb + PEB_PROCESS_HEAPS, &table.pointer) {
+        let _ = write(peb + PEB_NUMBER_OF_HEAPS, &old_count);
+        return false;
+    }
+    write(peb + PEB_MAXIMUM_NUMBER_OF_HEAPS, &table.capacity)
+        && write(peb + PEB_NUMBER_OF_HEAPS, &table.count)
 }
 
 #[cfg(test)]
@@ -802,10 +821,11 @@ mod tests {
             acquire_peb: peb_lock,
             release_peb: peb_lock,
         };
-        assert!(LoaderLock::try_acquire(&api).is_none());
+        let mut scope = UnixScope::detached();
+        assert!(LoaderLock::try_acquire(&api, &mut scope).is_none());
         assert_eq!(UNLOCKS.load(Ordering::Relaxed), 0);
         DISPOSITION.store(LDR_LOCK_ACQUIRED as usize, Ordering::Relaxed);
-        let guard = LoaderLock::try_acquire(&api).unwrap();
+        let guard = LoaderLock::try_acquire(&api, &mut scope).unwrap();
         assert_eq!(UNLOCKS.load(Ordering::Relaxed), 0);
         drop(guard);
         assert_eq!(UNLOCKS.load(Ordering::Relaxed), 1);

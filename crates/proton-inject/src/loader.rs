@@ -79,6 +79,7 @@ pub fn install_trigger() -> bool {
 
     if crate::loader_fix::enabled() {
         crate::loader_compat::initialize(pe_base, &pe_bytes);
+        crate::forwarding::start();
         crate::suspend_guard::install(pe_base, &pe_bytes);
     }
 
@@ -114,7 +115,7 @@ pub fn on_ldr_load_dll(name: &[u16], base_address: *mut core::ffi::c_void, scope
     }
 
     // Runs on this PE thread, where the TEB is available.
-    crate::loader_compat::after_load();
+    crate::loader_compat::repair_current_peb(scope);
     crate::loader_fix::on_module_loaded();
 
     let trigger_seen = trigger::is_trigger_name(name);
@@ -229,13 +230,18 @@ unsafe extern "win64" fn hook_ldr_load_dll(
     // SAFETY: TRAMPOLINE is written by Detour::install with a valid
     // LdrLoadDll-compatible trampoline address before this hook is active.
     let orig: LdrLoadDllFn = unsafe { std::mem::transmute(tramp) };
-    crate::loader_compat::before_load();
+    // SAFETY: the detour runs on the Wine PE thread that called LdrLoadDll.
+    let mut scope = unsafe { UnixScope::enter() };
+    // Wrap hook work in catch_unwind: a panic would unwind through PE frames.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::loader_compat::repair_current_peb(&mut scope);
+    }));
     // SAFETY: The hook receives LdrLoadDll's original arguments and forwards
     // them unchanged to the original trampoline with the same ABI.
-    let status = unsafe { orig(search_path, dll_characteristics, dll_name, base_address) };
+    let status =
+        scope.call_pe(|| unsafe { orig(search_path, dll_characteristics, dll_name, base_address) });
 
     if status == STATUS_SUCCESS && !dll_name.is_null() {
-        // Wrap in catch_unwind: a panic here would unwind through PE frames.
         let base = if base_address.is_null() {
             std::ptr::null_mut()
         } else {
@@ -243,8 +249,6 @@ unsafe extern "win64" fn hook_ldr_load_dll(
             // when the caller supplied a non-null out pointer.
             unsafe { *base_address }
         };
-        // SAFETY: the detour runs on the Wine PE thread that called LdrLoadDll.
-        let mut scope = unsafe { UnixScope::enter() };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: dll_name is checked for null above. Wine provides a
             // valid UNICODE_STRING for the duration of the callback.

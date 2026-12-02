@@ -202,6 +202,16 @@ impl UnixScope {
         }
     }
 
+    /// An inactive scope for tests that run hook code on plain Linux threads,
+    /// where the gs base does not hold a TEB.
+    #[cfg(test)]
+    pub fn detached() -> Self {
+        Self {
+            active: false,
+            saved_mask: None,
+        }
+    }
+
     /// Run PE code inside the scope with the selector closed and the caller's
     /// signal mask restored.
     pub fn call_pe<R>(&mut self, call: impl FnOnce() -> R) -> R {
