@@ -5,7 +5,10 @@ use std::sync::OnceLock;
 
 use crate::loader::{log, log_args};
 use crate::loader_fix::{read, write};
-use crate::loader_state::{shared_list_repairs, snapshot_heaps, ListNode, LoaderList};
+use crate::loader_state::{
+    repair_is_noop, shared_list_repairs, snapshot_heaps, HeapArray, HeapEpoch, ListNode,
+    LoaderList, PebView,
+};
 use crate::pe_context::UnixScope;
 
 const PEB_LDR: usize = 0x18;
@@ -13,6 +16,9 @@ const PEB_PROCESS_HEAP: usize = 0x30;
 const PEB_NUMBER_OF_HEAPS: usize = 0xe8;
 const PEB_MAXIMUM_NUMBER_OF_HEAPS: usize = 0xec;
 const PEB_PROCESS_HEAPS: usize = 0xf0;
+const PEB_VIEW_WORDS: usize = (PEB_PROCESS_HEAPS - PEB_LDR) / 8 + 1;
+const TEB_SELF: usize = 0x30;
+const TEB_PEB: usize = 0x60;
 const LIST_OFFSETS: [usize; 3] = [0x10, 0x20, 0x30];
 const MAX_LIST_LEN: usize = 2048;
 const LDR_LOCK_TRY_ONLY: u32 = 2;
@@ -24,6 +30,7 @@ static HEAP_BUSY: AtomicBool = AtomicBool::new(false);
 static HEAP_DIRTY: AtomicBool = AtomicBool::new(false);
 static OBSERVED_PEB: AtomicUsize = AtomicUsize::new(0);
 static HEAP_TABLE: AtomicPtr<HeapTable> = AtomicPtr::new(core::ptr::null_mut());
+static HEAP_EPOCH: HeapEpoch = HeapEpoch::new();
 static CREATE_HEAP_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static DESTROY_HEAP_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static LOOKUP_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
@@ -93,30 +100,35 @@ pub fn initialize(base: usize, bytes: &[u8]) {
     };
     let _ = API.set(api);
     install_lookup_guard(lookup);
-    install_heap_guard(
+    let created = install_heap_guard(
         create,
         create_heap_guard as *const () as usize,
         &CREATE_HEAP_TRAMPOLINE,
     );
-    install_heap_guard(
+    let destroyed = install_heap_guard(
         destroy,
         destroy_heap_guard as *const () as usize,
         &DESTROY_HEAP_TRAMPOLINE,
     );
+    if created && destroyed {
+        HEAP_EPOCH.observe();
+    }
 }
 
-fn install_heap_guard(target: usize, hook: usize, trampoline: &AtomicUsize) {
+fn install_heap_guard(target: usize, hook: usize, trampoline: &AtomicUsize) -> bool {
     // SAFETY: initialization resolves the exported heap function and matching hook.
     let Some(prepared) = (unsafe { crate::detour::PreparedDetour::prepare(target, hook) }) else {
         log("loader compatibility: heap observation detour preparation failed");
-        return;
+        return false;
     };
     trampoline.store(prepared.trampoline(), Ordering::Release);
     // SAFETY: initialization is serialized before other PE threads execute the export.
     if unsafe { prepared.activate() }.is_none() {
         trampoline.store(0, Ordering::Release);
         log("loader compatibility: heap observation detour activation failed");
+        return false;
     }
+    true
 }
 
 unsafe extern "win64" fn create_heap_guard(
@@ -133,6 +145,7 @@ unsafe extern "win64" fn create_heap_guard(
     // SAFETY: forwards the caller's heap creation arguments unchanged.
     let heap = unsafe { original(flags, base, reserve, commit, lock, parameters) };
     if heap != 0 {
+        HEAP_EPOCH.changed();
         // SAFETY: the hook runs on the Wine PE thread that called RtlCreateHeap.
         let mut scope = unsafe { UnixScope::enter() };
         refresh_current_heaps(&mut scope);
@@ -147,6 +160,7 @@ unsafe extern "win64" fn destroy_heap_guard(heap: usize) -> usize {
     // SAFETY: forwards the caller's heap handle unchanged.
     let result = unsafe { original(heap) };
     if result == 0 {
+        HEAP_EPOCH.changed();
         // SAFETY: the hook runs on the Wine PE thread that called RtlDestroyHeap.
         let mut scope = unsafe { UnixScope::enter() };
         refresh_current_heaps(&mut scope);
@@ -188,7 +202,8 @@ unsafe extern "win64" fn lookup_guard(
     name: *mut crate::nt_types::UnicodeString,
     handle: *mut *mut core::ffi::c_void,
 ) -> i32 {
-    {
+    // Lookups on the original PEB are settled without leaving PE context.
+    if !original_peb_settled() {
         // SAFETY: the guard runs on the Wine PE thread that called
         // LdrGetDllHandleEx.
         let mut scope = unsafe { UnixScope::enter() };
@@ -208,6 +223,9 @@ pub(crate) fn repair_current_peb(scope: &mut UnixScope) {
     }
     let Some(api) = API.get() else { return };
     let Some(peb) = current_peb() else { return };
+    if repair_settled(peb) {
+        return;
+    }
     if read::<usize>(peb + PEB_LDR).is_none_or(|ldr| ldr == 0) {
         return;
     }
@@ -225,16 +243,82 @@ pub(crate) fn repair_current_peb(scope: &mut UnixScope) {
     refresh_heaps(peb, api, loader_lock.scope());
 }
 
+/// Reads the TEB directly, so it is safe in PE context.
 fn current_peb() -> Option<usize> {
     let teb: usize;
-    // SAFETY: the load callback runs on a Wine PE thread with a valid TEB.
+    // SAFETY: the callers run on Wine PE threads, where gs holds the TEB.
     unsafe {
-        core::arch::asm!("mov {}, gs:[0x30]", out(reg) teb, options(nostack, readonly, preserves_flags));
+        core::arch::asm!(
+            "mov {teb}, qword ptr gs:[{offset}]",
+            teb = out(reg) teb,
+            offset = const TEB_SELF,
+            options(nostack, readonly, preserves_flags)
+        );
     }
     if teb == 0 {
         return None;
     }
-    read::<usize>(teb + 0x60).filter(|peb| *peb != 0)
+    // SAFETY: the running thread's TEB stays mapped while the thread runs.
+    let peb = unsafe { std::ptr::read_volatile((teb + TEB_PEB) as *const usize) };
+    (peb != 0).then_some(peb)
+}
+
+/// Settles a lookup on the original PEB without syscalls.
+fn original_peb_settled() -> bool {
+    let original = ORIGINAL_PEB.load(Ordering::Acquire);
+    original != 0 && current_peb() == Some(original) && repair_settled(original)
+}
+
+/// Whether a repair of `peb` would change nothing. Only a copied PEB is read
+/// through process_vm_readv, so the original PEB needs no Unix scope.
+fn repair_settled(peb: usize) -> bool {
+    let original = ORIGINAL_PEB.load(Ordering::Acquire);
+    if original == 0 {
+        return false;
+    }
+    // SAFETY: the first repair records Wine's own PEB from the LdrLoadDll
+    // hook during process start, before game code can replace a thread's
+    // PEB. Wine keeps that PEB mapped for the life of the process.
+    let original_view =
+        peb_view(|offset| unsafe { std::ptr::read_volatile((original + offset) as *const usize) });
+    let current = if peb == original {
+        original_view
+    } else {
+        // Game-owned copies may be unmapped, so the copy is read checked.
+        let Some(words) = read::<[usize; PEB_VIEW_WORDS]>(peb + PEB_LDR) else {
+            return false;
+        };
+        peb_view(|offset| words[(offset - PEB_LDR) / 8])
+    };
+    let table = HEAP_TABLE.load(Ordering::Acquire);
+    // SAFETY: table descriptors are immutable and retained after publication.
+    let table = unsafe { table.as_ref() };
+    let current_table = table
+        .filter(|_| HEAP_EPOCH.is_current())
+        .map(|table| HeapArray {
+            pointer: table.pointer,
+            count: table.count,
+            capacity: table.capacity,
+        });
+    repair_is_noop(
+        &current,
+        (peb != original).then_some(&original_view),
+        current_table,
+        |pointer| table.is_some_and(|table| table.owns(pointer)),
+    )
+}
+
+/// Collects the repair inputs from 8-byte words addressed by PEB offset.
+fn peb_view(word: impl Fn(usize) -> usize) -> PebView {
+    // NumberOfHeaps and MaximumNumberOfHeaps share one little-endian word.
+    let counts = word(PEB_NUMBER_OF_HEAPS);
+    PebView {
+        ldr: word(PEB_LDR),
+        process_heap: word(PEB_PROCESS_HEAP),
+        heaps: word(PEB_PROCESS_HEAPS),
+        heap_count: counts as u32,
+        heap_capacity: (counts >> 32) as u32,
+    }
 }
 
 /// Loader-lock acquisition that keeps the scope it was taken in, so the
@@ -443,6 +527,7 @@ fn refresh_heaps(peb: usize, api: &NtdllApi, scope: &mut UnixScope) {
 }
 
 fn synchronize_heaps(peb: usize, api: &NtdllApi, scope: &mut UnixScope) {
+    let epoch = HEAP_EPOCH.begin();
     let Some(heaps) = snapshot_heaps(|buffer| {
         let length = buffer.len() as u32;
         let pointer = if buffer.is_empty() {
@@ -464,6 +549,10 @@ fn synchronize_heaps(peb: usize, api: &NtdllApi, scope: &mut UnixScope) {
     update_heap_tables(peb, original, api, previous, &heaps, scope);
     // SAFETY: this thread owns the acquisition above.
     scope.call_pe(|| unsafe { (api.release_peb)() });
+    // SAFETY: table descriptors are immutable and retained after publication.
+    if unsafe { HEAP_TABLE.load(Ordering::Acquire).as_ref() }.is_some_and(|t| t.matches(&heaps)) {
+        HEAP_EPOCH.synced(epoch);
+    }
 }
 
 fn needs_heap_table(peb: usize, previous: Option<&HeapTable>) -> bool {
@@ -691,6 +780,29 @@ mod tests {
             read::<usize>(copied_peb.as_ptr() as usize + PEB_LDR),
             Some(original)
         );
+    }
+
+    #[test]
+    fn reads_repair_inputs_from_peb_offsets() {
+        let mut peb = [0usize; 32];
+        peb[PEB_LDR / 8] = 0x1000;
+        peb[PEB_PROCESS_HEAP / 8] = 0x2000;
+        peb[PEB_PROCESS_HEAPS / 8] = 0x3000;
+        peb[PEB_NUMBER_OF_HEAPS / 8] = (512usize << 32) | 4;
+        std::hint::black_box(&peb);
+        let words = read::<[usize; PEB_VIEW_WORDS]>(peb.as_ptr() as usize + PEB_LDR).unwrap();
+        let view = peb_view(|offset| words[(offset - PEB_LDR) / 8]);
+        assert_eq!(
+            view,
+            PebView {
+                ldr: 0x1000,
+                process_heap: 0x2000,
+                heaps: 0x3000,
+                heap_count: 4,
+                heap_capacity: 512,
+            }
+        );
+        assert_eq!(peb_view(|offset| peb[offset / 8]), view);
     }
 
     #[test]

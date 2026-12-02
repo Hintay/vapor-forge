@@ -1,5 +1,7 @@
 // Validation of shared x64 loader-list heads without private module layouts.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ListNode {
     pub address: usize,
@@ -131,6 +133,98 @@ pub(crate) fn snapshot_heaps(mut query: impl FnMut(&mut [usize]) -> u32) -> Opti
     }
     heaps.truncate(count as usize);
     Some(heaps.into_boxed_slice())
+}
+
+/// PEB fields that decide whether a repair has any work.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PebView {
+    pub ldr: usize,
+    pub process_heap: usize,
+    pub heaps: usize,
+    pub heap_count: u32,
+    pub heap_capacity: u32,
+}
+
+/// A published heap array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeapArray {
+    pub pointer: usize,
+    pub count: u32,
+    pub capacity: u32,
+}
+
+/// Whether repairing `current` would leave every field unchanged. `original`
+/// is the original PEB when the thread runs on a copy. `current_table` is the
+/// published array only while it still matches the process heap set, and
+/// `owned` tells helper arrays from foreign ones.
+pub(crate) fn repair_is_noop(
+    current: &PebView,
+    original: Option<&PebView>,
+    current_table: Option<HeapArray>,
+    owned: impl Fn(usize) -> bool,
+) -> bool {
+    if current.ldr == 0 {
+        return true;
+    }
+    if original.is_some_and(|original| original.ldr != 0 && original.ldr != current.ldr) {
+        return false;
+    }
+    if current.process_heap == 0 {
+        return true;
+    }
+    let settled = |view: &PebView| {
+        current_table.is_some_and(|table| {
+            view.heaps == table.pointer
+                && view.heap_count == table.count
+                && view.heap_capacity == table.capacity
+        }) || (view.heaps != 0 && !owned(view.heaps))
+    };
+    settled(current) && original.is_none_or(settled)
+}
+
+/// Tracks whether the published heap array still matches the process heap
+/// set, given that heap guards report every creation and destruction.
+pub(crate) struct HeapEpoch {
+    observed: AtomicBool,
+    changes: AtomicUsize,
+    synced: AtomicUsize,
+}
+
+impl HeapEpoch {
+    pub const fn new() -> Self {
+        Self {
+            observed: AtomicBool::new(false),
+            changes: AtomicUsize::new(0),
+            synced: AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    /// Both heap guards are active; earlier snapshots are discarded.
+    pub fn observe(&self) {
+        self.changes.fetch_add(1, Ordering::AcqRel);
+        self.observed.store(true, Ordering::Release);
+    }
+
+    /// A heap was created or destroyed.
+    pub fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Read before taking a heap snapshot; pass to `synced` once the
+    /// published array matches that snapshot.
+    pub fn begin(&self) -> usize {
+        self.changes.load(Ordering::Acquire)
+    }
+
+    pub fn synced(&self, epoch: usize) {
+        self.synced.store(epoch, Ordering::Release);
+    }
+
+    /// No heap was created or destroyed since the last matching snapshot.
+    pub fn is_current(&self) -> bool {
+        self.observed.load(Ordering::Acquire)
+            && self.synced.load(Ordering::Acquire) == self.changes.load(Ordering::Acquire)
+    }
 }
 
 fn add_repair(repairs: &mut Vec<PointerWrite>, address: usize, expected: usize, value: usize) {
@@ -354,6 +448,132 @@ mod tests {
             2
         })
         .is_none());
+    }
+
+    const TABLE: HeapArray = HeapArray {
+        pointer: 0x9000,
+        count: 4,
+        capacity: 512,
+    };
+
+    fn published() -> PebView {
+        PebView {
+            ldr: 0x1000,
+            process_heap: 0x5000,
+            heaps: TABLE.pointer,
+            heap_count: TABLE.count,
+            heap_capacity: TABLE.capacity,
+        }
+    }
+
+    fn owned(pointer: usize) -> bool {
+        pointer == TABLE.pointer || pointer == 0x8000
+    }
+
+    #[test]
+    fn settles_a_published_original_peb() {
+        assert!(repair_is_noop(&published(), None, Some(TABLE), owned));
+    }
+
+    #[test]
+    fn repairs_after_a_heap_change_or_stale_publication() {
+        let view = published();
+        assert!(!repair_is_noop(&view, None, None, owned));
+        for stale in [
+            PebView { heaps: 0, ..view },
+            PebView {
+                heaps: 0x8000,
+                ..view
+            },
+            PebView {
+                heap_count: 3,
+                ..view
+            },
+            PebView {
+                heap_capacity: 256,
+                ..view
+            },
+        ] {
+            assert!(!repair_is_noop(&stale, None, Some(TABLE), owned));
+        }
+    }
+
+    #[test]
+    fn leaves_foreign_heap_arrays_and_early_pebs_alone() {
+        let foreign = PebView {
+            heaps: 0x7000,
+            ..published()
+        };
+        assert!(repair_is_noop(&foreign, None, None, owned));
+        let early = PebView {
+            process_heap: 0,
+            heaps: 0,
+            ..published()
+        };
+        assert!(repair_is_noop(&early, None, None, owned));
+        let unloaded = PebView {
+            ldr: 0,
+            heaps: 0,
+            ..published()
+        };
+        assert!(repair_is_noop(&unloaded, None, None, owned));
+    }
+
+    #[test]
+    fn repairs_a_copied_peb_with_its_own_loader_data() {
+        let original = published();
+        let copy = PebView {
+            ldr: 0x2000,
+            ..original
+        };
+        assert!(!repair_is_noop(&copy, Some(&original), Some(TABLE), owned));
+        assert!(repair_is_noop(
+            &original,
+            Some(&original),
+            Some(TABLE),
+            owned
+        ));
+        let without_loader = PebView { ldr: 0, ..original };
+        assert!(repair_is_noop(
+            &copy,
+            Some(&without_loader),
+            Some(TABLE),
+            owned
+        ));
+    }
+
+    #[test]
+    fn repairs_when_either_peb_holds_an_old_array() {
+        let original = published();
+        let copy = PebView {
+            heaps: 0x8000,
+            ..original
+        };
+        assert!(!repair_is_noop(&copy, Some(&original), Some(TABLE), owned));
+        assert!(!repair_is_noop(&original, Some(&copy), Some(TABLE), owned));
+    }
+
+    #[test]
+    fn heap_epoch_requires_guards_and_a_snapshot_after_each_change() {
+        let epoch = HeapEpoch::new();
+        let early = epoch.begin();
+        epoch.synced(early);
+        assert!(!epoch.is_current());
+        epoch.observe();
+        assert!(!epoch.is_current());
+        let snapshot = epoch.begin();
+        epoch.synced(snapshot);
+        assert!(epoch.is_current());
+        epoch.changed();
+        assert!(!epoch.is_current());
+        // A change during the snapshot keeps the table stale.
+        let racing = epoch.begin();
+        epoch.changed();
+        epoch.synced(racing);
+        assert!(!epoch.is_current());
+        let snapshot = epoch.begin();
+        epoch.synced(snapshot);
+        assert!(epoch.is_current());
     }
 
     #[test]
