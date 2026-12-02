@@ -523,9 +523,7 @@ fn walk_x86(
 ) {
     let mut decoder = Decoder::with_ip(bits, bytes, start, DecoderOptions::NONE);
     let mut instruction = Instruction::default();
-    let mut factory = InstructionInfoFactory::new();
-    let mut pic = PicRegisters::default();
-    let mut flow = Flow::new();
+    let mut pic = PicTracker::new();
     for _ in 0..max_instructions {
         if !decoder.can_decode() {
             break;
@@ -536,7 +534,7 @@ fn walk_x86(
         }
         let site = instruction.ip();
         if bits == 32 {
-            flow.arrive(site, &mut pic.state);
+            pic.arrive(site);
         }
         let event = if instruction.mnemonic() == Mnemonic::Ret {
             Some(Event::Return { site })
@@ -549,9 +547,8 @@ fn walk_x86(
                     target: instruction.ip_rel_memory_address(),
                 })
             } else {
-                gpr32_index(instruction.memory_base())
+                pic.value(instruction.memory_base())
                     .filter(|_| instruction.memory_index() == Register::None)
-                    .and_then(|base| pic.state.values[base])
                     .map(|value| Event::Load {
                         site,
                         target: u64::from(value.wrapping_add(instruction.memory_displacement32())),
@@ -576,19 +573,56 @@ fn walk_x86(
             }
         }
         if bits == 32 {
-            track_pic(image, &instruction, &mut factory, &mut pic);
-            match instruction.flow_control() {
-                FlowControl::ConditionalBranch => {
-                    flow.branch(site, instruction.near_branch_target(), &pic.state);
-                }
-                FlowControl::UnconditionalBranch => {
-                    flow.branch(site, instruction.near_branch_target(), &pic.state);
-                    flow.stop();
-                }
-                FlowControl::IndirectBranch => flow.indirect(&pic.state),
-                FlowControl::Return | FlowControl::Interrupt => flow.stop(),
-                _ => {}
+            pic.step(image, &instruction);
+        }
+    }
+}
+
+/// The i686 registers and frame slots holding a PIC base, followed through
+/// a function's instructions in address order.
+pub(super) struct PicTracker {
+    registers: PicRegisters,
+    flow: Flow<PicState>,
+    factory: InstructionInfoFactory,
+}
+
+impl PicTracker {
+    pub(super) fn new() -> Self {
+        Self {
+            registers: PicRegisters::default(),
+            flow: Flow::new(),
+            factory: InstructionInfoFactory::new(),
+        }
+    }
+
+    /// Take the state the branches to `site` carried.
+    pub(super) fn arrive(&mut self, site: u64) {
+        self.flow.arrive(site, &mut self.registers.state);
+    }
+
+    /// The address a 32-bit general register holds, when known.
+    pub(super) fn value(&self, register: Register) -> Option<u32> {
+        gpr32_index(register).and_then(|index| self.registers.state.values[index])
+    }
+
+    /// Follow `instruction`, which ran after [`Self::arrive`] at its address.
+    pub(super) fn step(&mut self, image: &Image<'_>, instruction: &Instruction) {
+        track_pic(image, instruction, &mut self.factory, &mut self.registers);
+        let state = &self.registers.state;
+        let site = instruction.ip();
+        match instruction.flow_control() {
+            FlowControl::ConditionalBranch => {
+                self.flow
+                    .branch(site, instruction.near_branch_target(), state);
             }
+            FlowControl::UnconditionalBranch => {
+                self.flow
+                    .branch(site, instruction.near_branch_target(), state);
+                self.flow.stop();
+            }
+            FlowControl::IndirectBranch => self.flow.indirect(state),
+            FlowControl::Return | FlowControl::Interrupt => self.flow.stop(),
+            _ => {}
         }
     }
 }

@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 #[cfg(target_arch = "x86")]
 mod regparm;
 
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_steam_native_abi::steamui::CSteamApp;
@@ -20,7 +20,6 @@ use crate::hook_report::{log_drift_summary, log_hook_details, store_results, Hoo
 use crate::pattern_resolver::CodeRegion;
 use vapor_forge_hook_engine::original::detour_or_return;
 use vapor_forge_hook_engine::plan::{validate_hook_target, AddressRange, HookTargetInput};
-use vapor_forge_patterns::Pattern;
 
 pub(crate) use super::library::queue_metadata_refreshes;
 pub(crate) use super::library::reset_account_state;
@@ -34,7 +33,6 @@ type RunFrameFn = unsafe extern "C" fn(*mut c_void);
 type FillInAppOverviewFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
 type IsVisibleInGamesListFn = unsafe extern "C" fn(*mut c_void) -> bool;
 type BuildCompleteChangeFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
-const MAX_REPEATED_FIELD_CANDIDATES: usize = 256;
 
 static mut REPEATED_FIELD_ADD: Option<RepeatedFieldAddFn> = None;
 /// Capacity growth before the removed IDs are appended.
@@ -539,138 +537,36 @@ pub(crate) fn resolve_repeated_field_add_address(
     steamui_code: &CodeRegion,
     registry: &vapor_forge_patterns::registry::PatternRegistry,
 ) -> Option<usize> {
-    let entry = registry.get("google::protobuf::RepeatedField<uint32>::Add")?;
-    #[cfg(target_pointer_width = "64")]
-    let addr = {
-        let mut match_count = 0usize;
-        let mut resolved = None;
-        for variant in entry.variants() {
-            let pattern = match Pattern::parse(variant.pattern()) {
-                Ok(pattern) => pattern,
-                Err(error) => {
-                    error!(%error, "steamui: invalid RepeatedField<uint32>::Add pattern");
-                    return None;
-                }
-            };
-            let matches =
-                match pattern.find_all_bounded(steamui_code.bytes, MAX_REPEATED_FIELD_CANDIDATES) {
-                    Ok(matches) => matches,
-                    Err(error) => {
-                        error!(%error, "steamui: RepeatedField<uint32>::Add pattern is too broad");
-                        return None;
-                    }
-                };
-            match_count += matches.len();
-            if let Some(offset) = matches.into_iter().find(|&offset| {
-                is_repeated_field_u32_add_abi(steamui_code, steamui_code.base + offset)
-            }) {
-                resolved = Some(steamui_code.base + offset);
-                break;
-            }
-        }
-        let addr = resolved.or_else(|| {
-            error!(
-                match_count,
-                "steamui: no ABI-compatible RepeatedField<uint32>::Add candidate"
-            );
-            None
-        })?;
-        info!(
-            match_count,
-            addr = format_args!("{:#x}", addr),
-            "steamui: selected ABI-compatible RepeatedField<uint32>::Add"
-        );
-        addr
-    };
-
-    #[cfg(target_pointer_width = "32")]
-    let addr = crate::pattern_resolver::resolve_pattern_entry(
+    resolve_repeated_field(
         steamui_code,
+        registry,
         "google::protobuf::RepeatedField<uint32>::Add",
-        &entry,
-    )?;
-
-    if !crate::pattern_resolver::validate_resolved_pattern(
-        "steamui",
-        steamui_code,
-        "google::protobuf::RepeatedField<uint32>::Add",
-        addr,
-    ) {
-        return None;
-    }
-
-    Some(addr)
+    )
 }
 
-/// Every 4-byte RepeatedField instantiation shares the Reserve body, so the
-/// first candidate that passes semantic validation is used.
+/// Every 4-byte RepeatedField instantiation shares the Reserve body; the
+/// target recipe takes the lowest copy.
 pub(crate) fn resolve_repeated_field_reserve_address(
     steamui_code: &CodeRegion,
     registry: &vapor_forge_patterns::registry::PatternRegistry,
 ) -> Option<usize> {
-    const NAME: &str = "google::protobuf::RepeatedField<uint32>::Reserve";
-    let Some(entry) = registry.get(NAME) else {
-        error!("steamui: RepeatedField<uint32>::Reserve pattern not in registry");
-        return None;
-    };
-    // arm64 patterns follow to the function entry, where the validator picks
-    // among the template's equivalent copies.
-    #[cfg(target_arch = "aarch64")]
-    {
-        let address = crate::pattern_resolver::resolve_pattern_entry(steamui_code, NAME, &entry)?;
-        crate::pattern_resolver::validate_resolved_pattern("steamui", steamui_code, NAME, address)
-            .then_some(address)
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        for variant in entry.variants() {
-            let pattern = match Pattern::parse(variant.pattern()) {
-                Ok(pattern) => pattern,
-                Err(error) => {
-                    error!(%error, "steamui: invalid RepeatedField<uint32>::Reserve pattern");
-                    return None;
-                }
-            };
-            let matches = match pattern
-                .find_all_bounded(steamui_code.bytes, MAX_REPEATED_FIELD_CANDIDATES)
-            {
-                Ok(matches) => matches,
-                Err(error) => {
-                    error!(%error, "steamui: RepeatedField<uint32>::Reserve pattern is too broad");
-                    return None;
-                }
-            };
-            let valid = matches
-                .into_iter()
-                .map(|offset| steamui_code.base + offset)
-                .find(|&addr| {
-                    crate::pattern_resolver::validate_resolved_pattern(
-                        "steamui",
-                        steamui_code,
-                        NAME,
-                        addr,
-                    )
-                });
-            if valid.is_some() {
-                return valid;
-            }
-        }
-        error!("steamui: no valid RepeatedField<uint32>::Reserve candidate");
-        None
-    }
+    resolve_repeated_field(
+        steamui_code,
+        registry,
+        "google::protobuf::RepeatedField<uint32>::Reserve",
+    )
 }
 
-#[cfg(target_pointer_width = "64")]
-fn is_repeated_field_u32_add_abi(code: &CodeRegion, addr: usize) -> bool {
-    let Some(offset) = addr.checked_sub(code.base) else {
-        return false;
-    };
-    let Some(bytes) = code.bytes.get(offset..offset.saturating_add(0x90)) else {
-        return false;
-    };
-
-    bytes.windows(4).any(|w| w == [0x8b, 0x13, 0x41, 0x89])
-        && bytes.windows(4).any(|w| w == [0x41, 0x89, 0x14, 0x80])
+/// A RepeatedField helper Vapor Forge calls, located by its hotfix pattern or
+/// recipe and checked by its semantic validator.
+fn resolve_repeated_field(
+    steamui_code: &CodeRegion,
+    registry: &vapor_forge_patterns::registry::PatternRegistry,
+    name: &str,
+) -> Option<usize> {
+    let address = crate::pattern_resolver::resolve_target(registry, steamui_code, "steamui", name)?;
+    crate::pattern_resolver::validate_resolved_pattern("steamui", steamui_code, name, address)
+        .then_some(address)
 }
 
 /// Resolve the steamui code region from dyld.

@@ -30,6 +30,7 @@ use crate::macho::{is_macho, MachCpu, MachOImage};
 use crate::msvc_vtable::{PeImage, RttiVtable};
 
 mod code;
+mod equivalence;
 mod functions;
 mod ipc;
 mod mapped;
@@ -292,6 +293,19 @@ impl<'a> Image<'a> {
         data: &[(u64, &'a [u8])],
         starts: &[u64],
     ) -> Self {
+        Self::for_tests(Arch::X86_64, code, address, data, starts)
+    }
+
+    /// An `arch` image of `code` and read-only `data` segments, whose
+    /// functions start at `starts`.
+    #[cfg(test)]
+    pub(crate) fn for_tests(
+        arch: Arch,
+        code: &'a [u8],
+        address: u64,
+        data: &[(u64, &'a [u8])],
+        starts: &[u64],
+    ) -> Self {
         let code = Segment {
             address,
             bytes: code,
@@ -312,7 +326,7 @@ impl<'a> Image<'a> {
             .collect();
         Self::new(
             Format::Elf,
-            Arch::X86_64,
+            arch,
             segments,
             code,
             Functions::Starts(FunctionStarts::from(offsets)),

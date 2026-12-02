@@ -17,7 +17,7 @@ use crate::cnet_packet::{self, PacketApi, PacketFields};
 use crate::depot_key_loader::KeyBufferCalls;
 use crate::image::{Image, Interface};
 use crate::msvc_vtable::{PeImage, RttiVtable};
-use crate::recipe::{self, Locate, Table, Vocabulary};
+use crate::recipe::{self, Locate, Pick, Table, Vocabulary};
 use crate::registry::{PatternArchitecture, PatternRegistry};
 use crate::scan::{self, PatternRef};
 use crate::work_item_site::{self, WorkItemSite};
@@ -581,6 +581,42 @@ impl<'a> Analysis<'a> {
             table: Ok(table),
             functions,
         }
+    }
+
+    /// For each target of `module` whose recipe picks the lowest of
+    /// interchangeable copies: the number of copies, each code-equivalent to
+    /// the located one, or the first that is not. An offline check; the
+    /// runtime takes the lowest copy as it is.
+    pub fn check_copies(&self, module: &str) -> Vec<(String, Result<usize, String>)> {
+        let picks_lowest = |table: Table| {
+            table.entries().iter().any(|entry| {
+                entry.module == module
+                    && matches!(&entry.locate, Locate::Recipe(recipe) if recipe.pick == Pick::Lowest)
+            })
+        };
+        if !Table::embedded(PatternArchitecture::Win64, &VOCABULARY).is_ok_and(picks_lowest) {
+            return Vec::new();
+        }
+        let located = self.locate_module(module, &Overrides::new());
+        let Ok(table) = &located.table else {
+            return Vec::new();
+        };
+        let resolved = |name: &str| resolved(&located.functions, name).map(u64::from);
+        table
+            .entries()
+            .iter()
+            .filter(|entry| entry.module == module)
+            .filter_map(|entry| match &entry.locate {
+                Locate::Recipe(recipe) if recipe.pick == Pick::Lowest => {
+                    let chosen = resolved(&entry.name).ok()?;
+                    Some((
+                        entry.name.clone(),
+                        recipe::check_copies(self, recipe, chosen, &resolved),
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// What a located function must satisfy beyond its own check.

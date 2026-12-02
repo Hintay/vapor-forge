@@ -8,6 +8,11 @@
 # every located address must pass that validator however it was found. A
 # hotfix `pattern` may replace a recipe's address.
 #
+# `pick = "lowest"` takes the lowest of several candidates, for helpers Vapor
+# Forge calls but never hooks whose template the build instantiates more than
+# once. The scanners check that every candidate is code-equivalent to the one
+# taken.
+#
 # follow modes, the same on every architecture:
 #   "none": the match is the function entry
 #   "branch": the match is a direct branch or call (E8/E9 rel32 on x86, B/BL
@@ -123,12 +128,10 @@ locate = { string_ref = "IsVisibleInGamesList" }
 locate = { string_ref = "BuildCompleteAppOverviewChange" }
 
 [steamui."google::protobuf::RepeatedField<uint32>::Add"]
-follow = "none"
-pattern = "41 54 55 48 89 FD 53 48 89 F3 48 83 EC 30 8B 47 04 39 07 7C ? 4C 8D 64 24 10 B9 F7 04 00 00 BE 03 00 00 00 48 8D 15 ? ? ? ? 4C 89 E7 E8 ? ? ? ? 48 8D 35 ? ? ? ? 4C 89 E7 E8 ? ? ? ? 48 89 C6 48 8D 7C 24 0F E8 ? ? ? ? 4C 89 E7 E8 ? ? ? ? 48 89 EF E8 ? ? ? ? 49 89 C0 48 63 45 00 8D 50 01 89 55 00 8B 13 41 89 14 80"
+locate = { string_ref = "CHECK failed: (current_size_) < (total_size_): ", predicate = "validated", pick = "lowest" }
 
 [steamui."google::protobuf::RepeatedField<uint32>::Reserve"]
-follow = "none"
-pattern = "8B 47 04 39 F0 0F 8D ? ? ? ? 41 57 41 56 41 55 45 31 ED 41 54 41 89 F4 55 48 89 FD 53 48 83 EC 48 85 C0 7E ? E8 ? ? ? ? 49 89 C5 48 89 EF E8 ? ? ? ? 8B 7D 04 44 89 E6 48 89 C3 E8 ? ? ? ? 4C 63 F8 48 B8 FD FF FF FF FF FF FF 3F"
+locate = { callee_of = "CSteamUIAppController::BuildCompleteAppOverviewChange", depth = 2, predicate = "validated", pick = "lowest" }
 
 [steamui."CSteamUIAppController::GetAppByID"]
 locate = { string_ref = "CSteamUIAppController::GetAppByID", predicate = "validated" }

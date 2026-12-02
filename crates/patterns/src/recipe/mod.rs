@@ -12,7 +12,7 @@ mod eval;
 mod tests;
 
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
-pub use eval::{evaluate, Host};
+pub use eval::{candidates, check_copies, evaluate, Host};
 pub use syntax::{Filter, Implementation, Locate, Map, Operand, Pick, Recipe, Source, StringRef};
 
 use crate::registry::{embedded_recipes, PatternArchitecture};

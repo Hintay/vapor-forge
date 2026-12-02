@@ -12,6 +12,11 @@
 # every located address must pass that validator however it was found. A
 # hotfix `pattern` may replace a recipe's address.
 #
+# `pick = "lowest"` takes the lowest of several candidates, for helpers Vapor
+# Forge calls but never hooks whose template the build instantiates more than
+# once. The scanners check that every candidate is code-equivalent to the one
+# taken.
+#
 # follow modes, the same on every architecture:
 #   "none": the match is the function entry
 #   "branch": the match is a direct branch or call (E8/E9 rel32 on x86, B/BL
@@ -125,5 +130,4 @@ locate = { string_ref = "CUpdateManager::MarkAppChange", predicate = "validated"
 locate = { callee_of = { string_ref = "Corrupt data in buffer for package %u, CLN %u," }, predicate = "validated" }
 
 [steamui."google::protobuf::RepeatedField<uint32>::Reserve"]
-follow = "branch"
-pattern = "? ? ? 94/FC 20 13 40 F9 E2 37 40 F9 1B 78 22 B8 ? ? ? 14/FC 9F 20 00 71 00/1F ? ? 54 09/1F ? ? 54"
+locate = { callee_of = "CSteamUIAppController::BuildCompleteAppOverviewChange", depth = 2, predicate = "validated", pick = "lowest" }

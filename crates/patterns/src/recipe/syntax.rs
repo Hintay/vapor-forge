@@ -28,7 +28,10 @@
 //!    - `via = "name"`: a relation implemented in code;
 //! 3. filters: `reads_args = [n, …]` (the function reads these arguments)
 //!    and `predicate = "name"` (a shape test implemented in code);
-//! 4. `pick = "single"` (default) or `"most_callers"`.
+//! 4. `pick = "single"` (default), `"most_callers"` or `"lowest"`. `lowest`
+//!    settles on the lowest address among interchangeable copies of one
+//!    template, as a helper Vapor Forge calls but never hooks may have; the
+//!    offline scan requires every candidate to be code-equivalent to it.
 //!
 //! An operand is a target name or a nested recipe that locates one function.
 //! A target located by code alone names its decoder and the targets it reads:
@@ -405,6 +408,9 @@ pub enum Pick {
     Single,
     /// The candidate called from the most sites, by a clear margin.
     MostCallers,
+    /// The lowest-addressed candidate, of copies the scan checks are
+    /// code-equivalent.
+    Lowest,
 }
 
 /// Parse the value of a `locate` key.
@@ -512,6 +518,7 @@ fn recipe(entries: &[(String, Value)]) -> Result<Recipe, String> {
                 pick = match string(key, value)?.as_str() {
                     "single" => Pick::Single,
                     "most_callers" => Pick::MostCallers,
+                    "lowest" => Pick::Lowest,
                     other => return Err(format!("unknown pick {other:?}")),
                 };
                 continue;
@@ -821,6 +828,7 @@ impl fmt::Display for Pick {
         match self {
             Self::Single => f.write_str("pick = \"single\""),
             Self::MostCallers => f.write_str("pick = \"most_callers\""),
+            Self::Lowest => f.write_str("pick = \"lowest\""),
         }
     }
 }

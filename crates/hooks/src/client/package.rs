@@ -519,10 +519,7 @@ pub unsafe fn resolve_functions(code: &CodeRegion, registry: &PatternRegistry) {
                 )));
         }
     }
-    // x86_64 resolves this through the CUtlVector<u32> append helper callsite used
-    // by pkg0's app-id list. The shared Grow body has several nearby variants and
-    // RIP-relative selector strings, so following the typed callsite is the more
-    // stable callable entry.
+    // The copy the package parser calls; the template has many instances.
     if let Some(addr) = resolve_raw_address(registry, code, "CUtlMemory::Grow") {
         // SAFETY: the registry entry identifies this concrete Steam function ABI.
         unsafe {

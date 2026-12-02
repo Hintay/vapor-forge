@@ -12,6 +12,11 @@
 # every located address must pass that validator however it was found. A
 # hotfix `pattern` may replace a recipe's address.
 #
+# `pick = "lowest"` takes the lowest of several candidates, for helpers Vapor
+# Forge calls but never hooks whose template the build instantiates more than
+# once. The scanners check that every candidate is code-equivalent to the one
+# taken.
+#
 # follow modes, the same on every architecture:
 #   "none": the match is the function entry
 #   "branch": the match is a direct branch or call (E8/E9 rel32 on x86, B/BL
@@ -53,8 +58,7 @@ locate = { string_ref = ["SpawnProcessInternal", 'Failed running GameID %s: "%s"
 locate = { callee_of = "CUser::SpawnProcess", predicate = "validated" }
 
 [steamclient."CUtlMemory::Grow"]
-follow = "function"
-pattern = "61 0E 40 B9 01/1F ? F8/F8 37 60 0A 40 B9 02 00 14 0B 83 00 80 52"
+locate = { callee_of = { string_ref = "Corrupt data in buffer for package %u, CLN %u," }, predicate = "validated" }
 
 [steamclient."CPackageInfo::GetPackageInfo"]
 locate = { callee_of = "CUser::GetSubscribedApps", predicate = "validated" }
@@ -126,6 +130,5 @@ locate = { string_ref = "CSteamUIAppController::GetAppByID", predicate = "valida
 locate = { string_ref = "CUpdateManager::MarkAppChange", predicate = "validated" }
 
 [steamui."google::protobuf::RepeatedField<uint32>::Reserve"]
-follow = "none"
-pattern = "FF 03 02 D1 F8 5F 04 A9 F6 57 05 A9 F4 4F 06 A9 FD 7B 07 A9"
+locate = { callee_of = "CSteamUIAppController::BuildCompleteAppOverviewChange", depth = 2, predicate = "validated", pick = "lowest" }
 

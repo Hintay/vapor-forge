@@ -664,11 +664,6 @@ fn validate_hotfix_entries(
     target: PatternTarget,
     declared_family: Option<SteamBinaryFamily>,
 ) -> Result<(), String> {
-    // Windows targets are located without patterns, so an empty Windows
-    // hotfix overrides nothing and withdraws an earlier one.
-    if overrides.is_empty() && target.architecture != PatternArchitecture::Win64 {
-        return Err("hotfix contains no pattern entries".to_owned());
-    }
     // Only x86 ships two families; elsewhere every shape is untagged.
     let families: &[SteamBinaryFamily] = match (target.architecture, declared_family) {
         (PatternArchitecture::X86, Some(family)) => &[family],
@@ -1126,24 +1121,15 @@ mod tests {
 
     #[test]
     fn registry_finds_embedded() {
-        for (architecture, name, follow) in [
-            (
-                PatternArchitecture::X86,
-                "CUtlMemory::Grow",
-                FollowMode::Branch,
-            ),
-            (
-                PatternArchitecture::X86_64,
-                "CWebSocketConnection::PostDelayedCloseWorkItem",
-                FollowMode::None,
-            ),
-        ] {
+        for architecture in [PatternArchitecture::X86, PatternArchitecture::X86_64] {
             let reg = PatternRegistry::embedded_for_target(PatternTarget {
                 architecture,
                 binary_family: SteamBinaryFamily::Ordinary,
             });
-            let lookup = reg.get(name).expect("should find");
-            assert_eq!(lookup.follow(), follow);
+            let lookup = reg
+                .get("CWebSocketConnection::PostDelayedCloseWorkItem")
+                .expect("should find");
+            assert_eq!(lookup.follow(), FollowMode::None);
             assert!(!lookup.pattern().is_empty());
         }
     }
@@ -1403,8 +1389,10 @@ pattern = "AA ? CC"
         PatternRegistry::from_hotfix_text(text, WIN64).unwrap();
     }
 
+    /// Recipes locate most targets, so a hotfix without patterns overrides
+    /// nothing and withdraws an earlier one, on every platform.
     #[test]
-    fn only_windows_hotfixes_may_be_empty() {
+    fn hotfixes_may_be_empty() {
         let empty = |architecture: PatternArchitecture| {
             format!(
                 "[hotfix]\nformat = 1\nplatform = \"{}\"\narch = \"{}\"\n",
@@ -1412,17 +1400,14 @@ pattern = "AA ? CC"
                 architecture.arch()
             )
         };
-        let registry =
-            PatternRegistry::from_hotfix_text(&empty(PatternArchitecture::Win64), WIN64).unwrap();
-        assert!(registry.override_names_for_module("steamclient").is_empty());
-        let x86_64 = PatternTarget {
-            architecture: PatternArchitecture::X86_64,
-            binary_family: SteamBinaryFamily::Ordinary,
-        };
-        let error = PatternRegistry::from_hotfix_text(&empty(PatternArchitecture::X86_64), x86_64)
-            .err()
-            .unwrap();
-        assert!(error.contains("no pattern entries"), "{error}");
+        for architecture in [PatternArchitecture::Win64, PatternArchitecture::X86_64] {
+            let target = PatternTarget {
+                architecture,
+                binary_family: SteamBinaryFamily::Ordinary,
+            };
+            let registry = PatternRegistry::from_hotfix_text(&empty(architecture), target).unwrap();
+            assert!(registry.override_names_for_module("steamclient").is_empty());
+        }
     }
 
     #[test]
@@ -1780,24 +1765,6 @@ pattern = "DD EE FF"
             .err()
             .unwrap();
         assert!(error.contains("duplicate primary"));
-    }
-
-    #[test]
-    fn runtime_target_separates_ordinary_and_steamrt_shapes() {
-        let ordinary = PatternRegistry::embedded_for_target(PatternTarget {
-            architecture: PatternArchitecture::X86,
-            binary_family: SteamBinaryFamily::Ordinary,
-        });
-        let steamrt = PatternRegistry::embedded_for_target(PatternTarget {
-            architecture: PatternArchitecture::X86,
-            binary_family: SteamBinaryFamily::SteamRt,
-        });
-        let ordinary_entry = ordinary.get("CUtlMemory::Grow").unwrap();
-        let steamrt_entry = steamrt.get("CUtlMemory::Grow").unwrap();
-
-        assert_eq!(ordinary_entry.variants().count(), 1);
-        assert_eq!(steamrt_entry.variants().count(), 1);
-        assert_ne!(ordinary_entry.pattern(), steamrt_entry.pattern());
     }
 
     fn hotfix_error(architecture: &str, family: Option<&str>, body: &str) -> String {

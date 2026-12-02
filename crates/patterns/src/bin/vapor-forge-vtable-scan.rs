@@ -216,6 +216,12 @@ fn print_checks(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
             Err(error) => println!("  FAIL {name:58} {error}"),
         }
     }
+    for (name, copies) in analysis.check_copies(module) {
+        match copies {
+            Ok(copies) => println!("  OK   {name:58} equivalent copies={copies}"),
+            Err(error) => println!("  FAIL {name:58} {error}"),
+        }
+    }
     Ok(())
 }
 

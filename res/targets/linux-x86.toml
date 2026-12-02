@@ -8,6 +8,11 @@
 # every located address must pass that validator however it was found. A
 # hotfix `pattern` may replace a recipe's address.
 #
+# `pick = "lowest"` takes the lowest of several candidates, for helpers Vapor
+# Forge calls but never hooks whose template the build instantiates more than
+# once. The scanners check that every candidate is code-equivalent to the one
+# taken.
+#
 # follow modes, the same on every architecture:
 #   "none": the match is the function entry
 #   "branch": the match is a direct branch or call (E8/E9 rel32 on x86, B/BL
@@ -92,12 +97,7 @@ locate = { callee_of = { string_ref = "BUpdateLicenses" }, predicate = "validate
 locate = { calls = "CUser::MarkLicenseAsChanged", predicate = "validated" }
 
 [steamclient."CUtlMemory::Grow"]
-follow = "branch"
-pattern = "E8 ? ? ? ? 8B 85 ? ? FF FF 83 C4 10 8B 40 ? 89 85 ? ? FF FF 83 C0 01 E9 ? ? ? ? 8D 76 00 83 EC 04 89 F3 FF B5"
-
-[[steamclient."CUtlMemory::Grow".variants]]
-family = "ordinary"
-pattern = "E8 ? ? ? ? 8B 85 04 FF FF FF 83 C4 10 8B 40 54 89 85 FC FE FF FF"
+locate = { callee_of = { string_ref = "Corrupt data in buffer for package %u, CLN %u," }, predicate = "validated" }
 
 [steamclient."CPackageInfo::GetPackageInfo"]
 locate = { callee_of = "CUser::GetSubscribedApps", predicate = "validated" }
@@ -133,13 +133,10 @@ locate = { string_ref = "IsVisibleInGamesList" }
 locate = { string_ref = "BuildCompleteAppOverviewChange" }
 
 [steamui."google::protobuf::RepeatedField<uint32>::Reserve"]
-follow = "none"
-pattern = "55 89 E5 57 56 53 83 EC 3C E8 ? ? ? ? 05 ? ? ? ? 89 45 C4 8B 75 08 8B 5D 0C 8B 46 04 39 D8 0F 8D ? ? ? ? C7 45 C0 00 00 00 00 85 C0 7E ? 83 EC 0C 56 E8 ? ? ? ? 89 45 C0 83 C4 10 83 EC 0C 56 E8 ? ? ? ? 89 C7 58 5A 53 FF 76 04 E8 ? ? ? ? 89 45 BC 83 C4 10 3D FE FF FF 3F"
+locate = { callee_of = "CSteamUIAppController::BuildCompleteAppOverviewChange", depth = 2, predicate = "validated", pick = "lowest" }
 
 [steamui."google::protobuf::RepeatedField<uint32>::Add"]
-follow = "call"
-callee_pattern = "55 89 E5 57 56 53 83 EC 1C 8B 5D 08 8B 55 0C 8B 33 3B 73 04 8D 7E 01 75 ? 8B 12 89 55 E4 50 50 57 53 E8 ? ? ? ? 89 1C 24 E8 ? ? ? ? 8B 55 E4 EB ? 89 55 0C 83 EC 0C 53 E8 ? ? ? ? 8B 55 0C 8B 12 89 14 B0"
-pattern = "0F B6 40 08 E8 ? ? ? ? 83 F8 03 74 ? 68 5D 01 00 00"
+locate = { calls = "google::protobuf::RepeatedField<uint32>::Reserve", reads_args = [0, 1], predicate = "validated", pick = "lowest" }
 
 [steamui."CSteamUIAppController::GetAppByID"]
 locate = { string_ref = "CSteamUIAppController::GetAppByID", predicate = "validated" }

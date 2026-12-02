@@ -362,6 +362,9 @@ fn resolve_and_report(
                 );
                 if by_recipe {
                     print!(" recipe");
+                    if entry.match_count > 1 {
+                        print!(" copies={}", entry.match_count);
+                    }
                 } else {
                     print!(" hits={}", entry.match_count);
                 }

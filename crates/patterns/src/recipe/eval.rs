@@ -44,6 +44,36 @@ pub fn evaluate<'a>(
     Evaluation { host, resolved }.recipe(recipe)
 }
 
+/// The candidates `recipe`'s pick settles among, ascending: what its
+/// sources, map and filters leave.
+pub fn candidates<'a>(
+    host: &impl Host<'a>,
+    recipe: &Recipe,
+    resolved: &dyn Fn(&str) -> Result<u64, String>,
+) -> Result<Vec<u64>, String> {
+    Evaluation { host, resolved }.candidates(recipe)
+}
+
+/// For a recipe picking the lowest of interchangeable copies: the number of
+/// candidates, each code-equivalent to `chosen`, or the first that is not.
+/// The offline scan runs this; the runtime takes the lowest copy as it is.
+pub fn check_copies<'a>(
+    host: &impl Host<'a>,
+    recipe: &Recipe,
+    chosen: u64,
+    resolved: &dyn Fn(&str) -> Result<u64, String>,
+) -> Result<usize, String> {
+    let candidates = candidates(host, recipe, resolved)?;
+    for &other in candidates.iter().filter(|&&other| other != chosen) {
+        host.image()
+            .equivalent(chosen, other)
+            .map_err(|difference| {
+                format!("copy 0x{other:x} is not equivalent to 0x{chosen:x}: {difference}")
+            })?;
+    }
+    Ok(candidates.len())
+}
+
 struct Evaluation<'h, H> {
     host: &'h H,
     resolved: &'h dyn Fn(&str) -> Result<u64, String>,
@@ -55,6 +85,23 @@ impl<'a, H: Host<'a>> Evaluation<'_, H> {
     }
 
     fn recipe(&self, recipe: &Recipe) -> Result<u64, String> {
+        let candidates = self.candidates(recipe)?;
+        match recipe.pick {
+            Pick::Single => match candidates[..] {
+                [function] => Ok(function),
+                _ => Err(format!(
+                    "{}: {} candidates{}",
+                    recipe.pick,
+                    candidates.len(),
+                    listed(&candidates)
+                )),
+            },
+            Pick::MostCallers => self.most_callers(&candidates),
+            Pick::Lowest => Ok(candidates[0]),
+        }
+    }
+
+    fn candidates(&self, recipe: &Recipe) -> Result<Vec<u64>, String> {
         let mut candidates: Option<Vec<u64>> = None;
         let mut subobject = None;
         for source in &recipe.sources {
@@ -101,19 +148,10 @@ impl<'a, H: Host<'a>> Evaluation<'_, H> {
                 return Err(format!("{filter}: no candidate"));
             }
         }
-
-        match recipe.pick {
-            Pick::Single => match candidates[..] {
-                [function] => Ok(function),
-                _ => Err(format!(
-                    "{}: {} candidates{}",
-                    recipe.pick,
-                    candidates.len(),
-                    listed(&candidates)
-                )),
-            },
-            Pick::MostCallers => self.most_callers(&candidates),
+        if candidates.is_empty() {
+            return Err("no candidate".to_owned());
         }
+        Ok(candidates)
     }
 
     fn source(&self, source: &Source, subobject: &mut Option<u64>) -> Result<Vec<u64>, String> {

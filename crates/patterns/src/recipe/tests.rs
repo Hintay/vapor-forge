@@ -98,6 +98,13 @@ mod syntax_tests {
     }
 
     #[test]
+    fn reads_the_lowest_pick() {
+        let parsed = recipe(r#"{ all_functions = true, predicate = "p", pick = "lowest" }"#);
+        assert_eq!(parsed.pick, Pick::Lowest);
+        assert_eq!(recipe(&parsed.to_string()), parsed);
+    }
+
+    #[test]
     fn reads_a_decoder() {
         assert_eq!(
             parse_locate(r#"{ decoder = "d", inputs = ["A", "B"] }"#).unwrap(),
@@ -497,6 +504,31 @@ mod eval_tests {
             ] {
                 assert_eq!(evaluate_in(host, text), Ok(expected), "{text}");
             }
+        });
+    }
+
+    #[test]
+    fn lowest_takes_the_first_candidate_and_the_scan_checks_the_copies() {
+        with_host(|host| {
+            let at = host.at;
+            let text = r#"{ string_ref = "first", pick = "lowest" }"#;
+            assert_eq!(evaluate_in(host, text), Ok(at.both.min(at.one)));
+            let resolved = |name: &str| Err(format!("{name} is unresolved"));
+            let chosen = at.both.min(at.one);
+            let error = check_copies(host, &recipe(text), chosen, &resolved).unwrap_err();
+            assert!(
+                error.starts_with(&format!(
+                    "copy 0x{:x} is not equivalent to 0x{chosen:x}: ",
+                    at.both.max(at.one)
+                )),
+                "{error}"
+            );
+            // A single candidate is its own copy.
+            let single = r#"{ string_ref = ["first", "second"], pick = "lowest" }"#;
+            assert_eq!(
+                check_copies(host, &recipe(single), at.both, &resolved),
+                Ok(1)
+            );
         });
     }
 

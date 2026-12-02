@@ -14,7 +14,7 @@ use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 use crate::arg_flow;
 use crate::arm64::{self, Insn, Origin};
 use crate::image::{Arch, Image};
-use crate::recipe::{self, Locate, Table, Vocabulary};
+use crate::recipe::{self, Locate, Pick, Table, Vocabulary};
 
 /// The predicates, relations and decoders ELF and Mach-O recipes may name.
 pub const VOCABULARY: Vocabulary = Vocabulary {
@@ -304,9 +304,52 @@ pub fn locate(
     located
 }
 
+/// For each target of `module` whose recipe picks the lowest of
+/// interchangeable copies, as `located` resolves it: the number of copies,
+/// each code-equivalent to the located one, or the first that is not. An
+/// offline check; the runtime takes the lowest copy as it is.
+pub fn check_copies(
+    image: &Image<'_>,
+    table: &Table,
+    module: &str,
+    check: Check<'_>,
+    located: &[(String, Result<u64, String>)],
+) -> Vec<(String, Result<usize, String>)> {
+    let analysis = Analysis::new(image, check);
+    let resolved = |name: &str| match located.iter().find(|(target, _)| target == name) {
+        Some((_, Ok(address))) => Ok(*address),
+        Some((_, Err(_))) => Err(format!("{name} is unresolved")),
+        None => Err(format!("{name} is not declared")),
+    };
+    let mut copies = Vec::new();
+    for entry in table
+        .entries()
+        .iter()
+        .filter(|entry| entry.module == module)
+    {
+        let Locate::Recipe(recipe) = &entry.locate else {
+            continue;
+        };
+        if recipe.pick != Pick::Lowest {
+            continue;
+        }
+        let Ok(chosen) = resolved(&entry.name) else {
+            continue;
+        };
+        analysis.target.replace(entry.name.clone());
+        copies.push((
+            entry.name.clone(),
+            recipe::check_copies(&analysis, recipe, chosen, &resolved),
+        ));
+    }
+    copies
+}
+
 /// What the recipes of `module` in `table` locate in the image file `data`,
 /// as scan report entries with offsets into `code`, the image's scanned code.
-/// Each address must pass the target's validator for `platform`.
+/// Each address must pass the target's validator for `platform`, and copies
+/// a `lowest` pick chooses among must be code-equivalent; `match_count`
+/// counts them.
 pub fn scan_recipes(
     module: &str,
     data: &[u8],
@@ -330,11 +373,19 @@ pub fn scan_recipes(
         let offset = offset(address).ok_or("outside the scanned code")?;
         crate::validators::validate_live_pattern(module, platform, name, code.bytes, offset)
     };
-    Ok(locate(&image, table, module, &check)
+    let located = locate(&image, table, module, &check);
+    let copies = check_copies(&image, table, module, &check, &located);
+    Ok(located
         .into_iter()
         .map(|(name, result)| {
+            let counted = copies
+                .iter()
+                .find(|(target, _)| *target == name)
+                .map_or(Ok(1), |(_, counted)| counted.clone());
             let located = result.and_then(|address| {
-                offset(address).ok_or_else(|| format!("0x{address:x} is outside the code"))
+                let offset =
+                    offset(address).ok_or_else(|| format!("0x{address:x} is outside the code"))?;
+                Ok((offset, counted?))
             });
             PatternScanEntry {
                 name,
@@ -342,8 +393,8 @@ pub fn scan_recipes(
                     Ok(_) => PatternScanStatus::Ok,
                     Err(_) => PatternScanStatus::Fail,
                 },
-                match_count: usize::from(located.is_ok()),
-                target_offset: located.as_ref().ok().copied(),
+                match_count: located.as_ref().map_or(0, |&(_, copies)| copies),
+                target_offset: located.as_ref().ok().map(|&(offset, _)| offset),
                 variant_index: 0,
                 variant_count: 1,
                 error: located.err(),
