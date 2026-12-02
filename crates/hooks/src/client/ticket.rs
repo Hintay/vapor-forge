@@ -881,8 +881,14 @@ unsafe { copy_ticket_to_buffer(
         }
     }
 
-    // Try to provide a ticket from cache / Lua / forge
-    if let Some(ticket) = TICKET_CACHE.get_app_ticket(AppId(app_id), &ss.app_tickets) {
+    // A delegate app's cache holds the owner's tickets, which no longer match
+    // GetSteamID once the window closes, so it forges instead.
+    let cached = if ticket_mode == vapor_forge_config::TicketMode::Delegate {
+        None
+    } else {
+        TICKET_CACHE.get_app_ticket(AppId(app_id), &ss.app_tickets)
+    };
+    if let Some(ticket) = cached {
         let Some(layout) = cached_ticket_layout(&ticket) else {
             return 0;
         };
