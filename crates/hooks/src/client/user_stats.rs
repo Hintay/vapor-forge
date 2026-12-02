@@ -1003,7 +1003,7 @@ fn take_matching_api_call_result(in_flight: &mut Vec<InFlight>, api_call: u64) -
 }
 
 fn decode_user_stats_result(completed: &ApiCallResultEvent) -> Option<UserStatsReceived> {
-    (completed.payload_size == std::mem::size_of::<UserStatsReceived>() as i32)
+    (completed.payload_size == UserStatsReceived::PAYLOAD_SIZE as i32)
         .then(|| completed.decode::<UserStatsReceived>())
         .flatten()
 }

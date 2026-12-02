@@ -37,7 +37,7 @@ pub(super) const REGISTRATIONS: &[CallbackRegistration] = &[
 pub(super) const API_RESULT_REGISTRATIONS: &[CallbackRegistration] = &[CallbackRegistration {
     id: USER_STATS_RECEIVED,
     name: "UserStatsReceived_t",
-    payload_size: std::mem::size_of::<UserStatsReceived>(),
+    payload_size: UserStatsReceived::PAYLOAD_SIZE,
 }];
 
 #[inline]
@@ -193,10 +193,10 @@ impl SteamPayload for AppMinutesPlayedDataNotice {
     }
 }
 
-/// Steam's `UserStatsReceived_t` result. Steam packs callbacks to 4 bytes on
-/// Linux and to 8 bytes on Windows, which pads `result`.
-#[cfg_attr(not(windows), repr(C, packed(4)))]
-#[cfg_attr(windows, repr(C, packed(8)))]
+/// Steam's `UserStatsReceived_t` result: `game_id` at 0, `result` at 8 and
+/// `steam_id` at 12, since the SDK packs `CSteamID` to 1 byte. Callbacks are
+/// packed to 4 bytes on Linux and macOS and to 8 bytes on Windows, which pads
+/// the payload to 24 bytes there.
 #[derive(Clone, Copy, Default)]
 pub(super) struct UserStatsReceived {
     pub(super) game_id: u64,
@@ -204,19 +204,18 @@ pub(super) struct UserStatsReceived {
     pub(super) steam_id: u64,
 }
 
+impl UserStatsReceived {
+    pub(super) const PAYLOAD_SIZE: usize = if cfg!(windows) { 24 } else { 20 };
+}
+
 impl SteamPayload for UserStatsReceived {
     const CALLBACK_ID: i32 = USER_STATS_RECEIVED;
 
     fn decode(payload: &[u8]) -> Option<Self> {
-        let steam_id = std::mem::offset_of!(Self, steam_id);
-        (payload.len() == std::mem::size_of::<Self>()).then(|| Self {
+        (payload.len() == Self::PAYLOAD_SIZE).then(|| Self {
             game_id: u64::from_le_bytes(payload[0..8].try_into().expect("length checked")),
             result: i32::from_le_bytes(payload[8..12].try_into().expect("length checked")),
-            steam_id: u64::from_le_bytes(
-                payload[steam_id..steam_id + 8]
-                    .try_into()
-                    .expect("length checked"),
-            ),
+            steam_id: u64::from_le_bytes(payload[12..20].try_into().expect("length checked")),
         })
     }
 }
@@ -241,6 +240,19 @@ unsafe fn copy_payload_from_raw(payload_size: i32, payload: *const c_void) -> Bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_stats_received_reads_the_steam_id_after_the_result() {
+        let mut payload = vec![0u8; UserStatsReceived::PAYLOAD_SIZE];
+        payload[0..8].copy_from_slice(&480u64.to_le_bytes());
+        payload[8..12].copy_from_slice(&1i32.to_le_bytes());
+        payload[12..20].copy_from_slice(&0x0110_0001_0000_0001u64.to_le_bytes());
+        let received = UserStatsReceived::decode(&payload).unwrap();
+        assert_eq!(received.game_id, 480);
+        assert_eq!(received.result, 1);
+        assert_eq!(received.steam_id, 0x0110_0001_0000_0001);
+        assert!(UserStatsReceived::decode(&payload[..payload.len() - 1]).is_none());
+    }
 
     #[test]
     fn registry_filters_unregistered_callbacks() {

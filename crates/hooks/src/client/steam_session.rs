@@ -100,8 +100,13 @@ struct ClientUserStatsVTable {
     /// `RequestCurrentStats`. Slot 22 is used because it returns a handle.
     _request_current_stats: usize,
     _deprecated_request_current_stats: usize,
+    /// `GetStat(int32*)` then `GetStat(float*)`; MSVC lays out the overloads
+    /// in reverse order.
+    #[cfg(not(windows))]
     get_stat_int: GetStatIntFn,
     get_stat_float: GetStatFloatFn,
+    #[cfg(windows)]
+    get_stat_int: GetStatIntFn,
     /// `SetStat(int32)`, `SetStat(float)`, `UpdateAvgRateStat`. Average-rate
     /// stats have their own setter here, so a float setter alone cannot cover
     /// them.
@@ -881,13 +886,15 @@ mod client_user_stats_vtable_layout {
             )),
             5
         );
+        // MSVC lays out the two GetStat overloads in reverse order.
+        let (int_slot, float_slot) = if cfg!(windows) { (8, 7) } else { (7, 8) };
         assert_eq!(
             slot(std::mem::offset_of!(ClientUserStatsVTable, get_stat_int)),
-            7
+            int_slot
         );
         assert_eq!(
             slot(std::mem::offset_of!(ClientUserStatsVTable, get_stat_float)),
-            8
+            float_slot
         );
         // Slots 9 to 11 are SetStat(int32), SetStat(float), UpdateAvgRateStat.
         assert_eq!(
