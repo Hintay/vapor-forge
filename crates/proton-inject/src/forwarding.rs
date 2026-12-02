@@ -100,13 +100,13 @@ fn try_install() -> bool {
     let Some(image) = PeImage::parse(&bytes) else {
         return false;
     };
-    let Some(rva) = crate::pe::find_export_rva(&bytes, "GetProcAddress") else {
+    let Some(rva) = image.export_rva("GetProcAddress") else {
         return false;
     };
-    let Some(original) = image.rva_bytes(rva as usize, 32) else {
+    let Some(original) = image.rva_bytes::<32>(rva) else {
         return false;
     };
-    let target = base + rva as usize;
+    let target = base + rva;
     let Some(entry) = read::<[u8; 5]>(target) else {
         return false;
     };
@@ -148,7 +148,7 @@ fn try_install() -> bool {
         }
         let mut bytes = [0; 46];
         (read_into(candidate, &mut bytes[..stolen + 14])
-            && valid_trampoline(target, candidate, &bytes[..stolen + 14], original))
+            && valid_trampoline(target, candidate, &bytes[..stolen + 14], &original))
         .then_some(candidate)
     }) else {
         return false;

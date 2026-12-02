@@ -3,79 +3,73 @@
 use std::ops::Range;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl};
+use vapor_forge_pe::{Export, Layout, Pe, PeKind, Section};
 
+/// A PE32+ x64 file with the section and data-directory facts the
+/// forwarding-slot check needs.
 pub struct PeImage<'a> {
-    bytes: &'a [u8],
-    sections: usize,
-    count: usize,
+    pe: Pe<&'a [u8]>,
+    sections: Vec<Section>,
     directories: Vec<Range<usize>>,
     pub size: usize,
 }
 
 impl<'a> PeImage<'a> {
     pub fn parse(bytes: &'a [u8]) -> Option<Self> {
-        if bytes.get(..2)? != b"MZ" {
+        let pe = Pe::parse(bytes, Layout::File)?;
+        if pe.machine()? != 0x8664
+            || pe.optional_header_size()? < 112
+            || pe.kind()? != PeKind::Pe32Plus
+        {
             return None;
         }
-        let nt = u32_at(bytes, 0x3c)?;
-        if bytes.get(nt..nt.checked_add(4)?)? != b"PE\0\0" || u16_at(bytes, nt + 4)? != 0x8664 {
+        let sections: Vec<Section> = pe.sections().collect();
+        if sections.len() != usize::from(pe.section_count()?) {
             return None;
         }
-        let optional = nt.checked_add(24)?;
-        let optional_size = u16_at(bytes, nt + 20)?;
-        if optional_size < 112 || u16_at(bytes, optional)? != 0x20b {
-            return None;
-        }
-        let sections = optional.checked_add(optional_size)?;
-        let count = u16_at(bytes, nt + 6)?;
-        bytes.get(sections..sections.checked_add(count.checked_mul(40)?)?)?;
-        let directory_count = u32_at(bytes, optional + 108)?;
-        if directory_count > 16 || 112 + directory_count * 8 > optional_size {
+        let directory_count = pe.directory_count()?;
+        if directory_count > 16 {
             return None;
         }
         let mut directories = Vec::new();
         for index in 0..directory_count {
-            let offset = optional + 112 + index * 8;
-            let start = u32_at(bytes, offset)?;
-            let size = u32_at(bytes, offset + 4)?;
-            if size != 0 {
-                directories.push(start..start.checked_add(size)?);
+            let directory = pe.data_directory(index)?;
+            if directory.size != 0 {
+                let start = directory.rva as usize;
+                directories.push(start..start.checked_add(directory.size as usize)?);
             }
         }
+        let size = pe.image_size()? as usize;
         Some(Self {
-            bytes,
+            pe,
             sections,
-            count,
             directories,
-            size: u32_at(bytes, optional + 56)?,
+            size,
         })
     }
 
-    pub fn rva_bytes(&self, rva: usize, length: usize) -> Option<&'a [u8]> {
-        for index in 0..self.count {
-            let section = self.sections + index * 40;
-            let start = u32_at(self.bytes, section + 12)?;
-            let raw_size = u32_at(self.bytes, section + 16)?;
-            let raw = u32_at(self.bytes, section + 20)?;
-            if rva >= start && rva.checked_add(length)? <= start.checked_add(raw_size)? {
-                let offset = raw.checked_add(rva - start)?;
-                return self.bytes.get(offset..offset.checked_add(length)?);
-            }
+    pub fn export_rva(&self, name: &str) -> Option<usize> {
+        match self.pe.export(name)? {
+            Export::Rva(rva) => Some(rva as usize),
+            Export::Forward(_) => None,
         }
-        None
+    }
+
+    /// Exactly `N` bytes of file data at `rva`.
+    pub fn rva_bytes<const N: usize>(&self, rva: usize) -> Option<[u8; N]> {
+        self.pe.rva_bytes(u32::try_from(rva).ok()?)
     }
 
     pub fn writable_data(&self) -> Vec<Range<usize>> {
-        (0..self.count)
-            .filter_map(|index| {
-                let section = self.sections + index * 40;
-                let flags = u32_at(self.bytes, section + 36)?;
+        self.sections
+            .iter()
+            .filter_map(|section| {
                 // Require initialized, readable, writable, non-executable data.
-                if flags & 0xe200_0040 != 0xc000_0040 {
+                if section.characteristics & 0xe200_0040 != 0xc000_0040 {
                     return None;
                 }
-                let start = u32_at(self.bytes, section + 12)?;
-                let size = u32_at(self.bytes, section + 8)?;
+                let start = section.rva as usize;
+                let size = section.virtual_size as usize;
                 let end = start.checked_add(size)?;
                 (end <= self.size && size <= 8 * 1024 * 1024).then_some(start..end)
             })
@@ -95,16 +89,8 @@ impl<'a> PeImage<'a> {
                 .directories
                 .iter()
                 .all(|range| end <= range.start || rva >= range.end)
-            && self.rva_bytes(rva, 8) == Some(&[0; 8])
+            && self.rva_bytes(rva) == Some([0; 8])
     }
-}
-
-fn u16_at(bytes: &[u8], offset: usize) -> Option<usize> {
-    Some(u16::from_le_bytes(bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?) as usize)
-}
-
-fn u32_at(bytes: &[u8], offset: usize) -> Option<usize> {
-    Some(u32::from_le_bytes(bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?) as usize)
 }
 
 pub fn relative_jump(address: usize, bytes: &[u8; 5]) -> Option<usize> {
@@ -212,6 +198,10 @@ mod tests {
     #[test]
     fn excludes_directories_executable_sections_and_nonzero_slots() {
         let mut bytes = image();
+        assert!(PeImage::parse(&bytes)
+            .unwrap()
+            .export_rva("GetProcAddress")
+            .is_none());
         assert!(PeImage::parse(&bytes).unwrap().is_private_zero_slot(0x1100));
         bytes[0x108 + 12 * 8..0x10c + 12 * 8].copy_from_slice(&0x1100u32.to_le_bytes());
         bytes[0x10c + 12 * 8..0x110 + 12 * 8].copy_from_slice(&8u32.to_le_bytes());

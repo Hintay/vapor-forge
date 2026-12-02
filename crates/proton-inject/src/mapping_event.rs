@@ -2,6 +2,7 @@ use core::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::loader;
+use crate::pe::{Layout, Pe};
 
 const LA_FLG_BINDTO: u32 = 0x01;
 const LA_FLG_BINDFROM: u32 = 0x02;
@@ -243,30 +244,9 @@ fn pe_image_size(fd: libc::c_int) -> Option<u32> {
 }
 
 fn parse_pe_image_size(header: &[u8]) -> Option<u32> {
-    if read_u16(header, 0)? != 0x5a4d {
-        return None;
-    }
-    let pe_offset = read_u32(header, 0x3c)? as usize;
-    if read_u32(header, pe_offset)? != 0x0000_4550 {
-        return None;
-    }
-    let optional_header = pe_offset.checked_add(24)?;
-    match read_u16(header, optional_header)? {
-        0x10b | 0x20b => read_u32(header, optional_header.checked_add(56)?),
-        _ => None,
-    }
-}
-
-fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(
-        bytes.get(offset..offset + 2)?.try_into().ok()?,
-    ))
-}
-
-fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
-    ))
+    let pe = Pe::parse(header, Layout::File)?;
+    pe.kind()?;
+    pe.image_size()
 }
 
 fn fd_targets_pe_ntdll(fd: libc::c_int) -> bool {

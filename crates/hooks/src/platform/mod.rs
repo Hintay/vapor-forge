@@ -161,16 +161,19 @@ impl LoadedModule {
     #[cfg(windows)]
     pub(crate) fn image(&self) -> Option<&'static [u8]> {
         let base = self.base();
-        let read_u32 = |offset: usize| {
+        let read = |offset: u32, out: &mut [u8]| {
             // SAFETY: the headers of a loaded module are mapped and readable.
-            unsafe { std::ptr::read_unaligned((base + offset) as *const u32) }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (base + offset as usize) as *const u8,
+                    out.as_mut_ptr(),
+                    out.len(),
+                );
+            }
+            out.len()
         };
-        let pe = read_u32(0x3c) as usize;
-        if read_u32(pe) != u32::from_le_bytes(*b"PE\0\0") {
-            return None;
-        }
-        // SizeOfImage sits 56 bytes into the optional header.
-        let size = usize::try_from(read_u32(pe + 24 + 56)).ok()?;
+        let pe = vapor_forge_pe::Pe::parse(read, vapor_forge_pe::Layout::Mapped)?;
+        let size = usize::try_from(pe.image_size()?).ok()?;
         // SAFETY: SizeOfImage covers the reserved, mapped image, and Steam
         // keeps its modules loaded for the life of the process.
         Some(unsafe { std::slice::from_raw_parts(base as *const u8, size) })

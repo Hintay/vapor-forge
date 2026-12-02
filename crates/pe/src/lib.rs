@@ -2,9 +2,11 @@
 
 use std::path::Path;
 
-const PE_SIGNATURE: u32 = 0x0000_4550; // "PE\0\0"
-const EXPORT_DIR_INDEX: usize = 0;
-const SECTION_NAME_LEN: usize = 8;
+const EXPORT_DIRECTORY: u32 = 0;
+const SECTION_HEADER_SIZE: u32 = 40;
+/// Longest export name or forwarder string read.
+const EXPORT_NAME_MAX: usize = 512;
+const EXPORT_NAME_CHUNK: usize = 64;
 
 /// Known PE section names associated with Denuvo/Themida DRM.
 pub const DENUVO_SECTIONS: &[&str] = &[".arch", ".srdata", ".themida"];
@@ -30,115 +32,325 @@ impl PeKind {
     }
 }
 
-pub fn pe_kind(pe_bytes: &[u8]) -> Option<PeKind> {
-    let dos_e_lfanew = read_u32(pe_bytes, 0x3C)? as usize;
-    if read_u32(pe_bytes, dos_e_lfanew)? != PE_SIGNATURE {
-        return None;
-    }
+/// Bytes a PE image is read from.
+pub trait Source {
+    /// Copy the bytes at `offset` into `out` and return how many were copied;
+    /// a short count means the source ends or stops being readable there.
+    fn read(&self, offset: u32, out: &mut [u8]) -> usize;
+}
 
-    let coff_start = dos_e_lfanew + 4;
-    let opt_start = coff_start + 20;
-    match read_u16(pe_bytes, opt_start)? {
-        0x10B => Some(PeKind::Pe32),
-        0x20B => Some(PeKind::Pe32Plus),
-        _ => None,
+impl Source for &[u8] {
+    fn read(&self, offset: u32, out: &mut [u8]) -> usize {
+        let bytes = self.get(offset as usize..).unwrap_or_default();
+        let count = bytes.len().min(out.len());
+        out[..count].copy_from_slice(&bytes[..count]);
+        count
     }
 }
 
-pub fn find_export_rva(pe_bytes: &[u8], name: &str) -> Option<u32> {
-    let dos_e_lfanew = read_u32(pe_bytes, 0x3C)? as usize;
-    let pe_sig = read_u32(pe_bytes, dos_e_lfanew)?;
-    if pe_sig != PE_SIGNATURE {
-        return None;
+impl<F: Fn(u32, &mut [u8]) -> usize> Source for F {
+    fn read(&self, offset: u32, out: &mut [u8]) -> usize {
+        self(offset, out)
+    }
+}
+
+/// How the source lays out the image: as stored on disk, where section data
+/// sits at its raw file offset, or as mapped, where offsets are RVAs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Layout {
+    File,
+    Mapped,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Section {
+    pub name: [u8; 8],
+    pub rva: u32,
+    pub virtual_size: u32,
+    pub raw_offset: u32,
+    pub raw_size: u32,
+    pub characteristics: u32,
+}
+
+impl Section {
+    /// The name up to its first NUL, or empty when it is not UTF-8.
+    pub fn name(&self) -> &str {
+        let end = self.name.iter().position(|&b| b == 0).unwrap_or(8);
+        std::str::from_utf8(&self.name[..end]).unwrap_or("")
     }
 
-    let coff_start = dos_e_lfanew + 4;
-    let optional_hdr_size = read_u16(pe_bytes, coff_start + 16)? as usize;
-    let opt_start = coff_start + 20;
-    let magic = read_u16(pe_bytes, opt_start)?;
+    pub fn contains(&self, rva: u32) -> bool {
+        rva >= self.rva && rva - self.rva < self.virtual_size
+    }
+}
 
-    let dd_offset = match magic {
-        0x10B => opt_start + 96,
-        0x20B => opt_start + 112,
-        _ => return None,
-    };
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DataDirectory {
+    pub rva: u32,
+    pub size: u32,
+}
 
-    if dd_offset + 8 > opt_start + optional_hdr_size {
-        return None;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Export {
+    Rva(u32),
+    /// A forwarder such as `NTDLL.RtlAllocateHeap` or `NTDLL.#12`.
+    Forward(String),
+}
+
+/// A PE image whose header fields are read from `source` on demand.
+pub struct Pe<S> {
+    source: S,
+    layout: Layout,
+    nt: u32,
+}
+
+impl<S: Source> Pe<S> {
+    /// Check the MZ and PE signatures.
+    pub fn parse(source: S, layout: Layout) -> Option<Self> {
+        let mut pe = Self {
+            source,
+            layout,
+            nt: 0,
+        };
+        if pe.header::<2>(0)? != *b"MZ" {
+            return None;
+        }
+        let nt = pe.header_u32(0x3c)?;
+        if pe.header::<4>(nt)? != *b"PE\0\0" {
+            return None;
+        }
+        pe.nt = nt;
+        Some(pe)
     }
 
-    let export_rva = read_u32(pe_bytes, dd_offset + EXPORT_DIR_INDEX * 8)?;
-    let export_size = read_u32(pe_bytes, dd_offset + EXPORT_DIR_INDEX * 8 + 4)?;
-    if export_rva == 0 || export_size == 0 {
-        return None;
+    pub fn machine(&self) -> Option<u16> {
+        self.header_u16(self.nt.checked_add(4)?)
     }
 
-    let num_sections = read_u16(pe_bytes, coff_start + 2)? as usize;
-    let sections_start = opt_start + optional_hdr_size;
-    let export_file_offset = rva_to_offset(pe_bytes, sections_start, num_sections, export_rva)?;
+    pub fn section_count(&self) -> Option<u16> {
+        self.header_u16(self.nt.checked_add(6)?)
+    }
 
-    let dir = export_file_offset as usize;
-    let num_names = read_u32(pe_bytes, dir + 24)? as usize;
-    let names_rva = read_u32(pe_bytes, dir + 32)?;
-    let ordinals_rva = read_u32(pe_bytes, dir + 36)?;
-    let functions_rva = read_u32(pe_bytes, dir + 28)?;
+    pub fn optional_header_size(&self) -> Option<u16> {
+        self.header_u16(self.nt.checked_add(20)?)
+    }
 
-    let names_off = rva_to_offset(pe_bytes, sections_start, num_sections, names_rva)? as usize;
-    let ordinals_off =
-        rva_to_offset(pe_bytes, sections_start, num_sections, ordinals_rva)? as usize;
-    let functions_off =
-        rva_to_offset(pe_bytes, sections_start, num_sections, functions_rva)? as usize;
-
-    for i in 0..num_names {
-        let name_rva = read_u32(pe_bytes, names_off + i * 4)?;
-        let name_off = rva_to_offset(pe_bytes, sections_start, num_sections, name_rva)? as usize;
-
-        if read_cstring(pe_bytes, name_off) == name {
-            let ordinal = read_u16(pe_bytes, ordinals_off + i * 2)? as usize;
-            let func_rva = read_u32(pe_bytes, functions_off + ordinal * 4)?;
-            return Some(func_rva);
+    /// The optional-header magic.
+    pub fn kind(&self) -> Option<PeKind> {
+        match self.header_u16(self.optional()?)? {
+            0x10b => Some(PeKind::Pe32),
+            0x20b => Some(PeKind::Pe32Plus),
+            _ => None,
         }
     }
 
-    None
+    /// The preferred load address.
+    pub fn image_base(&self) -> Option<u64> {
+        let optional = self.optional()?;
+        match self.kind()? {
+            PeKind::Pe32 => self.header_u32(optional.checked_add(28)?).map(u64::from),
+            PeKind::Pe32Plus => Some(u64::from_le_bytes(self.header(optional.checked_add(24)?)?)),
+        }
+    }
+
+    pub fn image_size(&self) -> Option<u32> {
+        self.header_u32(self.optional()?.checked_add(56)?)
+    }
+
+    /// NumberOfRvaAndSizes.
+    pub fn directory_count(&self) -> Option<u32> {
+        self.header_u32(self.directories()?.checked_sub(4)?)
+    }
+
+    /// Entry `index` of the data directory, if the header declares it.
+    pub fn data_directory(&self, index: u32) -> Option<DataDirectory> {
+        if index >= self.directory_count()? {
+            return None;
+        }
+        let entry = self.directories()?.checked_add(index.checked_mul(8)?)?;
+        let header_end = self
+            .optional()?
+            .checked_add(u32::from(self.optional_header_size()?))?;
+        if entry.checked_add(8)? > header_end {
+            return None;
+        }
+        Some(DataDirectory {
+            rva: self.header_u32(entry)?,
+            size: self.header_u32(entry + 4)?,
+        })
+    }
+
+    /// The section headers, up to the first one the source cannot supply.
+    pub fn sections(&self) -> impl Iterator<Item = Section> + '_ {
+        let table = self
+            .optional()
+            .and_then(|optional| optional.checked_add(u32::from(self.optional_header_size()?)));
+        let count = self.section_count().unwrap_or(0);
+        (0..u32::from(count))
+            .map_while(move |index| self.section(table?.checked_add(index * SECTION_HEADER_SIZE)?))
+    }
+
+    /// The first section whose virtual extent holds `rva`.
+    pub fn section_containing(&self, rva: u32) -> Option<Section> {
+        self.sections().find(|section| section.contains(rva))
+    }
+
+    /// The file offset of `rva`.
+    pub fn rva_to_offset(&self, rva: u32) -> Option<u32> {
+        let section = self.section_containing(rva)?;
+        section.raw_offset.checked_add(rva - section.rva)
+    }
+
+    /// Copy the bytes at `rva` into `out` and return how many were copied.
+    /// In file layout a read stops at the end of the section's raw data.
+    pub fn read_rva(&self, rva: u32, out: &mut [u8]) -> usize {
+        match self.layout {
+            Layout::Mapped => self.source.read(rva, out),
+            Layout::File => {
+                let Some(section) = self.section_containing(rva) else {
+                    return 0;
+                };
+                let within = rva - section.rva;
+                let available = section.raw_size.saturating_sub(within) as usize;
+                let Some(offset) = section.raw_offset.checked_add(within) else {
+                    return 0;
+                };
+                let count = out.len().min(available);
+                self.source.read(offset, &mut out[..count])
+            }
+        }
+    }
+
+    /// Exactly `N` bytes at `rva`.
+    pub fn rva_bytes<const N: usize>(&self, rva: u32) -> Option<[u8; N]> {
+        let mut bytes = [0u8; N];
+        (self.read_rva(rva, &mut bytes) == N).then_some(bytes)
+    }
+
+    /// The export named `name`, found by bisecting the sorted name table as
+    /// the loader does.
+    pub fn export(&self, name: &str) -> Option<Export> {
+        let directory = self.data_directory(EXPORT_DIRECTORY)?;
+        if directory.rva == 0 || directory.size == 0 {
+            return None;
+        }
+        let field = |offset: u32| self.rva_u32(directory.rva.checked_add(offset)?);
+        let names = field(0x18)?;
+        let functions = field(0x1c)?;
+        let name_table = field(0x20)?;
+        let ordinals = field(0x24)?;
+        let (mut low, mut high) = (0u32, names);
+        let index = loop {
+            if low >= high {
+                return None;
+            }
+            let middle = low + (high - low) / 2;
+            let entry = self.rva_u32(name_table.checked_add(middle.checked_mul(4)?)?)?;
+            match self.cstring(entry)?.as_slice().cmp(name.as_bytes()) {
+                std::cmp::Ordering::Equal => break middle,
+                std::cmp::Ordering::Less => low = middle + 1,
+                std::cmp::Ordering::Greater => high = middle,
+            }
+        };
+        let ordinal = self.rva_bytes(ordinals.checked_add(index.checked_mul(2)?)?)?;
+        let ordinal = u32::from(u16::from_le_bytes(ordinal));
+        let rva = self.rva_u32(functions.checked_add(ordinal.checked_mul(4)?)?)?;
+        if (directory.rva..directory.rva.saturating_add(directory.size)).contains(&rva) {
+            Some(Export::Forward(String::from_utf8(self.cstring(rva)?).ok()?))
+        } else {
+            Some(Export::Rva(rva))
+        }
+    }
+
+    fn optional(&self) -> Option<u32> {
+        self.nt.checked_add(24)
+    }
+
+    fn directories(&self) -> Option<u32> {
+        let offset = match self.kind()? {
+            PeKind::Pe32 => 96,
+            PeKind::Pe32Plus => 112,
+        };
+        self.optional()?.checked_add(offset)
+    }
+
+    fn section(&self, offset: u32) -> Option<Section> {
+        let raw: [u8; SECTION_HEADER_SIZE as usize] = self.header(offset)?;
+        let field =
+            |at: usize| u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+        let mut name = [0u8; 8];
+        name.copy_from_slice(&raw[..8]);
+        Some(Section {
+            name,
+            virtual_size: field(8),
+            rva: field(12),
+            raw_size: field(16),
+            raw_offset: field(20),
+            characteristics: field(36),
+        })
+    }
+
+    /// `N` bytes at a header offset, which is the same in both layouts.
+    fn header<const N: usize>(&self, offset: u32) -> Option<[u8; N]> {
+        let mut bytes = [0u8; N];
+        (self.source.read(offset, &mut bytes) == N).then_some(bytes)
+    }
+
+    fn header_u16(&self, offset: u32) -> Option<u16> {
+        self.header(offset).map(u16::from_le_bytes)
+    }
+
+    fn header_u32(&self, offset: u32) -> Option<u32> {
+        self.header(offset).map(u32::from_le_bytes)
+    }
+
+    fn rva_u32(&self, rva: u32) -> Option<u32> {
+        self.rva_bytes(rva).map(u32::from_le_bytes)
+    }
+
+    /// The NUL-terminated string at `rva`. It may end close to the end of the
+    /// image, so a short read counts as long as the terminator is in it.
+    fn cstring(&self, rva: u32) -> Option<Vec<u8>> {
+        let mut text = Vec::new();
+        let mut chunk = [0u8; EXPORT_NAME_CHUNK];
+        while text.len() < EXPORT_NAME_MAX {
+            let at = rva.checked_add(u32::try_from(text.len()).ok()?)?;
+            let copied = self.read_rva(at, &mut chunk);
+            let chunk = chunk.get(..copied).filter(|chunk| !chunk.is_empty())?;
+            match chunk.iter().position(|&byte| byte == 0) {
+                Some(end) => {
+                    text.extend_from_slice(&chunk[..end]);
+                    return Some(text);
+                }
+                None if copied < EXPORT_NAME_CHUNK => return None,
+                None => text.extend_from_slice(chunk),
+            }
+        }
+        None
+    }
+}
+
+pub fn pe_kind(pe_bytes: &[u8]) -> Option<PeKind> {
+    Pe::parse(pe_bytes, Layout::File)?.kind()
+}
+
+/// RVA of the export `name` of a PE file; forwarders have none.
+pub fn find_export_rva(pe_bytes: &[u8], name: &str) -> Option<u32> {
+    match Pe::parse(pe_bytes, Layout::File)?.export(name)? {
+        Export::Rva(rva) => Some(rva),
+        Export::Forward(_) => None,
+    }
 }
 
 /// Extract all section names from a PE file on disk.
 pub fn section_names(pe_bytes: &[u8]) -> Vec<String> {
-    let Some(dos_e_lfanew) = read_u32(pe_bytes, 0x3C) else {
+    let Some(pe) = Pe::parse(pe_bytes, Layout::File) else {
         return Vec::new();
     };
-    let dos_e_lfanew = dos_e_lfanew as usize;
-    if read_u32(pe_bytes, dos_e_lfanew) != Some(PE_SIGNATURE) {
-        return Vec::new();
-    }
-    let coff_start = dos_e_lfanew + 4;
-    let num_sections = match read_u16(pe_bytes, coff_start + 2) {
-        Some(n) => n as usize,
-        None => return Vec::new(),
-    };
-    let optional_hdr_size = match read_u16(pe_bytes, coff_start + 16) {
-        Some(n) => n as usize,
-        None => return Vec::new(),
-    };
-    let sections_start = coff_start + 20 + optional_hdr_size;
-
-    let mut names = Vec::with_capacity(num_sections);
-    for i in 0..num_sections {
-        let offset = sections_start + i * 40;
-        let Some(end) = offset.checked_add(SECTION_NAME_LEN) else {
-            break;
-        };
-        if end > pe_bytes.len() {
-            break;
-        }
-        let raw = &pe_bytes[offset..end];
-        let name = read_section_name(raw);
-        if !name.is_empty() {
-            names.push(name);
-        }
-    }
-    names
+    pe.sections()
+        .map(|section| read_section_name(&section.name))
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 pub fn denuvo_section_matches(sections: &[String]) -> Vec<&str> {
@@ -196,52 +408,6 @@ pub fn is_trigger_path(path: &Path) -> bool {
         .is_some_and(|name| is_trigger_name(&name.encode_utf16().collect::<Vec<_>>()))
 }
 
-fn rva_to_offset(
-    pe_bytes: &[u8],
-    sections_start: usize,
-    num_sections: usize,
-    rva: u32,
-) -> Option<u32> {
-    for i in 0..num_sections {
-        let sec = sections_start + i * 40;
-        let virt_addr = read_u32(pe_bytes, sec + 12)?;
-        let virt_size = read_u32(pe_bytes, sec + 8)?;
-        let raw_offset = read_u32(pe_bytes, sec + 20)?;
-
-        let Some(virt_end) = virt_addr.checked_add(virt_size) else {
-            continue;
-        };
-        if rva >= virt_addr && rva < virt_end {
-            return Some(raw_offset + (rva - virt_addr));
-        }
-    }
-    None
-}
-
-fn read_u16(data: &[u8], offset: usize) -> Option<u16> {
-    let bytes = data.get(offset..offset + 2)?;
-    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
-}
-
-fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
-    let bytes = data.get(offset..offset + 4)?;
-    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-fn read_cstring(data: &[u8], offset: usize) -> String {
-    let mut s = String::new();
-    let mut i = offset;
-    while i < data.len() {
-        let b = data[i];
-        if b == 0 {
-            break;
-        }
-        s.push(b as char);
-        i += 1;
-    }
-    s
-}
-
 fn read_section_name(raw: &[u8]) -> String {
     let mut s = String::new();
     for &b in raw {
@@ -279,12 +445,139 @@ fn ascii_char_eq_ci(wide: u16, ascii: u8) -> bool {
 mod tests {
     use super::*;
 
+    const EXPORTS: u32 = 0x2000;
+
+    fn put(image: &mut [u8], at: u32, bytes: &[u8]) {
+        image[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// A PE32+ DLL in file layout whose `.edata` section at RVA 0x2000 (file
+    /// offset 0x400) exports `Alpha`, the forwarder `Fwd` and `Zed`.
+    fn file_image() -> Vec<u8> {
+        let mut image = vec![0u8; 0x600];
+        put(&mut image, 0, b"MZ");
+        put(&mut image, 0x3c, &0x80u32.to_le_bytes());
+        put(&mut image, 0x80, b"PE\0\0");
+        put(&mut image, 0x84, &0x8664u16.to_le_bytes());
+        put(&mut image, 0x86, &1u16.to_le_bytes());
+        put(&mut image, 0x94, &0xf0u16.to_le_bytes());
+        put(&mut image, 0x98, &0x20bu16.to_le_bytes());
+        put(&mut image, 0x98 + 24, &0x1_8000_0000u64.to_le_bytes());
+        put(&mut image, 0x98 + 56, &0x3000u32.to_le_bytes());
+        put(&mut image, 0x98 + 108, &16u32.to_le_bytes());
+        put(&mut image, 0x108, &EXPORTS.to_le_bytes());
+        put(&mut image, 0x10c, &0x100u32.to_le_bytes());
+        let section = 0x98 + 0xf0;
+        put(&mut image, section, b".edata\0\0");
+        for (offset, value) in [
+            (8, 0x100u32),
+            (12, EXPORTS),
+            (16, 0x200),
+            (20, 0x400),
+            (36, 0x4000_0040),
+        ] {
+            put(&mut image, section + offset, &value.to_le_bytes());
+        }
+        let at = |rva: u32| rva - EXPORTS + 0x400;
+        put(&mut image, at(EXPORTS + 0x18), &3u32.to_le_bytes());
+        put(&mut image, at(EXPORTS + 0x1c), &0x2040u32.to_le_bytes());
+        put(&mut image, at(EXPORTS + 0x20), &0x2050u32.to_le_bytes());
+        put(&mut image, at(EXPORTS + 0x24), &0x2060u32.to_le_bytes());
+        for (index, (function, name)) in
+            [(0x1111u32, 0x2070u32), (0x2080, 0x2078), (0x3333, 0x20f0)]
+                .into_iter()
+                .enumerate()
+        {
+            let index = index as u32;
+            put(&mut image, at(0x2040 + index * 4), &function.to_le_bytes());
+            put(&mut image, at(0x2050 + index * 4), &name.to_le_bytes());
+            put(
+                &mut image,
+                at(0x2060 + index * 2),
+                &(index as u16).to_le_bytes(),
+            );
+        }
+        put(&mut image, at(0x2070), b"Alpha\0");
+        put(&mut image, at(0x2078), b"Fwd\0");
+        put(&mut image, at(0x2080), b"NTDLL.Target\0");
+        put(&mut image, at(0x20f0), b"Zed\0");
+        image
+    }
+
+    /// The same image as mapped, ending right after the name `Zed`.
+    fn mapped_image() -> Vec<u8> {
+        let file = file_image();
+        let mut image = vec![0u8; 0x20f4];
+        image[..0x400].copy_from_slice(&file[..0x400]);
+        image[EXPORTS as usize..].copy_from_slice(&file[0x400..0x4f4]);
+        image
+    }
+
     #[test]
-    fn read_helpers() {
-        let data = [0x01, 0x02, 0x03, 0x04];
-        assert_eq!(read_u16(&data, 0), Some(0x0201));
-        assert_eq!(read_u32(&data, 0), Some(0x04030201));
-        assert_eq!(read_u16(&data, 3), None);
+    fn reads_headers_and_sections() {
+        let image = file_image();
+        let pe = Pe::parse(image.as_slice(), Layout::File).unwrap();
+        assert_eq!(pe.machine(), Some(0x8664));
+        assert_eq!(pe.kind(), Some(PeKind::Pe32Plus));
+        assert_eq!(pe.image_base(), Some(0x1_8000_0000));
+        assert_eq!(pe.image_size(), Some(0x3000));
+        assert_eq!(
+            pe.data_directory(0),
+            Some(DataDirectory {
+                rva: EXPORTS,
+                size: 0x100
+            })
+        );
+        assert_eq!(pe.data_directory(16), None);
+        assert_eq!(pe.rva_to_offset(0x2010), Some(0x410));
+        assert_eq!(pe.rva_to_offset(0x2100), None);
+        assert_eq!(pe_kind(&image), Some(PeKind::Pe32Plus));
+        assert_eq!(section_names(&image), [".edata"]);
+        assert!(section_names(&image[..0x188 + 39]).is_empty());
+    }
+
+    #[test]
+    fn finds_exports_by_bisection_in_file_layout() {
+        let image = file_image();
+        assert_eq!(find_export_rva(&image, "Alpha"), Some(0x1111));
+        assert_eq!(find_export_rva(&image, "Zed"), Some(0x3333));
+        assert_eq!(find_export_rva(&image, "Fwd"), None);
+        assert_eq!(find_export_rva(&image, "Beta"), None);
+        assert_eq!(
+            Pe::parse(image.as_slice(), Layout::File)
+                .unwrap()
+                .export("Fwd"),
+            Some(Export::Forward("NTDLL.Target".to_owned()))
+        );
+    }
+
+    #[test]
+    fn finds_exports_through_a_mapped_reader() {
+        let image = mapped_image();
+        let read = |rva: u32, out: &mut [u8]| image.as_slice().read(rva, out);
+        let pe = Pe::parse(read, Layout::Mapped).unwrap();
+        assert_eq!(pe.export("Alpha"), Some(Export::Rva(0x1111)));
+        assert_eq!(
+            pe.export("Fwd"),
+            Some(Export::Forward("NTDLL.Target".to_owned()))
+        );
+        // The last name ends with the image, so its read comes back short.
+        assert_eq!(pe.export("Zed"), Some(Export::Rva(0x3333)));
+        assert_eq!(pe.export("Zee"), None);
+        let truncated = &image[..image.len() - 1];
+        let pe = Pe::parse(truncated, Layout::Mapped).unwrap();
+        assert_eq!(pe.export("Zed"), None);
+    }
+
+    #[test]
+    fn requires_both_signatures() {
+        let mut image = file_image();
+        image[0] = 0;
+        assert!(Pe::parse(image.as_slice(), Layout::File).is_none());
+        let mut image = file_image();
+        image[0x80] = 0;
+        assert!(Pe::parse(image.as_slice(), Layout::File).is_none());
+        assert!(Pe::parse(&image[..0x3e], Layout::File).is_none());
     }
 
     #[test]

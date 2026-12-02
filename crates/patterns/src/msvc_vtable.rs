@@ -15,32 +15,13 @@
 use std::collections::HashMap;
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind};
+use vapor_forge_pe::{Layout, Pe, PeKind, Section};
 
 /// Upper bound on instructions decoded from one proxy wrapper.
 const WRAPPER_SCAN_INSTRUCTIONS: usize = 160;
 const STRING_MAX: usize = 96;
 /// The `signature` field of an x64 Complete Object Locator.
 const COL_SIGNATURE_X64: u32 = 1;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PeSection {
-    pub name: [u8; 8],
-    pub rva: u32,
-    pub virtual_size: u32,
-    pub raw_offset: u32,
-    pub raw_size: u32,
-}
-
-impl PeSection {
-    pub fn name(&self) -> &str {
-        let end = self.name.iter().position(|&b| b == 0).unwrap_or(8);
-        std::str::from_utf8(&self.name[..end]).unwrap_or("")
-    }
-
-    fn contains(&self, rva: u32) -> bool {
-        rva >= self.rva && rva - self.rva < self.virtual_size
-    }
-}
 
 /// A 64-bit PE image, read either in file layout or as mapped in memory.
 pub struct PeImage<'a> {
@@ -49,7 +30,7 @@ pub struct PeImage<'a> {
     /// The address the image's absolute pointers are relative to: the
     /// preferred base for a file, the load address for a mapped module.
     base: u64,
-    sections: Vec<PeSection>,
+    sections: Vec<Section>,
 }
 
 impl<'a> PeImage<'a> {
@@ -80,15 +61,15 @@ impl<'a> PeImage<'a> {
         self.base
     }
 
-    pub fn sections(&self) -> &[PeSection] {
+    pub fn sections(&self) -> &[Section] {
         &self.sections
     }
 
-    pub fn section(&self, name: &str) -> Option<&PeSection> {
+    pub fn section(&self, name: &str) -> Option<&Section> {
         self.sections.iter().find(|section| section.name() == name)
     }
 
-    fn section_of(&self, rva: u32) -> Option<&PeSection> {
+    fn section_of(&self, rva: u32) -> Option<&Section> {
         self.sections.iter().find(|section| section.contains(rva))
     }
 
@@ -367,53 +348,16 @@ impl FunctionIndex {
     }
 }
 
-fn parse_headers(bytes: &[u8]) -> Result<(u64, Vec<PeSection>), String> {
-    let read_u16 = |offset: usize| -> Result<u16, String> {
-        bytes
-            .get(offset..offset + 2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .ok_or_else(|| "PE header is truncated".to_owned())
-    };
-    let read_u32 = |offset: usize| -> Result<u32, String> {
-        bytes
-            .get(offset..offset + 4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .ok_or_else(|| "PE header is truncated".to_owned())
-    };
-    if bytes.get(..2) != Some(b"MZ") {
-        return Err("missing MZ signature".to_owned());
-    }
-    let pe = read_u32(0x3c)? as usize;
-    if bytes.get(pe..pe + 4) != Some(b"PE\0\0") {
-        return Err("missing PE signature".to_owned());
-    }
-    let section_count = read_u16(pe + 6)? as usize;
-    let optional_size = read_u16(pe + 20)? as usize;
-    let optional = pe + 24;
-    if read_u16(optional)? != 0x20b {
+fn parse_headers(bytes: &[u8]) -> Result<(u64, Vec<Section>), String> {
+    let pe = Pe::parse(bytes, Layout::File).ok_or("missing MZ or PE signature")?;
+    if pe.kind() != Some(PeKind::Pe32Plus) {
         return Err("not a PE32+ image".to_owned());
     }
-    let image_base = bytes
-        .get(optional + 24..optional + 32)
-        .map(|b| u64::from_le_bytes(b.try_into().unwrap_or_default()))
-        .ok_or_else(|| "PE header is truncated".to_owned())?;
-    let mut sections = Vec::with_capacity(section_count);
-    let mut offset = optional + optional_size;
-    for _ in 0..section_count {
-        let mut name = [0u8; 8];
-        name.copy_from_slice(
-            bytes
-                .get(offset..offset + 8)
-                .ok_or_else(|| "section table is truncated".to_owned())?,
-        );
-        sections.push(PeSection {
-            name,
-            virtual_size: read_u32(offset + 8)?,
-            rva: read_u32(offset + 12)?,
-            raw_size: read_u32(offset + 16)?,
-            raw_offset: read_u32(offset + 20)?,
-        });
-        offset += 40;
+    let image_base = pe.image_base().ok_or("PE header is truncated")?;
+    let count = pe.section_count().ok_or("PE header is truncated")?;
+    let sections: Vec<Section> = pe.sections().collect();
+    if sections.len() != usize::from(count) {
+        return Err("section table is truncated".to_owned());
     }
     Ok((image_base, sections))
 }

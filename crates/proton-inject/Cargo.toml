@@ -17,3 +17,4 @@ libc.workspace = true
 
 [dev-dependencies]
 iced-x86.workspace = true
+vapor-forge-pe = { path = "../pe" }

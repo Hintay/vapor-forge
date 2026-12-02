@@ -35,6 +35,7 @@ vapor-forge-features = { path = "../features" }
 inotify.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+vapor-forge-pe = { path = "../pe" }
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",

@@ -1419,6 +1419,7 @@ dependencies = [
  "vapor-forge-memory",
  "vapor-forge-packet-capture",
  "vapor-forge-patterns",
+ "vapor-forge-pe",
  "vapor-forge-scripting",
  "vapor-forge-steam-native-abi",
  "vapor-forge-steam-protocol",
@@ -1463,6 +1464,7 @@ dependencies = [
  "thiserror",
  "toml",
  "ureq",
+ "vapor-forge-pe",
  "zip",
 ]
 

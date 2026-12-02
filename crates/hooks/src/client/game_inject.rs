@@ -13,6 +13,7 @@ use tracing::{debug, info, warn};
 use vapor_forge_config::{AppId, LibraryInjectEntry};
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::detour_or_return;
+use vapor_forge_pe::{Export, Layout, Pe, PeKind};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_BAD_LENGTH, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -307,14 +308,7 @@ fn pe_machine(path: &Path) -> Option<u16> {
     use std::io::Read;
     let mut header = [0u8; 0x400];
     let read = std::fs::File::open(path).ok()?.read(&mut header).ok()?;
-    let header = &header[..read];
-    let pe = u32::from_le_bytes(header.get(0x3c..0x40)?.try_into().ok()?) as usize;
-    if header.get(pe..pe + 4)? != b"PE\0\0" {
-        return None;
-    }
-    Some(u16::from_le_bytes(
-        header.get(pe + 4..pe + 6)?.try_into().ok()?,
-    ))
+    Pe::parse(&header[..read], Layout::File)?.machine()
 }
 
 /// An owned process handle.
@@ -596,11 +590,6 @@ fn remote_export(
     None
 }
 
-enum Export {
-    Rva(u32),
-    Forward(String),
-}
-
 /// A named export of a mapped PE image whose bytes `read` copies by RVA,
 /// returning how many it copied. Images of the other architecture have no
 /// exports here.
@@ -609,74 +598,15 @@ fn mapped_export(
     architecture: Architecture,
     symbol: &str,
 ) -> Option<Export> {
-    let u16_at = |rva: u32| {
-        let mut bytes = [0u8; 2];
-        (read(rva, &mut bytes) == bytes.len()).then(|| u16::from_le_bytes(bytes))
+    let pe = Pe::parse(read, Layout::Mapped)?;
+    let kind = match architecture {
+        Architecture::X86 => PeKind::Pe32,
+        Architecture::X64 => PeKind::Pe32Plus,
     };
-    let u32_at = |rva: u32| {
-        let mut bytes = [0u8; 4];
-        (read(rva, &mut bytes) == bytes.len()).then(|| u32::from_le_bytes(bytes))
-    };
-    // A name may end close to the end of the image, so a short read counts
-    // as long as the terminator is in it.
-    let cstring = |rva: u32| -> Option<Vec<u8>> {
-        let mut text = Vec::new();
-        let mut chunk = [0u8; 64];
-        while text.len() < 512 {
-            let at = rva.checked_add(u32::try_from(text.len()).ok()?)?;
-            let copied = read(at, &mut chunk);
-            let chunk = chunk.get(..copied).filter(|chunk| !chunk.is_empty())?;
-            match chunk.iter().position(|&byte| byte == 0) {
-                Some(end) => {
-                    text.extend_from_slice(&chunk[..end]);
-                    return Some(text);
-                }
-                None if copied < 64 => return None,
-                None => text.extend_from_slice(chunk),
-            }
-        }
-        None
-    };
-    let pe = u32_at(0x3c)?;
-    if u32_at(pe)? != u32::from_le_bytes(*b"PE\0\0") {
+    if pe.kind()? != kind {
         return None;
     }
-    let optional = pe.checked_add(24)?;
-    let directories = match (u16_at(optional)?, architecture) {
-        (0x10b, Architecture::X86) => optional + 96,
-        (0x20b, Architecture::X64) => optional + 112,
-        _ => return None,
-    };
-    let export_rva = u32_at(directories)?;
-    let export_size = u32_at(directories + 4)?;
-    if export_rva == 0 {
-        return None;
-    }
-    let names = u32_at(export_rva.checked_add(0x18)?)?;
-    let functions = u32_at(export_rva + 0x1c)?;
-    let name_table = u32_at(export_rva + 0x20)?;
-    let ordinals = u32_at(export_rva + 0x24)?;
-    // The name table is sorted, which the loader relies on as well.
-    let (mut low, mut high) = (0u32, names);
-    let index = loop {
-        if low >= high {
-            return None;
-        }
-        let middle = low + (high - low) / 2;
-        let name = cstring(u32_at(name_table.checked_add(middle.checked_mul(4)?)?)?)?;
-        match name.as_slice().cmp(symbol.as_bytes()) {
-            std::cmp::Ordering::Equal => break middle,
-            std::cmp::Ordering::Less => low = middle + 1,
-            std::cmp::Ordering::Greater => high = middle,
-        }
-    };
-    let ordinal = u32::from(u16_at(ordinals.checked_add(index.checked_mul(2)?)?)?);
-    let rva = u32_at(functions.checked_add(ordinal.checked_mul(4)?)?)?;
-    if (export_rva..export_rva.saturating_add(export_size)).contains(&rva) {
-        Some(Export::Forward(String::from_utf8(cstring(rva)?).ok()?))
-    } else {
-        Some(Export::Rva(rva))
-    }
+    pe.export(symbol)
 }
 
 /// Load `path` into process `pid` through a remote `LoadLibraryW` thread.
@@ -856,9 +786,12 @@ mod tests {
         let put = |image: &mut Vec<u8>, at: usize, bytes: &[u8]| {
             image[at..at + bytes.len()].copy_from_slice(bytes);
         };
+        put(&mut image, 0, b"MZ");
         put(&mut image, 0x3c, &0x40u32.to_le_bytes());
         put(&mut image, 0x40, b"PE\0\0");
+        put(&mut image, 0x54, &0xf0u16.to_le_bytes());
         put(&mut image, 0x58, &0x20bu16.to_le_bytes());
+        put(&mut image, 0xc4, &16u32.to_le_bytes());
         put(&mut image, 0xc8, &0x100u32.to_le_bytes());
         put(&mut image, 0xcc, &0x40u32.to_le_bytes());
         put(&mut image, 0x118, &1u32.to_le_bytes());
