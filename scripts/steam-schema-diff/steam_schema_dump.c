@@ -608,11 +608,15 @@ static int dump_file(const char *path, const char *out_dir) {
         fprintf(stderr, "%s: %s\n", path, strerror(errno));
         return 1;
     }
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    unsigned char *data = malloc(size + 1);
-    if (fread(data, 1, size, f) != (size_t)size)
+    long size = -1;
+    if (fseek(f, 0, SEEK_END) == 0)
+        size = ftell(f);
+    if (size < 0 || fseek(f, 0, SEEK_SET) != 0)
+        FATAL("cannot size %s", path);
+    unsigned char *data = malloc((size_t)size + 1);
+    if (!data)
+        FATAL("out of memory for %s", path);
+    if (fread(data, 1, (size_t)size, f) != (size_t)size)
         FATAL("short read on %s", path);
     fclose(f);
 
@@ -800,7 +804,11 @@ int main(int argc, char **argv) {
         if (pid == 0)
             _exit(dump_file(argv[i], argv[2]));
         int status = 0;
-        waitpid(pid, &status, 0);
+        if (pid < 0 || waitpid(pid, &status, 0) != pid) {
+            fprintf(stderr, "%s: harness did not run: %s\n", argv[i], strerror(errno));
+            failures++;
+            continue;
+        }
         if (!WIFEXITED(status) || WEXITSTATUS(status)) {
             fprintf(stderr, "%s: harness failed (status 0x%x)\n", argv[i], status);
             failures++;
