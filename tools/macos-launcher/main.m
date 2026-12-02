@@ -6,7 +6,9 @@
 // VAPOR_FORGE_LAUNCHER naming this app so the library can route Steam's own
 // restart after an update back through it. steam:// links and command-line
 // arguments are passed on; when the client already runs, steam_osx hands
-// them to it and exits, so no library is loaded for that.
+// them to it and exits, so no library is loaded for that. Steam's own restart
+// arrives with --vapor-forge-restart: the launcher then waits for the old
+// client to exit and starts the new one with the library.
 //
 // `VaporForgeSteam --login-item on|off|status` registers this app as a login
 // item through SMAppService instead of starting Steam. Started that way at
@@ -24,6 +26,9 @@ static NSString *const kClient =
     @"Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/steam_osx";
 static NSString *const kLog = @"Library/Logs/VaporForgeSteam.log";
 static NSString *const kSteamBundle = @"com.valvesoftware.steam";
+static NSString *const kRestartFlag = @"--vapor-forge-restart";
+/// How long a restart waits for the old client to exit.
+static const NSTimeInterval kRestartWait = 30;
 
 @interface Launcher : NSObject <NSApplicationDelegate>
 @property(strong) NSMutableArray<NSString *> *urls;
@@ -34,10 +39,6 @@ static NSString *const kSteamBundle = @"com.valvesoftware.steam";
 
 - (void)applicationWillFinishLaunching:(NSNotification *)notification {
     self.urls = [NSMutableArray array];
-    NSAppleEventDescriptor *launch = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
-    self.atLogin = launch.eventID == kAEOpenApplication &&
-                   [launch paramDescriptorForKeyword:keyAEPropData].enumCodeValue ==
-                       keyAELaunchedAsLogInItem;
     [[NSAppleEventManager sharedAppleEventManager]
         setEventHandler:self
             andSelector:@selector(getURL:withReplyEvent:)
@@ -53,6 +54,12 @@ static NSString *const kSteamBundle = @"com.valvesoftware.steam";
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    // The launch event is current only while AppKit handles it, which is when
+    // it posts this notification.
+    NSAppleEventDescriptor *launch = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+    self.atLogin = launch.eventID == kAEOpenApplication &&
+                   [launch paramDescriptorForKeyword:keyAEPropData].enumCodeValue ==
+                       keyAELaunchedAsLogInItem;
     int status = [self startClient];
     if (status != 0) {
         NSAlert *alert = [[NSAlert alloc] init];
@@ -95,7 +102,8 @@ static NSString *const kSteamBundle = @"com.valvesoftware.steam";
 - (BOOL)clientRunning {
     for (NSRunningApplication *app in
          [NSRunningApplication runningApplicationsWithBundleIdentifier:kSteamBundle]) {
-        if ([app.executableURL.lastPathComponent isEqualToString:@"steam_osx"]) {
+        if (!app.terminated &&
+            [app.executableURL.lastPathComponent isEqualToString:@"steam_osx"]) {
             return YES;
         }
     }
@@ -107,14 +115,20 @@ static NSString *const kSteamBundle = @"com.valvesoftware.steam";
     if (![[NSFileManager defaultManager] isExecutableFileAtPath:client]) {
         return ENOENT;
     }
-    BOOL running = [self clientRunning];
-
     NSMutableArray<NSString *> *arguments = [NSMutableArray arrayWithObject:client];
     NSArray<NSString *> *own = NSProcessInfo.processInfo.arguments;
+    BOOL restart = NO;
     for (NSUInteger index = 1; index < own.count; index++) {
-        if (![own[index] hasPrefix:@"-psn_"]) {
+        if ([own[index] isEqualToString:kRestartFlag]) {
+            restart = YES;
+        } else if (![own[index] hasPrefix:@"-psn_"]) {
             [arguments addObject:own[index]];
         }
+    }
+    BOOL running = [self clientRunning];
+    for (NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:kRestartWait];
+         restart && running && deadline.timeIntervalSinceNow > 0; running = [self clientRunning]) {
+        [NSThread sleepForTimeInterval:0.1];
     }
     if (self.atLogin) {
         [arguments addObject:@"-silent"];

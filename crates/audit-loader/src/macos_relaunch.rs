@@ -6,7 +6,8 @@
 //! so the restarted client would run without the library. When the client
 //! was started by the Vapor Forge launcher, which names itself in
 //! `VAPOR_FORGE_LAUNCHER`, the restart opens the launcher instead and keeps
-//! Steam's arguments.
+//! Steam's arguments, led by [`RESTART_FLAG`] so the launcher waits for this
+//! client to exit before starting the next one with the library.
 
 use core::ffi::{c_char, c_int, c_void, CStr};
 use std::ffi::CString;
@@ -20,6 +21,9 @@ static LAUNCHER: OnceLock<String> = OnceLock::new();
 const LAUNCHER_ENV: &CStr = c"VAPOR_FORGE_LAUNCHER";
 const RESTART_PREFIX: &str = "sleep 1; open -n";
 const ARGS_MARKER: &str = " --args";
+/// Tells the launcher the client is restarting itself. The launcher removes
+/// it from the client's arguments.
+const RESTART_FLAG: &str = "--vapor-forge-restart";
 
 /// Record the launcher that started this client.
 pub(super) fn remember_launcher() {
@@ -49,7 +53,12 @@ fn redirect_restart(command: &str, launcher: &str) -> Option<String> {
         return None;
     }
     let quoted = format!("'{}'", launcher.replace('\'', r"'\''"));
-    Some(format!("{RESTART_PREFIX} {quoted}{}", &rest[app_end..]))
+    let arguments = rest[app_end..]
+        .strip_prefix(ARGS_MARKER)
+        .unwrap_or_default();
+    Some(format!(
+        "{RESTART_PREFIX} {quoted}{ARGS_MARKER} {RESTART_FLAG}{arguments}"
+    ))
 }
 
 #[repr(C)]
@@ -149,11 +158,11 @@ mod tests {
                 LAUNCHER,
             )
             .as_deref(),
-            Some("sleep 1; open -n '/Applications/Vapor Forge Steam.app' --args -noarchrestart -foo")
+            Some("sleep 1; open -n '/Applications/Vapor Forge Steam.app' --args --vapor-forge-restart -noarchrestart -foo")
         );
         assert_eq!(
             redirect_restart("sleep 1; open -n /Applications/Steam.app", LAUNCHER).as_deref(),
-            Some("sleep 1; open -n '/Applications/Vapor Forge Steam.app'")
+            Some("sleep 1; open -n '/Applications/Vapor Forge Steam.app' --args --vapor-forge-restart")
         );
     }
 
@@ -161,7 +170,7 @@ mod tests {
     fn quotes_the_launcher_path_for_the_shell() {
         assert_eq!(
             redirect_restart("sleep 1; open -n /x --args -a", "/tmp/it's.app").as_deref(),
-            Some(r"sleep 1; open -n '/tmp/it'\''s.app' --args -a")
+            Some(r"sleep 1; open -n '/tmp/it'\''s.app' --args --vapor-forge-restart -a")
         );
     }
 
