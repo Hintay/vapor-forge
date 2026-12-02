@@ -881,8 +881,9 @@ impl Default for DebugSection {
 
 /// Online pattern hotfixes come from this repository's own pattern sources, so
 /// a Steam update can be answered by pushing a file instead of shipping a build.
-/// `{arch}` selects the per-architecture file; ordinary and steamrt are already
-/// covered inside it as `[[...variants]]`. An empty value disables the fetch.
+/// `{arch}` selects the per-architecture file; on x86 it tags the ubuntu12_32
+/// shapes with `family`, so one file serves both families. An empty value
+/// disables the fetch.
 fn default_patterns_url() -> String {
     "https://raw.githubusercontent.com/Hintay/vapor-forge/main/res/patterns/{arch}.toml".to_owned()
 }

@@ -6,8 +6,10 @@ use std::path::Path;
 use crate::Pattern;
 
 const HOTFIX_FORMAT: u32 = 1;
-const MAX_HOTFIX_VARIANTS_PER_PATTERN: usize = 8;
-const MAX_HOTFIX_SELECTED_VARIANTS: usize = 64;
+/// Shapes one family may choose between: two covers a calling-convention
+/// change, where old and new builds need different shapes.
+const MAX_SHAPES_PER_FAMILY: usize = 2;
+const MAX_HOTFIX_SELECTED_SHAPES: usize = 64;
 const MAX_HOTFIX_PATTERN_TOKENS: usize = 256;
 const MAX_HOTFIX_PROLOGUE_BYTES: usize = 64;
 
@@ -78,7 +80,7 @@ impl SteamBinaryFamily {
         }
     }
 
-    fn parse(value: &str) -> Result<Self, String> {
+    pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "ordinary" => Ok(Self::Ordinary),
             "steamrt" => Ok(Self::SteamRt),
@@ -121,7 +123,9 @@ pub struct PatternDef {
     pub prologue: Option<&'static [u8]>,
     pub callee_pattern: Option<&'static str>,
     pub pic_entry: bool,
-    pub steamrt_variant: bool,
+    /// The binary family this shape is for; `None` serves every family that
+    /// has no shape of its own.
+    pub family: Option<SteamBinaryFamily>,
     /// Which shared library this pattern targets ("steamclient" or "steamui").
     pub module: &'static str,
 }
@@ -148,7 +152,8 @@ pub struct RuntimePatternEntry {
     pub prologue: Option<Vec<u8>>,
     pub callee_pattern: Option<String>,
     pub pic_entry: bool,
-    pub steamrt_variant: bool,
+    /// See [`PatternDef::family`].
+    pub family: Option<SteamBinaryFamily>,
     pub module: String,
 }
 
@@ -519,6 +524,68 @@ fn parse_hotfix(text: &str) -> Result<ParsedHotfix, String> {
     })
 }
 
+/// Check the family tags of one pattern's shapes and add the shapes each of
+/// `families` selects to `selected`. Every shape must serve some family, and
+/// no family may choose between more than [`MAX_SHAPES_PER_FAMILY`].
+pub fn check_shape_families<T>(
+    name: &str,
+    shapes: &[T],
+    families: &[SteamBinaryFamily],
+    selected: &mut [usize; 2],
+    family_of: impl Fn(&T) -> Option<SteamBinaryFamily>,
+) -> Result<(), String> {
+    if families.is_empty() {
+        if shapes.iter().any(|shape| family_of(shape).is_some()) {
+            return Err(format!(
+                "pattern {name:?} tags a family on an architecture with one family"
+            ));
+        }
+        if shapes.len() > MAX_SHAPES_PER_FAMILY {
+            return Err(format!(
+                "pattern {name:?} has more than {MAX_SHAPES_PER_FAMILY} shapes"
+            ));
+        }
+        selected[0] = selected[0].saturating_add(shapes.len());
+        return check_selected_total(selected);
+    }
+    let mut served = vec![false; shapes.len()];
+    for &family in families {
+        let chosen = select_variants(shapes, Some(family), &family_of);
+        if chosen.len() > MAX_SHAPES_PER_FAMILY {
+            return Err(format!(
+                "pattern {name:?} has more than {MAX_SHAPES_PER_FAMILY} {} shapes",
+                family.as_str()
+            ));
+        }
+        for shape in &chosen {
+            if let Some(index) = shapes
+                .iter()
+                .position(|candidate| std::ptr::eq(candidate, *shape))
+            {
+                served[index] = true;
+            }
+        }
+        let slot = &mut selected[family as usize];
+        *slot = slot.saturating_add(chosen.len());
+    }
+    if served.contains(&false) {
+        return Err(format!("pattern {name:?} has a shape no family selects"));
+    }
+    check_selected_total(selected)
+}
+
+fn check_selected_total(selected: &[usize; 2]) -> Result<(), String> {
+    if selected
+        .iter()
+        .any(|&count| count > MAX_HOTFIX_SELECTED_SHAPES)
+    {
+        return Err(format!(
+            "patterns select more than {MAX_HOTFIX_SELECTED_SHAPES} shapes"
+        ));
+    }
+    Ok(())
+}
+
 fn validate_hotfix_entries(
     overrides: &HashMap<String, Vec<RuntimePatternEntry>>,
     target: PatternTarget,
@@ -529,51 +596,26 @@ fn validate_hotfix_entries(
     if overrides.is_empty() && target.architecture != PatternArchitecture::Win64 {
         return Err("hotfix contains no pattern entries".to_owned());
     }
-    let mut selected_variants = 0usize;
+    // Only x86 ships two families; elsewhere every shape is untagged.
+    let families: &[SteamBinaryFamily] = match (target.architecture, declared_family) {
+        (PatternArchitecture::X86, Some(family)) => &[family],
+        (PatternArchitecture::X86, None) => {
+            &[SteamBinaryFamily::Ordinary, SteamBinaryFamily::SteamRt]
+        }
+        _ => &[],
+    };
+    let mut selected = [0usize; 2];
     for (name, entries) in overrides {
         let Some(first) = entries.first() else {
             return Err(format!("hotfix pattern {name:?} has no variants"));
         };
-        let variant_count = entries.iter().filter(|entry| entry.steamrt_variant).count();
-        if variant_count > MAX_HOTFIX_VARIANTS_PER_PATTERN {
-            return Err(format!(
-                "hotfix pattern {name:?} exceeds {MAX_HOTFIX_VARIANTS_PER_PATTERN} variants"
-            ));
-        }
-        selected_variants = selected_variants.saturating_add(
-            if target.binary_family == SteamBinaryFamily::SteamRt && variant_count != 0 {
-                variant_count
-            } else {
-                1
-            },
-        );
-        if selected_variants > MAX_HOTFIX_SELECTED_VARIANTS {
-            return Err(format!(
-                "hotfix exceeds {MAX_HOTFIX_SELECTED_VARIANTS} selected variants"
-            ));
-        }
         if !is_registered(target.architecture, name, &first.module) {
             return Err(format!(
                 "hotfix pattern {name:?} is not registered for module {:?}",
                 first.module
             ));
         }
-        // A hotfix written for ordinary builds alone gets the strict shape; a
-        // file serving both families carries steamrt variants by design.
-        if declared_family == Some(SteamBinaryFamily::Ordinary) {
-            if entries.iter().any(|entry| entry.steamrt_variant) {
-                return Err(format!(
-                    "ordinary hotfix pattern {name:?} must use one wildcarded primary entry"
-                ));
-            }
-            let pattern = Pattern::parse(&first.pattern)
-                .map_err(|error| format!("invalid pattern for {name:?}: {error}"))?;
-            if !pattern.has_wildcard() {
-                return Err(format!(
-                    "ordinary hotfix pattern {name:?} must contain a wildcard"
-                ));
-            }
-        }
+        check_shape_families(name, entries, families, &mut selected, |entry| entry.family)?;
         for entry in entries {
             if entry.module != first.module {
                 return Err(format!(
@@ -677,32 +719,46 @@ fn select_runtime_variants(
     entries: &[RuntimePatternEntry],
     target: Option<PatternTarget>,
 ) -> Vec<&RuntimePatternEntry> {
-    select_variants(entries, target, |entry| entry.steamrt_variant)
+    select_variants(
+        entries,
+        target.map(|target| target.binary_family),
+        |entry| entry.family,
+    )
 }
 
 fn select_embedded_variants<'a>(
     entries: &[&'a PatternDef],
     target: Option<PatternTarget>,
 ) -> Vec<&'a PatternDef> {
-    select_variants(entries, target, |entry| entry.steamrt_variant)
-        .into_iter()
-        .copied()
-        .collect()
+    select_variants(
+        entries,
+        target.map(|target| target.binary_family),
+        |entry| entry.family,
+    )
+    .into_iter()
+    .copied()
+    .collect()
 }
 
-fn select_variants<T>(
+/// The shapes of one pattern that serve `family`: those tagged with it, or
+/// the untagged ones when it has none. Without a family every shape is kept.
+pub fn select_variants<T>(
     entries: &[T],
-    target: Option<PatternTarget>,
-    is_steamrt: impl Fn(&T) -> bool,
+    family: Option<SteamBinaryFamily>,
+    family_of: impl Fn(&T) -> Option<SteamBinaryFamily>,
 ) -> Vec<&T> {
-    let Some(target) = target else {
+    let Some(family) = family else {
         return entries.iter().collect();
     };
-    if target.binary_family == SteamBinaryFamily::SteamRt && entries.iter().any(&is_steamrt) {
-        entries.iter().filter(|entry| is_steamrt(entry)).collect()
+    let wanted = if entries.iter().any(|entry| family_of(entry) == Some(family)) {
+        Some(family)
     } else {
-        entries.iter().filter(|entry| !is_steamrt(entry)).collect()
-    }
+        None
+    };
+    entries
+        .iter()
+        .filter(|entry| family_of(entry) == wanted)
+        .collect()
 }
 
 fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, String> {
@@ -713,7 +769,7 @@ fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, 
     let mut current_name: Option<String> = None;
     let mut current_module: Option<String> = None;
     let mut current_is_variant = false;
-    let mut current_steamrt: Option<bool> = None;
+    let mut current_family: Option<SteamBinaryFamily> = None;
     let mut current_start_line = 0usize;
     let mut current_pattern: Option<String> = None;
     let mut current_follow: Option<FollowMode> = None;
@@ -732,7 +788,7 @@ fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, 
                  prologue: Option<Vec<u8>>,
                  callee_pattern: Option<String>,
                  pic_entry: Option<bool>,
-                 steamrt: Option<bool>|
+                 family: Option<SteamBinaryFamily>|
      -> Result<(), String> {
         let Some(name) = name else {
             return Ok(());
@@ -758,9 +814,7 @@ fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, 
             callee_pattern: callee_pattern
                 .or_else(|| inherited.and_then(|entry| entry.callee_pattern.clone())),
             pic_entry: pic_entry.unwrap_or_else(|| inherited.is_some_and(|entry| entry.pic_entry)),
-            // A variant is a steamrt shape unless it says otherwise; see the
-            // `steamrt` key in res/patterns.
-            steamrt_variant: is_variant && steamrt.unwrap_or(true),
+            family,
             module: module.clone(),
         };
         if !is_variant
@@ -798,13 +852,13 @@ fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, 
                 current_prologue.take(),
                 current_callee_pattern.take(),
                 current_pic_entry,
-                current_steamrt,
+                current_family,
             )?;
             current_follow = None;
             current_prologue = None;
             current_callee_pattern = None;
             current_pic_entry = None;
-            current_steamrt = None;
+            current_family = None;
             current_module = Some(module);
             current_name = Some(name);
             current_is_variant = is_variant;
@@ -840,11 +894,15 @@ fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, 
                     current_callee_pattern = Some(parse_quoted_string(value, line_no, key)?)
                 }
                 "pic_entry" => current_pic_entry = Some(parse_bool(value, line_no, key)?),
-                "steamrt" if current_is_variant => {
-                    current_steamrt = Some(parse_bool(value, line_no, key)?)
+                "family" if current_is_variant => {
+                    let value = parse_quoted_string(value, line_no, key)?;
+                    current_family = Some(
+                        SteamBinaryFamily::parse(&value)
+                            .map_err(|error| format!("line {line_no}: {error}"))?,
+                    );
                 }
-                "steamrt" => {
-                    return Err(format!("line {line_no}: steamrt applies only to a variant"));
+                "family" => {
+                    return Err(format!("line {line_no}: family applies only to a variant"));
                 }
                 _ => return Err(format!("line {line_no}: unknown key {key:?}")),
             }
@@ -868,7 +926,7 @@ fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, 
         current_prologue,
         current_callee_pattern,
         current_pic_entry,
-        current_steamrt,
+        current_family,
     )?;
 
     Ok(result)
@@ -978,8 +1036,8 @@ mod tests {
             for name in REQUIRED {
                 entries
                     .iter()
-                    .find(|(entry_name, entry)| entry_name == name && !entry.steamrt_variant)
-                    .unwrap_or_else(|| panic!("{architecture} has no primary pattern for {name}"));
+                    .find(|(entry_name, entry)| entry_name == name && entry.family.is_none())
+                    .unwrap_or_else(|| panic!("{architecture} has no untagged shape for {name}"));
             }
         }
     }
@@ -1108,7 +1166,7 @@ pattern = "E9 ? ? ? ?"
     }
 
     #[test]
-    fn ordinary_variant_is_selected_with_the_primary() {
+    fn family_shapes_replace_the_untagged_ones() {
         let toml = r#"
 [steamclient."SetEnvString"]
 pattern = "AA ? CC"
@@ -1117,7 +1175,7 @@ pattern = "AA ? CC"
 pattern = "DD ? FF"
 
 [[steamclient."SetEnvString".variants]]
-steamrt = false
+family = "ordinary"
 follow = "entry"
 pattern = "11 ? 33"
 "#;
@@ -1127,6 +1185,7 @@ pattern = "11 ? 33"
             .map(|(_, entry)| entry)
             .collect();
         assert_eq!(entries[2].follow, FollowMode::Entry);
+        assert_eq!(entries[2].family, Some(SteamBinaryFamily::Ordinary));
         let target = |binary_family| {
             Some(PatternTarget {
                 architecture: PatternArchitecture::X86,
@@ -1145,27 +1204,28 @@ pattern = "11 ? 33"
                 &entries,
                 target(SteamBinaryFamily::Ordinary)
             )),
-            ["AA ? CC", "11 ? 33"]
+            ["11 ? 33"]
         );
         assert_eq!(
             patterns(select_runtime_variants(
                 &entries,
                 target(SteamBinaryFamily::SteamRt)
             )),
-            ["DD ? FF"]
+            ["AA ? CC", "DD ? FF"]
         );
+        assert_eq!(patterns(select_runtime_variants(&entries, None)).len(), 3);
     }
 
     #[test]
-    fn steamrt_key_is_rejected_on_a_primary() {
+    fn family_key_is_rejected_on_a_primary() {
         let toml = r#"
 [steamclient."SetEnvString"]
-steamrt = false
+family = "ordinary"
 pattern = "AA ? CC"
 "#;
         let error = parse_toml_patterns(toml).err().unwrap();
         assert!(
-            error.contains("steamrt applies only to a variant"),
+            error.contains("family applies only to a variant"),
             "{error}"
         );
     }
@@ -1291,8 +1351,7 @@ pattern = "AA ? CC"
 
     #[test]
     fn family_neutral_hotfix_serves_both_families_of_its_architecture() {
-        // No binary_family: the steamrt variant and the literal primary are what
-        // a full pattern file carries, not mistakes in a targeted hotfix.
+        // No binary_family: a full pattern file serves every family.
         let text = r#"
 [hotfix]
 format = 1
@@ -1465,13 +1524,13 @@ pattern = "DD EE FF"
     }
 
     #[test]
-    fn runtime_target_separates_ordinary_and_steamrt_variants() {
+    fn runtime_target_separates_ordinary_and_steamrt_shapes() {
         let ordinary = PatternRegistry::embedded_for_target(PatternTarget {
-            architecture: PatternArchitecture::X86_64,
+            architecture: PatternArchitecture::X86,
             binary_family: SteamBinaryFamily::Ordinary,
         });
         let steamrt = PatternRegistry::embedded_for_target(PatternTarget {
-            architecture: PatternArchitecture::X86_64,
+            architecture: PatternArchitecture::X86,
             binary_family: SteamBinaryFamily::SteamRt,
         });
         let ordinary_entry = ordinary
@@ -1486,85 +1545,100 @@ pattern = "DD EE FF"
         assert_ne!(ordinary_entry.pattern(), steamrt_entry.pattern());
     }
 
-    #[test]
-    fn ordinary_hotfix_rejects_variants() {
-        let text = r#"
-[hotfix]
-format = 1
-revision = 1
-architecture = "x86_64"
-binary_family = "ordinary"
+    fn hotfix_error(architecture: &str, family: Option<&str>, body: &str) -> String {
+        let declared = family
+            .map(|family| format!("binary_family = \"{family}\"\n"))
+            .unwrap_or_default();
+        let text =
+            format!("[hotfix]\nformat = 1\narchitecture = \"{architecture}\"\n{declared}\n{body}");
+        let target = PatternTarget {
+            architecture: PatternArchitecture::parse(architecture).unwrap(),
+            binary_family: family
+                .map(|family| SteamBinaryFamily::parse(family).unwrap())
+                .unwrap_or(SteamBinaryFamily::SteamRt),
+        };
+        PatternRegistry::from_hotfix_text(&text, target)
+            .err()
+            .unwrap()
+    }
 
+    #[test]
+    fn hotfix_family_tags_are_x86_only() {
+        let error = hotfix_error(
+            "x86_64",
+            None,
+            r#"
 [steamclient."CUser::CheckAppOwnership"]
-pattern = "AA BB CC"
+pattern = "AA ? CC"
 
 [[steamclient."CUser::CheckAppOwnership".variants]]
-pattern = "DD EE FF"
-"#;
-        let expected = PatternTarget {
-            architecture: PatternArchitecture::X86_64,
-            binary_family: SteamBinaryFamily::Ordinary,
-        };
-        let error = PatternRegistry::from_hotfix_text(text, expected)
-            .err()
-            .unwrap();
-        assert!(error.contains("must use one wildcarded primary"));
-    }
-
-    #[test]
-    fn ordinary_hotfix_rejects_a_fully_literal_primary() {
-        let text = r#"
-[hotfix]
-format = 1
-revision = 1
-architecture = "x86_64"
-binary_family = "ordinary"
-
-[steamclient."CUser::CheckAppOwnership"]
-pattern = "AA BB CC"
-"#;
-        let expected = PatternTarget {
-            architecture: PatternArchitecture::X86_64,
-            binary_family: SteamBinaryFamily::Ordinary,
-        };
-        let error = PatternRegistry::from_hotfix_text(text, expected)
-            .err()
-            .unwrap();
-        assert!(error.contains("must contain a wildcard"));
-    }
-
-    #[test]
-    fn steamrt_hotfix_rejects_excessive_variants() {
-        let mut text = String::from(
-            r#"
-[hotfix]
-format = 1
-revision = 1
-architecture = "x86_64"
-binary_family = "steamrt"
-
-[steamclient."CUser::CheckAppOwnership"]
-pattern = "AA BB CC"
+family = "ordinary"
+pattern = "DD ? FF"
 "#,
         );
-        for _ in 0..=MAX_HOTFIX_VARIANTS_PER_PATTERN {
-            text.push_str(
-                r#"
+        assert!(error.contains("architecture with one family"), "{error}");
+    }
+
+    #[test]
+    fn hotfix_shapes_must_serve_a_declared_family() {
+        // An ordinary hotfix never selects the untagged shape here.
+        let error = hotfix_error(
+            "x86",
+            Some("ordinary"),
+            r#"
+[steamclient."CUser::CheckAppOwnership"]
+pattern = "AA ? CC"
+
 [[steamclient."CUser::CheckAppOwnership".variants]]
-pattern = "AA BB CC"
+family = "ordinary"
+pattern = "DD ? FF"
 "#,
-            );
-        }
-        let target = PatternTarget {
-            architecture: PatternArchitecture::X86_64,
-            binary_family: SteamBinaryFamily::SteamRt,
+        );
+        assert!(error.contains("a shape no family selects"), "{error}");
+    }
+
+    #[test]
+    fn hotfix_limits_the_shapes_of_each_family() {
+        // Tagged shapes count against their family, untagged ones against
+        // every family without its own.
+        let shape = |family: &str| {
+            format!(
+                "\n[[steamclient.\"CUser::CheckAppOwnership\".variants]]\n{family}pattern = \"DD ? FF\"\n"
+            )
         };
+        let primary = "[steamclient.\"CUser::CheckAppOwnership\"]\npattern = \"AA ? CC\"\n";
+        let ordinary = "family = \"ordinary\"\n";
+        let error = hotfix_error(
+            "x86",
+            None,
+            &format!(
+                "{primary}{}{}{}",
+                shape(ordinary),
+                shape(ordinary),
+                shape(ordinary)
+            ),
+        );
+        assert!(error.contains("more than 2 ordinary shapes"), "{error}");
+        let error = hotfix_error(
+            "x86_64",
+            None,
+            &format!("{primary}{}{}", shape(""), shape("")),
+        );
+        assert!(error.contains("more than 2 shapes"), "{error}");
 
-        let error = PatternRegistry::from_hotfix_text(&text, target)
-            .err()
-            .unwrap();
-
-        assert!(error.contains("exceeds 8 variants"));
+        let text = format!(
+            "[hotfix]\nformat = 1\narchitecture = \"x86\"\n\n{primary}{}{}{}",
+            shape(""),
+            shape(ordinary),
+            shape(ordinary)
+        );
+        for binary_family in [SteamBinaryFamily::Ordinary, SteamBinaryFamily::SteamRt] {
+            let target = PatternTarget {
+                architecture: PatternArchitecture::X86,
+                binary_family,
+            };
+            PatternRegistry::from_hotfix_text(&text, target).unwrap();
+        }
     }
 
     #[test]

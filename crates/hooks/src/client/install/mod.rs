@@ -386,8 +386,7 @@ fn validate_live_hotfix(
 /// dozens of them.
 pub(crate) const MAX_TARGET_MAPPINGS: usize = 4096;
 
-/// macOS ships one build of each library; its patterns have no steamrt
-/// variants.
+/// macOS ships one build of each library; its patterns tag no family.
 #[cfg(target_os = "macos")]
 fn current_pattern_target(_module: &str, _code: &CodeRegion) -> Option<PatternTarget> {
     Some(PatternTarget {

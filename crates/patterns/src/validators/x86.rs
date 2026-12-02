@@ -2565,8 +2565,8 @@ fn decoded_evidence<T>(result: Result<T, &'static str>) -> Evidence {
 /// `CWorkThreadPool::AddWorkItem`: builds differ in whether the pool-state byte
 /// is spilled before the test, in that byte's offset and in the frame size, so
 /// the patterns stop at the pool-state read and wildcard both. The x86_64
-/// steamrt shape starts past the register saves, whose count differs between
-/// builds, and `entry` walks back to the real entry.
+/// pattern starts past the register saves, whose count differs between builds,
+/// and `entry` walks back to the real entry.
 fn validate_work_thread_pool_add_work_item32(code: &[u8], offset: usize) -> Option<&'static str> {
     evidence_result(
         work_thread_pool_add_work_item32_evidence(code, offset),

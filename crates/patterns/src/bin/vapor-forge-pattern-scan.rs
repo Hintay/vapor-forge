@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use vapor_forge_patterns::elf::{ElfImage, ExecutableSegment};
 use vapor_forge_patterns::macho::is_macho;
 use vapor_forge_patterns::registry::{
-    parse_toml_patterns, FollowMode, PatternDef, RuntimePatternEntry, EMBEDDED_PATTERNS,
+    parse_toml_patterns, FollowMode, PatternDef, RuntimePatternEntry, SteamBinaryFamily,
+    EMBEDDED_PATTERNS,
 };
 use vapor_forge_patterns::scan::{
     group_variants, resolve_entry_group_with, select_variants_for_library_path, CodeView,
@@ -203,7 +204,7 @@ struct ScanEntry {
     prologue: Option<Vec<u8>>,
     callee_pattern: Option<String>,
     pic_entry: bool,
-    steamrt_variant: bool,
+    family: Option<SteamBinaryFamily>,
     module: String,
 }
 
@@ -216,7 +217,7 @@ impl<'a> From<&'a ScanEntry> for PatternRef<'a> {
             prologue: entry.prologue.as_deref(),
             callee_pattern: entry.callee_pattern.as_deref(),
             pic_entry: entry.pic_entry,
-            steamrt_variant: entry.steamrt_variant,
+            family: entry.family,
             module: &entry.module,
         }
     }
@@ -231,7 +232,7 @@ impl From<&PatternDef> for ScanEntry {
             prologue: entry.prologue.map(<[u8]>::to_vec),
             callee_pattern: entry.callee_pattern.map(str::to_owned),
             pic_entry: entry.pic_entry,
-            steamrt_variant: entry.steamrt_variant,
+            family: entry.family,
             module: entry.module.to_owned(),
         }
     }
@@ -246,7 +247,7 @@ impl From<(String, RuntimePatternEntry)> for ScanEntry {
             prologue: entry.prologue,
             callee_pattern: entry.callee_pattern,
             pic_entry: entry.pic_entry,
-            steamrt_variant: entry.steamrt_variant,
+            family: entry.family,
             module: entry.module,
         }
     }

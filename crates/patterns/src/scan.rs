@@ -3,7 +3,10 @@ use std::path::{Path, PathBuf};
 
 use crate::elf::ElfImage;
 use crate::macho::{is_macho, MachCpu, MachOImage};
-use crate::registry::{FollowMode, PatternDef, PatternVariantLookup, RuntimePatternEntry};
+use crate::registry::{
+    select_variants, FollowMode, PatternDef, PatternVariantLookup, RuntimePatternEntry,
+    SteamBinaryFamily,
+};
 use crate::{
     arm64, find_entry_pushes, find_prologue_upwards, follow_last_call_before_ret,
     follow_relative_call, Pattern,
@@ -150,7 +153,7 @@ pub struct PatternRef<'a> {
     pub prologue: Option<&'a [u8]>,
     pub callee_pattern: Option<&'a str>,
     pub pic_entry: bool,
-    pub steamrt_variant: bool,
+    pub family: Option<SteamBinaryFamily>,
     pub module: &'a str,
 }
 
@@ -163,7 +166,7 @@ impl<'a> From<&'a PatternDef> for PatternRef<'a> {
             prologue: entry.prologue,
             callee_pattern: entry.callee_pattern,
             pic_entry: entry.pic_entry,
-            steamrt_variant: entry.steamrt_variant,
+            family: entry.family,
             module: entry.module,
         }
     }
@@ -181,7 +184,7 @@ impl<'a> PatternRef<'a> {
                 prologue: entry.prologue.as_deref(),
                 callee_pattern: entry.callee_pattern.as_deref(),
                 pic_entry: entry.pic_entry,
-                steamrt_variant: entry.steamrt_variant,
+                family: entry.family,
                 module: &entry.module,
             },
         }
@@ -197,7 +200,7 @@ impl<'a> From<&'a (String, RuntimePatternEntry)> for PatternRef<'a> {
             prologue: entry.prologue.as_deref(),
             callee_pattern: entry.callee_pattern.as_deref(),
             pic_entry: entry.pic_entry,
-            steamrt_variant: entry.steamrt_variant,
+            family: entry.family,
             module: &entry.module,
         }
     }
@@ -257,12 +260,6 @@ pub enum PatternScanStatus {
     Fail,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LibraryFamily {
-    Ordinary,
-    SteamRt,
-}
-
 impl PatternScanStatus {
     pub fn label(self) -> &'static str {
         match self {
@@ -310,7 +307,7 @@ pub fn scan_module(
     })
 }
 
-/// Select the ordinary wildcard entry or the steamrt variants for each group.
+/// Select, for each group, the shapes that serve the library's family.
 pub fn select_variants_for_library_path<'a>(
     entries: &[PatternRef<'a>],
     path: &Path,
@@ -319,24 +316,19 @@ pub fn select_variants_for_library_path<'a>(
         .components()
         .filter_map(|part| part.as_os_str().to_str())
         .fold(None, |family, component| match component {
-            "steamrt32" | "steamrt64" | "steamrtarm64" => Some(LibraryFamily::SteamRt),
+            "steamrt32" | "steamrt64" | "steamrtarm64" => Some(SteamBinaryFamily::SteamRt),
             "ubuntu12_32" | "ubuntu12_64" | "linux32" | "linux64" if family.is_none() => {
-                Some(LibraryFamily::Ordinary)
+                Some(SteamBinaryFamily::Ordinary)
             }
             _ => family,
         });
-    let Some(family) = family else {
-        return entries.to_vec();
-    };
-
     group_variants(entries)
         .into_iter()
         .flat_map(|group| {
-            let use_steamrt =
-                family == LibraryFamily::SteamRt && group.iter().any(|entry| entry.steamrt_variant);
-            group
+            select_variants(&group, family, |entry| entry.family)
                 .into_iter()
-                .filter(move |entry| entry.steamrt_variant == use_steamrt)
+                .copied()
+                .collect::<Vec<_>>()
         })
         .collect()
 }
@@ -809,7 +801,7 @@ mod tests {
         prologue: None,
         callee_pattern: None,
         pic_entry: false,
-        steamrt_variant: false,
+        family: None,
         module: "steamclient",
     };
 
@@ -820,7 +812,7 @@ mod tests {
         prologue: None,
         callee_pattern: None,
         pic_entry: false,
-        steamrt_variant: true,
+        family: Some(SteamBinaryFamily::Ordinary),
         module: "steamclient",
     };
 
@@ -831,7 +823,7 @@ mod tests {
         prologue: None,
         callee_pattern: None,
         pic_entry: false,
-        steamrt_variant: false,
+        family: None,
         module: "steamclient",
     };
 
@@ -842,7 +834,7 @@ mod tests {
         prologue: None,
         callee_pattern: None,
         pic_entry: false,
-        steamrt_variant: false,
+        family: None,
         module: "steamclient",
     };
 
@@ -947,12 +939,14 @@ mod tests {
             &entries,
             Path::new("/steam/steamrt64/steamclient.so"),
         );
+        let unknown = select_variants_for_library_path(&entries, Path::new("/tmp/steamclient.so"));
         assert_eq!(ordinary_x86.len(), 1);
-        assert_eq!(ordinary_x86[0].pattern, VARIANT_A.pattern);
+        assert_eq!(ordinary_x86[0].pattern, VARIANT_B.pattern);
         assert_eq!(ordinary_x64.len(), 1);
-        assert_eq!(ordinary_x64[0].pattern, VARIANT_A.pattern);
+        assert_eq!(ordinary_x64[0].pattern, VARIANT_B.pattern);
         assert_eq!(steamrt.len(), 1);
-        assert_eq!(steamrt[0].pattern, VARIANT_B.pattern);
+        assert_eq!(steamrt[0].pattern, VARIANT_A.pattern);
+        assert_eq!(unknown.len(), 2);
     }
 
     #[test]
@@ -995,7 +989,7 @@ mod tests {
             prologue: None,
             callee_pattern: None,
             pic_entry: false,
-            steamrt_variant: false,
+            family: None,
             module: "steamclient",
         }
     }

@@ -174,7 +174,7 @@ pub(crate) fn resolve_pattern_entry(
             prologue: variant.prologue_bytes(),
             callee_pattern: variant.callee_pattern(),
             pic_entry: variant.pic_entry(),
-            steamrt_variant: false,
+            family: None,
             module: variant.module(),
         })
         .collect::<Vec<_>>();

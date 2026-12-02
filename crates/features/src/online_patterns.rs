@@ -371,9 +371,9 @@ fn expand_source_url(template: &str, target: PatternTarget) -> Result<String, St
     if !template.contains("{arch}") {
         return Err("patterns_url must contain {arch}".to_owned());
     }
-    // `{family}` is optional: a pattern file carries ordinary and steamrt as
-    // in-file `[[...variants]]` entries picked at match time, so one file per
-    // architecture already serves both. A template may still split by family.
+    // `{family}` is optional: a pattern file tags family-specific shapes and
+    // they are picked at match time, so one file per architecture already
+    // serves both. A template may still split by family.
     let expanded = template
         .replace("{arch}", target.architecture.as_str())
         .replace("{family}", target.binary_family.as_str());
@@ -794,8 +794,8 @@ pattern = "{pattern}"
 
     #[test]
     fn url_template_may_omit_family() {
-        // One file per architecture is the normal shape: ordinary and steamrt
-        // are variants inside it, so demanding {family} would force two
+        // One file per architecture is the normal layout: family-specific
+        // shapes are tagged inside it, so demanding {family} would force two
         // byte-identical files.
         let expanded =
             expand_source_url("https://patterns.example/patterns/{arch}.toml", NAMED).unwrap();
