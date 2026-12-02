@@ -16,6 +16,19 @@ use windows_sys::Win32::System::Threading::{
 };
 
 pub(super) fn read_memory(address: usize, destination: &mut [u8]) -> usize {
+    if let Some(read) = copy_memory(address, destination) {
+        return read;
+    }
+    // A range running into an unreadable page fails as a whole, so the
+    // readable prefix is read on its own.
+    let readable = readable_end(address).map_or(0, |end| end - address);
+    if readable == 0 || readable >= destination.len() {
+        return 0;
+    }
+    copy_memory(address, &mut destination[..readable]).unwrap_or(0)
+}
+
+fn copy_memory(address: usize, destination: &mut [u8]) -> Option<usize> {
     let mut read = 0usize;
     // SAFETY: destination is writable for its full length; ReadProcessMemory
     // validates the source range and reports failure instead of faulting.
@@ -28,11 +41,7 @@ pub(super) fn read_memory(address: usize, destination: &mut [u8]) -> usize {
             &mut read,
         )
     };
-    if ok == 0 {
-        0
-    } else {
-        read
-    }
+    (ok != 0).then_some(read)
 }
 
 pub(super) fn range_access(address: usize, len: usize) -> Option<super::RangeAccess> {
@@ -465,4 +474,37 @@ fn parse_notifications(
         offset += record.NextEntryOffset as usize;
     }
     events
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+        PAGE_NOACCESS, PAGE_READWRITE,
+    };
+
+    #[test]
+    fn read_memory_returns_the_readable_prefix() {
+        const PAGE: usize = 0x1000;
+        // SAFETY: a fresh two-page allocation, released below.
+        let base = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        let mut old = 0;
+        // SAFETY: the second page belongs to the allocation above.
+        let protected =
+            unsafe { VirtualProtect((base + PAGE) as *const _, PAGE, PAGE_NOACCESS, &mut old) };
+        assert_ne!(protected, 0);
+        let mut out = [0u8; 16];
+        assert_eq!(super::read_memory(base + PAGE - 8, &mut out), 8);
+        assert_eq!(super::read_memory(base + PAGE, &mut out), 0);
+        // SAFETY: releases the allocation made above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
 }
