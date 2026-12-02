@@ -8,6 +8,7 @@ use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
 use super::{names, Abi, Analysis, Value, FILE_WRITE_LIMIT, PACKAGE_INFO_ALLOCATION};
 use crate::cnet_packet::{self, PacketFields};
 use crate::depot_key_loader;
+use crate::x86::{has_immediate, near_call_target};
 
 impl Analysis<'_> {
     /// Check that `function` is the target `name`.
@@ -62,7 +63,7 @@ impl Analysis<'_> {
                 && instruction.op0_kind() == OpKind::Memory
                 && instruction.memory_displacement64() == 0x14
                 && instruction.memory_index() != Register::None
-                && Self::has_immediate(instruction, 0x50)
+                && has_immediate(instruction, 0x50)
         });
         site_license_filter && Self::rebuilds_and_notifies(&body)
     }
@@ -170,10 +171,7 @@ impl Analysis<'_> {
         });
         let direct_calls = body
             .iter()
-            .filter(|instruction| {
-                instruction.flow_control() == FlowControl::Call
-                    && instruction.op0_kind() == OpKind::NearBranch64
-            })
+            .filter(|instruction| near_call_target(instruction).is_some())
             .count();
         element_size && adds_count && direct_calls == 1
     }
@@ -181,8 +179,7 @@ impl Analysis<'_> {
     /// `FileWrite(app, root, file, data, size)` refuses data over 100 MB.
     fn is_file_write(&self, function: u32) -> bool {
         let limited = self.code(function, 0x100).iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Cmp
-                && Self::has_immediate(instruction, FILE_WRITE_LIMIT)
+            instruction.mnemonic() == Mnemonic::Cmp && has_immediate(instruction, FILE_WRITE_LIMIT)
         });
         limited
             && self.text.trace(function).is_some_and(|trace| {
@@ -214,7 +211,7 @@ impl Analysis<'_> {
         let has_bits = body.iter().any(|instruction| {
             instruction.mnemonic() == Mnemonic::Or
                 && on_change(instruction, super::CHANGE_HAS_BITS)
-                && Self::has_immediate(instruction, 1)
+                && has_immediate(instruction, 1)
         });
         let overview = body.iter().any(|instruction| {
             instruction.mnemonic() == Mnemonic::Lea
@@ -224,7 +221,7 @@ impl Analysis<'_> {
             instruction.mnemonic() == Mnemonic::Mov
                 && instruction.op0_kind() == OpKind::Memory
                 && on_change(instruction, super::CHANGE_FULL_UPDATE)
-                && Self::has_immediate(instruction, 1)
+                && has_immediate(instruction, 1)
         });
         has_bits && overview && full_update
     }
@@ -237,7 +234,7 @@ impl Analysis<'_> {
         let body = self.code(function, 0x800);
         let length_markers = [0x7e, 0x7f].into_iter().all(|marker| {
             body.iter().any(|instruction| {
-                instruction.mnemonic() == Mnemonic::Or && Self::has_immediate(instruction, marker)
+                instruction.mnemonic() == Mnemonic::Or && has_immediate(instruction, marker)
             })
         }) && Self::compares_with(&body, 0x7e);
         // Client frames are masked: payload bytes are XORed with the key.
@@ -259,7 +256,7 @@ impl Analysis<'_> {
             instruction.mnemonic() == mnemonic
                 && instruction.op0_kind() == OpKind::Register
                 && Some(instruction.op0_register().full_register()) == opcode
-                && Self::has_immediate(instruction, value)
+                && has_immediate(instruction, value)
         };
         let header = body
             .iter()
@@ -325,11 +322,8 @@ impl Analysis<'_> {
     fn direct_callees(body: &[Instruction]) -> Vec<u32> {
         let mut callees: Vec<u32> = body
             .iter()
-            .filter(|instruction| {
-                instruction.flow_control() == FlowControl::Call
-                    && instruction.op0_kind() == OpKind::NearBranch64
-            })
-            .map(|instruction| instruction.near_branch_target() as u32)
+            .filter_map(near_call_target)
+            .map(|target| target as u32)
             .collect();
         callees.sort_unstable();
         callees.dedup();
@@ -338,7 +332,7 @@ impl Analysis<'_> {
 
     fn compares_with(body: &[Instruction], value: u64) -> bool {
         body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Cmp && Self::has_immediate(instruction, value)
+            instruction.mnemonic() == Mnemonic::Cmp && has_immediate(instruction, value)
         })
     }
 
@@ -357,7 +351,7 @@ impl Analysis<'_> {
             instruction.mnemonic() == mnemonic
                 && Self::has_memory_operand(instruction)
                 && instruction.memory_displacement64() == displacement
-                && Self::has_immediate(instruction, value)
+                && has_immediate(instruction, value)
         })
     }
 
@@ -379,11 +373,9 @@ impl Analysis<'_> {
     fn is_mark_license_as_changed(&self, function: u32) -> bool {
         let body = self.code(function, 0x400);
         let hashed = body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Imul
-                && Self::has_immediate(instruction, 0x85eb_ca6b)
+            instruction.mnemonic() == Mnemonic::Imul && has_immediate(instruction, 0x85eb_ca6b)
         }) && body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Imul
-                && Self::has_immediate(instruction, 0xc2b2_ae35)
+            instruction.mnemonic() == Mnemonic::Imul && has_immediate(instruction, 0xc2b2_ae35)
         });
         let flag = body.iter().any(|instruction| {
             instruction.mnemonic() == Mnemonic::Mov
@@ -440,11 +432,8 @@ impl Analysis<'_> {
         let body = self.code(function, 0x2000);
         let ownership_checks = body
             .iter()
-            .filter(|instruction| {
-                instruction.flow_control() == FlowControl::Call
-                    && instruction.op0_kind() == OpKind::NearBranch64
-            })
-            .map(|instruction| instruction.near_branch_target() as u32)
+            .filter_map(near_call_target)
+            .map(|target| target as u32)
             .filter(|&callee| self.is_check_app_ownership(callee))
             .count();
         let clears_entry = |displacement: u64, size: usize| {
@@ -468,7 +457,7 @@ impl Analysis<'_> {
             && body.iter().any(|instruction| {
                 instruction.mnemonic() == Mnemonic::Mov
                     && instruction.op0_register() == Register::EDX
-                    && Self::has_immediate(instruction, 0x158d)
+                    && has_immediate(instruction, 0x158d)
             })
             && Self::compares_with(&body, 0x8000)
             && self.is_virtual_of(".?AVCUser@@", function)
@@ -497,13 +486,13 @@ impl Analysis<'_> {
             instruction.mnemonic() == Mnemonic::Cmp
                 && on_callback(instruction, 0x10)
                 && instruction.memory_size().size() == 8
-                && Self::has_immediate(instruction, 0)
+                && has_immediate(instruction, 0)
         });
         let valid_id = body.iter().any(|instruction| {
             instruction.mnemonic() == Mnemonic::Cmp
                 && on_callback(instruction, 0x18)
                 && instruction.memory_size().size() == 4
-                && Self::has_immediate(instruction, 0)
+                && has_immediate(instruction, 0)
         });
         let appended = body.iter().any(|instruction| {
             instruction.mnemonic() == Mnemonic::Mov
@@ -531,7 +520,7 @@ impl Analysis<'_> {
                 && instruction.memory_index() == Register::None
                 && instruction.memory_displacement64() == 0
                 && instruction.memory_size().size() == 4
-                && Self::has_immediate(instruction, 0)
+                && has_immediate(instruction, 0)
         });
         if !refcount {
             return false;
@@ -549,9 +538,7 @@ impl Analysis<'_> {
             {
                 loaded = Some(instruction.memory_displacement64());
                 called = None;
-            } else if instruction.flow_control() == FlowControl::Call
-                && instruction.op0_kind() == OpKind::NearBranch64
-            {
+            } else if near_call_target(instruction).is_some() {
                 called = loaded.take();
             } else if instruction.mnemonic() == Mnemonic::Mov
                 && instruction.op0_kind() == OpKind::Memory
@@ -579,10 +566,10 @@ impl Analysis<'_> {
         let posts_completion = body.iter().any(|instruction| {
             instruction.mnemonic() == Mnemonic::Mov
                 && instruction.op0_kind() == OpKind::Register
-                && Self::has_immediate(instruction, super::API_CALL_COMPLETED)
+                && has_immediate(instruction, super::API_CALL_COMPLETED)
         });
         let record = body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Imul && Self::has_immediate(instruction, 0x38)
+            instruction.mnemonic() == Mnemonic::Imul && has_immediate(instruction, 0x38)
         });
         posts_completion && record && self.reads_arguments(function, &[1, 2, 3])
     }
@@ -624,7 +611,7 @@ impl Analysis<'_> {
         };
         let body = self.code(function, 0x200);
         let stride = body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Imul && Self::has_immediate(instruction, 0x38)
+            instruction.mnemonic() == Mnemonic::Imul && has_immediate(instruction, 0x38)
         });
         let key = body.iter().any(|instruction| {
             instruction.mnemonic() == Mnemonic::Cmp

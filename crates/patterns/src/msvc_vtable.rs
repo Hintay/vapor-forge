@@ -17,6 +17,8 @@ use std::collections::HashMap;
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind};
 use vapor_forge_pe::{Layout, Pe, PeKind, Section};
 
+use crate::code_search::{rip_lea_target, whole_string_offsets};
+
 /// Upper bound on instructions decoded from one proxy wrapper.
 const WRAPPER_SCAN_INSTRUCTIONS: usize = 160;
 const STRING_MAX: usize = 96;
@@ -156,21 +158,16 @@ impl<'a> PeImage<'a> {
 
     /// RVAs of NUL-terminated `text` stored as a whole string.
     pub fn string_rvas(&self, text: &str) -> Vec<u32> {
-        let mut needle = text.as_bytes().to_vec();
-        needle.push(0);
         let mut out = Vec::new();
         for section in &self.sections {
             let Some(bytes) = self.slice(section.rva, section.virtual_size as usize) else {
                 continue;
             };
-            let mut start = 0;
-            while let Some(found) = memchr::memmem::find(&bytes[start..], &needle) {
-                let at = start + found;
-                if at == 0 || bytes[at - 1] == 0 {
-                    out.push(section.rva + at as u32);
-                }
-                start = at + 1;
-            }
+            out.extend(
+                whole_string_offsets(bytes, text)
+                    .into_iter()
+                    .map(|at| section.rva + at as u32),
+            );
         }
         out
     }
@@ -231,28 +228,17 @@ impl<'a> PeImage<'a> {
 /// Visit every RIP-relative `lea` (`is_call` false) and `call rel32` in
 /// `code` mapped at `base`, as `(is_call, target, site)`.
 fn code_sites(code: &[u8], base: u32, mut visit: impl FnMut(bool, u32, u32)) {
-    let rel32 = |at: usize| {
-        i64::from(i32::from_le_bytes([
-            code[at],
-            code[at + 1],
-            code[at + 2],
-            code[at + 3],
-        ]))
-    };
     for at in 0..code.len().saturating_sub(5) {
         let rva = base + at as u32;
-        // REX.W (+R) 8D /r with mod=00 rm=101: lea r64, [rip + disp32].
-        if at < code.len().saturating_sub(7)
-            && matches!(code[at], 0x48 | 0x4c)
-            && code[at + 1] == 0x8d
-            && code[at + 2] & 0xc7 == 0x05
+        if let Some(target) =
+            rip_lea_target(code, at, u64::from(base)).and_then(|target| u32::try_from(target).ok())
         {
-            if let Ok(target) = u32::try_from(i64::from(rva) + 7 + rel32(at + 3)) {
-                visit(false, target, rva);
-            }
+            visit(false, target, rva);
         }
         if code[at] == 0xe8 {
-            if let Ok(target) = u32::try_from(i64::from(rva) + 5 + rel32(at + 1)) {
+            let displacement =
+                i32::from_le_bytes([code[at + 1], code[at + 2], code[at + 3], code[at + 4]]);
+            if let Ok(target) = u32::try_from(i64::from(rva) + 5 + i64::from(displacement)) {
                 visit(true, target, rva);
             }
         }

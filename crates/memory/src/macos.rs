@@ -215,8 +215,49 @@ fn image_segments() -> Vec<Segment> {
     segments
 }
 
+/// Load commands of a mapped 64-bit image, as each command's `cmd` and
+/// address. Empty for any other header.
+///
 /// # Safety
-/// `header` must point to the mapped header of a loaded 64-bit image.
+/// `header` must point to the mapped header of a loaded image, which must
+/// stay mapped while the iterator is used.
+unsafe fn load_commands(header: *const MachHeader64) -> impl Iterator<Item = (u32, *const u8)> {
+    // SAFETY: caller guarantees a mapped header.
+    let header_ref = unsafe { &*header };
+    let (mut remaining, size) = if header_ref.magic == MH_MAGIC_64 {
+        (header_ref.ncmds, header_ref.sizeofcmds as usize)
+    } else {
+        (0, 0)
+    };
+    let mut command = header
+        .cast::<u8>()
+        .wrapping_add(core::mem::size_of::<MachHeader64>());
+    let commands_end = command.wrapping_add(size);
+    core::iter::from_fn(move || {
+        if remaining == 0 || command >= commands_end {
+            return None;
+        }
+        remaining -= 1;
+        let current = command;
+        // SAFETY: load commands are mapped with the header and stay within
+        // `sizeofcmds`; each begins with `cmd` and `cmdsize`.
+        let (cmd, cmdsize) = unsafe {
+            (
+                current.cast::<u32>().read_unaligned(),
+                current.cast::<u32>().add(1).read_unaligned(),
+            )
+        };
+        command = if cmdsize == 0 {
+            commands_end
+        } else {
+            current.wrapping_add(cmdsize as usize)
+        };
+        Some((cmd, current))
+    })
+}
+
+/// # Safety
+/// `header` must point to the mapped header of a loaded image.
 unsafe fn collect_segments(
     header: *const MachHeader64,
     slide: isize,
@@ -224,43 +265,21 @@ unsafe fn collect_segments(
     out: &mut Vec<Segment>,
 ) {
     // SAFETY: caller guarantees a mapped header.
-    let header_ref = unsafe { &*header };
-    if header_ref.magic != MH_MAGIC_64 {
-        return;
-    }
-    let mut command = header
-        .cast::<u8>()
-        .wrapping_add(core::mem::size_of::<MachHeader64>());
-    let commands_end = command.wrapping_add(header_ref.sizeofcmds as usize);
-    for _ in 0..header_ref.ncmds {
-        if command >= commands_end {
-            break;
+    for (cmd, command) in unsafe { load_commands(header) } {
+        if cmd != LC_SEGMENT_64 {
+            continue;
         }
-        // SAFETY: load commands are mapped with the header and stay within
-        // `sizeofcmds`; each begins with `cmd` and `cmdsize`.
-        let (cmd, cmdsize) = unsafe {
-            (
-                command.cast::<u32>().read_unaligned(),
-                command.cast::<u32>().add(1).read_unaligned(),
-            )
-        };
-        if cmd == LC_SEGMENT_64 {
-            // SAFETY: an LC_SEGMENT_64 command holds a `segment_command_64`.
-            let segment = unsafe { command.cast::<SegmentCommand64>().read_unaligned() };
-            if segment.vmsize != 0 && segment.initprot != 0 {
-                let start = segment.vmaddr.wrapping_add_signed(slide as i64);
-                out.push(Segment {
-                    start,
-                    end: start + segment.vmsize,
-                    file_offset: segment.fileoff,
-                    path: path.to_owned(),
-                });
-            }
+        // SAFETY: an LC_SEGMENT_64 command holds a `segment_command_64`.
+        let segment = unsafe { command.cast::<SegmentCommand64>().read_unaligned() };
+        if segment.vmsize != 0 && segment.initprot != 0 {
+            let start = segment.vmaddr.wrapping_add_signed(slide as i64);
+            out.push(Segment {
+                start,
+                end: start + segment.vmsize,
+                file_offset: segment.fileoff,
+                path: path.to_owned(),
+            });
         }
-        if cmdsize == 0 {
-            break;
-        }
-        command = command.wrapping_add(cmdsize as usize);
     }
 }
 
@@ -270,9 +289,9 @@ pub struct LoadedImageText {
     /// Load address of `__TEXT` (the image header).
     pub base: usize,
     pub size: usize,
-    /// Function entries from `LC_FUNCTION_STARTS`, as offsets from `base`,
-    /// ascending.
-    pub function_starts: Vec<usize>,
+    /// Mapped address range of the `LC_FUNCTION_STARTS` table in
+    /// `__LINKEDIT`, whose entries are relative to `base`.
+    pub function_starts: Option<core::ops::Range<usize>>,
     pub path: String,
     /// The image's `LC_UUID`, its build identity.
     pub uuid: Option<[u8; 16]>,
@@ -310,32 +329,18 @@ pub fn loaded_image_text(name: &str) -> Option<LoadedImageText> {
 }
 
 /// # Safety
-/// `header` must point to the mapped header of a loaded 64-bit image.
+/// `header` must point to the mapped header of a loaded image.
 unsafe fn image_text(
     header: *const MachHeader64,
     slide: isize,
     path: String,
 ) -> Option<LoadedImageText> {
-    // SAFETY: caller guarantees a mapped header.
-    let header_ref = unsafe { &*header };
-    if header_ref.magic != MH_MAGIC_64 {
-        return None;
-    }
     let mut text = None;
     let mut linkedit = None;
     let mut starts = None;
     let mut uuid = None;
-    let mut command = header
-        .cast::<u8>()
-        .wrapping_add(core::mem::size_of::<MachHeader64>());
-    for _ in 0..header_ref.ncmds {
-        // SAFETY: load commands follow the header within `sizeofcmds`.
-        let (cmd, cmdsize) = unsafe {
-            (
-                command.cast::<u32>().read_unaligned(),
-                command.cast::<u32>().add(1).read_unaligned(),
-            )
-        };
+    // SAFETY: caller guarantees a mapped header.
+    for (cmd, command) in unsafe { load_commands(header) } {
         if cmd == LC_SEGMENT_64 {
             // SAFETY: an LC_SEGMENT_64 command holds a `segment_command_64`.
             let segment = unsafe { command.cast::<SegmentCommand64>().read_unaligned() };
@@ -358,51 +363,19 @@ unsafe fn image_text(
                 )
             });
         }
-        if cmdsize == 0 {
-            break;
-        }
-        command = command.wrapping_add(cmdsize as usize);
     }
     let text = text?;
-    let base = text.vmaddr.wrapping_add_signed(slide as i64) as usize;
-    let mut function_starts = Vec::new();
-    if let (Some(linkedit), Some((offset, size))) = (linkedit, starts) {
+    let function_starts = linkedit.zip(starts).map(|(linkedit, (offset, size))| {
         // The table lives in __LINKEDIT, mapped at its vmaddr + slide.
-        let table = linkedit
+        let start = linkedit
             .vmaddr
             .wrapping_add_signed(slide as i64)
             .wrapping_add(u64::from(offset).wrapping_sub(linkedit.fileoff))
             as usize;
-        let mut address = 0u64;
-        let mut position = 0usize;
-        while position < size as usize {
-            let mut delta = 0u64;
-            let mut shift = 0u32;
-            loop {
-                if position >= size as usize {
-                    break;
-                }
-                // SAFETY: the table is mapped read-only within __LINKEDIT and
-                // the read stays below `datasize`.
-                let byte = unsafe { *((table + position) as *const u8) };
-                position += 1;
-                if shift < 64 {
-                    delta |= u64::from(byte & 0x7F) << shift;
-                }
-                shift += 7;
-                if byte & 0x80 == 0 {
-                    break;
-                }
-            }
-            if delta == 0 {
-                break;
-            }
-            address = address.wrapping_add(delta);
-            function_starts.push(address as usize);
-        }
-    }
+        start..start + size as usize
+    });
     Some(LoadedImageText {
-        base,
+        base: text.vmaddr.wrapping_add_signed(slide as i64) as usize,
         size: text.vmsize as usize,
         function_starts,
         path,
@@ -438,12 +411,13 @@ mod tests {
     fn describes_a_loaded_system_library() {
         let text = super::loaded_image_text("libSystem.B.dylib").expect("libSystem is loaded");
         assert!(text.size > 0);
-        assert!(!text.function_starts.is_empty());
-        assert!(text
-            .function_starts
-            .windows(2)
-            .all(|pair| pair[0] < pair[1]));
-        assert!(text.function_starts.iter().all(|&start| start < text.size));
+        let table = text.function_starts.expect("libSystem has function starts");
+        // SAFETY: the table is mapped read-only in libSystem's __LINKEDIT.
+        let table = unsafe { std::slice::from_raw_parts(table.start as *const u8, table.len()) };
+        let starts = vapor_forge_patterns::macho::decode_function_starts(table, 0);
+        assert!(!starts.is_empty());
+        assert!(starts.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(starts.iter().all(|&start| start < text.size as u64));
     }
 
     #[test]

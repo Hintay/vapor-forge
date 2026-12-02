@@ -17,7 +17,9 @@
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
+use crate::code_search::functions_containing;
 use crate::elf_module::ElfModule;
+use crate::x86::{is_immediate32, near_call_target, written_registers};
 
 const SITE_LICENSE_WINDOW: usize = 0x240;
 const REBUILD_WINDOW: usize = 0x1800;
@@ -74,7 +76,7 @@ pub fn decode(
         .ok_or("license cache rebuild is outside the code region")?;
     let mut tried = Vec::new();
     for (index, instruction) in instructions.iter().enumerate() {
-        let Some(target) = direct_call_target(instruction) else {
+        let Some(target) = near_call_target(instruction).map(|target| target as usize) else {
             continue;
         };
         if tried.contains(&target) {
@@ -109,13 +111,13 @@ fn rebuild_call(
         .ok_or("site-license removal is outside the code region")?;
     let mut calls = Vec::new();
     for instruction in &instructions {
-        if let Some(target) = direct_call_target(instruction) {
+        if let Some(target) = near_call_target(instruction).map(|target| target as usize) {
             calls.push(target);
         }
         let returns_one = instruction.mnemonic() == Mnemonic::Mov
             && instruction.op0_kind() == OpKind::Register
             && instruction.op0_register() == Register::EAX
-            && is_immediate(instruction, 1, 1);
+            && is_immediate32(instruction, 1, 1);
         if returns_one {
             let [.., rebuild, notify] = calls[..] else {
                 return Err("site-license removal returns 1 without rebuilding");
@@ -180,7 +182,7 @@ fn tree_search(
     let root_check = instructions.iter().position(|instruction| {
         instruction.mnemonic() == Mnemonic::Cmp
             && instruction.op0_kind() == OpKind::Register
-            && is_immediate(instruction, 1, u64::from(u32::MAX))
+            && is_immediate32(instruction, 1, u64::from(u32::MAX))
     })?;
     let compared = instructions[root_check].op0_register().full_register();
     let root_load = (0..root_check)
@@ -426,23 +428,6 @@ fn is_stack(register: Register) -> bool {
     matches!(register, Register::RSP | Register::RBP)
 }
 
-fn is_immediate(instruction: &Instruction, operand: u32, value: u64) -> bool {
-    match instruction.op_kind(operand) {
-        OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32 => {
-            instruction.immediate(operand) == value
-        }
-        OpKind::Immediate8to16 | OpKind::Immediate8to32 | OpKind::Immediate32to64 => {
-            instruction.immediate(operand) as u32 == value as u32
-        }
-        _ => false,
-    }
-}
-
-fn direct_call_target(instruction: &Instruction) -> Option<usize> {
-    (instruction.flow_control() == FlowControl::Call)
-        .then(|| instruction.near_branch_target() as usize)
-}
-
 /// Scope names `MarkUnknownEntries` and its lookup open in 64-bit builds.
 pub const MARK_UNKNOWN_SCOPE: &str = "MarkUnknownEntries";
 pub const GET_OR_ADD_SCOPE: &str = "GetOrAddAppData";
@@ -471,14 +456,10 @@ pub fn locate_by_scopes(module: &ElfModule<'_>) -> Result<AppInfoLookup, String>
     let functions = module.functions()?;
     let code = module.code().ok_or("the module has no code segment")?;
     let opening = |scope: &str| {
-        let mut found: Vec<(u64, u64)> = module
-            .rip_lea_references(&module.string_vaddrs(scope))
-            .into_iter()
-            .filter_map(|reference| functions.containing(module, reference))
-            .collect();
-        found.sort_unstable();
-        found.dedup();
-        found
+        functions_containing(
+            module.rip_lea_references(&module.string_vaddrs(scope)),
+            |reference| functions.containing(module, reference),
+        )
     };
     let (mark, mark_end) = match opening(MARK_UNKNOWN_SCOPE)[..] {
         [function] => function,
@@ -505,7 +486,7 @@ pub fn locate_by_scopes(module: &ElfModule<'_>) -> Result<AppInfoLookup, String>
     for (index, instruction) in instructions.iter().enumerate() {
         if instruction.flow_control() == FlowControl::Call {
             if let (Some(target), Some(Held::Cache(slot, offset))) = (
-                direct_call_target(instruction),
+                near_call_target(instruction).map(|target| target as usize),
                 held.get(&Register::RDI).copied(),
             ) {
                 let offset_valid =
@@ -621,7 +602,7 @@ fn flag_store(after: &[Instruction]) -> Option<usize> {
             && instruction.memory_base() == Register::RAX
             && instruction.memory_index() == Register::None
             && instruction.memory_size().size() == 1
-            && is_immediate(instruction, 1, 1)
+            && is_immediate32(instruction, 1, 1)
         {
             let flag = instruction.memory_displacement64() as usize;
             return (flag < MAX_FIELD_OFFSET).then_some(flag);
@@ -631,27 +612,6 @@ fn flag_store(after: &[Instruction]) -> Option<usize> {
         }
     }
     None
-}
-
-fn written_registers(
-    factory: &mut iced_x86::InstructionInfoFactory,
-    instruction: &Instruction,
-) -> Vec<Register> {
-    factory
-        .info(instruction)
-        .used_registers()
-        .iter()
-        .filter(|used| {
-            matches!(
-                used.access(),
-                iced_x86::OpAccess::Write
-                    | iced_x86::OpAccess::ReadWrite
-                    | iced_x86::OpAccess::CondWrite
-                    | iced_x86::OpAccess::ReadCondWrite
-            )
-        })
-        .map(|used| used.register().full_register())
-        .collect()
 }
 
 fn decode_window(
@@ -682,26 +642,11 @@ pub mod arm64 {
         MAX_CACHE_OFFSET, MAX_FIELD_OFFSET, MIN_CACHE_OFFSET,
     };
     use crate::arm64::{decode_at, trace, GotReader, Insn, Origin, ZR_OR_SP};
+    use crate::code_search::{functions_containing, whole_string_offsets};
 
     /// An ADRP is followed by the ADD that completes a string address within
     /// this many instructions.
     const ADRP_REACH: usize = 64;
-
-    /// Offsets of `text` stored as a whole NUL-terminated string.
-    fn string_offsets(code: &[u8], text: &str) -> Vec<usize> {
-        let needle = text.as_bytes();
-        let mut found = Vec::new();
-        let mut from = 0;
-        while let Some(position) = memchr::memmem::find(&code[from..], needle) {
-            let at = from + position;
-            let starts = at == 0 || code[at - 1] == 0;
-            if starts && code.get(at + needle.len()) == Some(&0) {
-                found.push(at);
-            }
-            from = at + 1;
-        }
-        found
-    }
 
     /// Offsets of the ADDs completing an `adrp; add` address of one of
     /// `targets`.
@@ -751,13 +696,10 @@ pub mod arm64 {
 
     /// Functions opening each scope, by the scope name's references.
     fn opening(code: &[u8], starts: &[usize], scope: &str) -> Vec<(usize, usize)> {
-        let mut found: Vec<_> = address_references(code, &string_offsets(code, scope))
-            .into_iter()
-            .filter_map(|reference| containing(starts, code.len(), reference))
-            .collect();
-        found.sort_unstable();
-        found.dedup();
-        found
+        functions_containing(
+            address_references(code, &whole_string_offsets(code, scope)),
+            |reference| containing(starts, code.len(), reference),
+        )
     }
 
     #[derive(Clone, Copy, PartialEq)]

@@ -10,5 +10,8 @@ object.workspace = true
 vapor-forge-core = { path = "../runtime-core" }
 thiserror.workspace = true
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+vapor-forge-patterns = { path = "../patterns" }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc.workspace = true

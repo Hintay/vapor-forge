@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
-use crate::current_app::near_call_target;
 use crate::work_item_site::{add_x86_displacement, find_pic_anchor};
+use crate::x86::near_call_target;
 
 const FORWARD_WINDOW: usize = 0x180;
 const BACKWARD_WINDOW: usize = 0x90;

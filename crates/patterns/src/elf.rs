@@ -10,12 +10,6 @@ const PF_X: u32 = 0x1;
 const PF_W: u32 = 0x2;
 /// `e_machine` of AArch64 objects.
 pub const EM_AARCH64: u16 = 183;
-/// `.eh_frame_hdr` pointer encodings this reader accepts: `eh_frame_ptr` as
-/// pc-relative sdata4, the FDE count as udata4 and the search table as
-/// sdata4 pairs relative to the header.
-const DW_EH_PE_PCREL_SDATA4: u8 = 0x1b;
-const DW_EH_PE_UDATA4: u8 = 0x03;
-const DW_EH_PE_DATAREL_SDATA4: u8 = 0x3b;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ElfClass {
@@ -195,29 +189,12 @@ impl<'a> ElfImage<'a> {
         let (offset, vaddr) = self
             .eh_frame_hdr
             .ok_or_else(|| "ELF file has no PT_GNU_EH_FRAME".to_owned())?;
-        let offset = offset as usize;
         let header = self
             .data
-            .get(offset..offset + 12)
+            .get(offset as usize..)
             .ok_or_else(|| ".eh_frame_hdr is truncated".to_owned())?;
-        if header[0] != 1
-            || header[1] != DW_EH_PE_PCREL_SDATA4
-            || header[2] != DW_EH_PE_UDATA4
-            || header[3] != DW_EH_PE_DATAREL_SDATA4
-        {
-            return Err(format!(
-                "unsupported .eh_frame_hdr encoding {:02x?}",
-                &header[..4]
-            ));
-        }
-        let count = read_u32(self.data, offset + 8)? as usize;
-        let table = offset + 12;
-        let mut starts = Vec::with_capacity(count);
-        for index in 0..count {
-            let relative = read_u32(self.data, table + index * 8)? as i32;
-            starts.push(vaddr.wrapping_add_signed(i64::from(relative)));
-        }
-        Ok(starts)
+        let table = crate::elf_module::eh_frame_hdr_table(header, vaddr)?;
+        Ok(table.into_iter().map(|(start, _)| start).collect())
     }
 
     pub fn word_size(&self) -> usize {

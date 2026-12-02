@@ -104,7 +104,16 @@ fn function_starts(base: usize) -> &'static [usize] {
 #[cfg(target_os = "macos")]
 pub(crate) fn loaded_image_code(name: &str) -> Option<CodeRegion> {
     let text = vapor_forge_memory::loaded_image_text(name)?;
-    register_function_starts(text.base, text.function_starts);
+    let starts = text.function_starts.map_or_else(Vec::new, |table| {
+        // SAFETY: the table lies in __LINKEDIT of a loaded image, which stays
+        // mapped and readable while the image is loaded.
+        let table = unsafe { std::slice::from_raw_parts(table.start as *const u8, table.len()) };
+        vapor_forge_patterns::macho::decode_function_starts(table, 0)
+            .into_iter()
+            .map(|start| start as usize)
+            .collect()
+    });
+    register_function_starts(text.base, starts);
     // SAFETY: __TEXT of a loaded image stays mapped and readable while the
     // image is loaded, and Steam never unloads its client libraries.
     let bytes = unsafe { std::slice::from_raw_parts(text.base as *const u8, text.size) };

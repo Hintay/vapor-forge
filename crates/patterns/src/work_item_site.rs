@@ -23,9 +23,10 @@
 use std::collections::{HashMap, HashSet};
 
 use iced_x86::{
-    Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
-    Register,
+    Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpKind, Register,
 };
+
+use crate::x86::written_registers;
 
 /// Bytes decoded forward from the match. Steam's constructor ends well inside
 /// this; the surplus only ever adds candidates that the checks below reject.
@@ -186,18 +187,9 @@ fn decode_site(
             && instruction.op1_kind() == OpKind::Register
             && item_registers.contains(&instruction.op1_register().full_register());
 
-        let info = factory.info(&instruction);
-        for used in info.used_registers() {
-            if matches!(
-                used.access(),
-                OpAccess::Write
-                    | OpAccess::ReadWrite
-                    | OpAccess::CondWrite
-                    | OpAccess::ReadCondWrite
-            ) {
-                tracked.remove(&used.register().full_register());
-                item_registers.remove(&used.register().full_register());
-            }
+        for register in written_registers(&mut factory, &instruction) {
+            tracked.remove(&register);
+            item_registers.remove(&register);
         }
         if copies_item {
             item_registers.insert(instruction.op0_register().full_register());

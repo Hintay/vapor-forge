@@ -12,6 +12,7 @@ pub mod arg_flow;
 pub mod arm64;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod cnet_packet;
+mod code_search;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod current_app;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
@@ -37,6 +38,8 @@ pub mod vtable_scan;
 pub mod win_targets;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod work_item_site;
+#[cfg(any(feature = "runtime-semantic", feature = "tools"))]
+mod x86;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PatternToken {

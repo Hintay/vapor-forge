@@ -1435,6 +1435,7 @@ dependencies = [
  "object",
  "thiserror",
  "vapor-forge-core",
+ "vapor-forge-patterns",
 ]
 
 [[package]]

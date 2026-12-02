@@ -11,6 +11,8 @@ use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, MemorySize, Mnemonic, OpKind, Register,
 };
 
+use crate::x86::near_call_target;
+
 /// The call site can sit on a cold branch far from the adapter entry.
 const ADAPTER_SCAN: usize = 0x1000;
 const HELPER_SCAN: usize = 0x60;
@@ -77,15 +79,6 @@ fn decode(
         instructions.push(decoder.decode());
     }
     Some(instructions)
-}
-
-pub(crate) fn near_call_target(instruction: &Instruction) -> Option<u64> {
-    (instruction.mnemonic() == Mnemonic::Call
-        && matches!(
-            instruction.op0_kind(),
-            OpKind::NearBranch32 | OpKind::NearBranch64
-        ))
-    .then(|| instruction.near_branch_target())
 }
 
 /// `lea reg, [rip+slot]`, then `mov rdi, [reg]; call helper` within a few

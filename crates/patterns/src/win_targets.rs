@@ -12,6 +12,7 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKi
 use crate::appinfo_cache::{self, AppInfoLookup};
 use crate::arg_flow::{self, Abi, Value};
 use crate::cnet_packet::{self, PacketApi, PacketFields};
+use crate::code_search::functions_containing;
 use crate::depot_key_loader::KeyBufferCalls;
 use crate::msvc_vtable::{
     implementation_vtable, interface_layout, rtti_vtables, CodeReferences, FunctionIndex,
@@ -20,6 +21,7 @@ use crate::msvc_vtable::{
 use crate::registry::PatternRegistry;
 use crate::scan::{self, PatternRef};
 use crate::work_item_site::{self, WorkItemSite};
+use crate::x86::{has_immediate, near_call_target, written_registers};
 
 mod checks;
 
@@ -658,15 +660,9 @@ impl Analysis<'_> {
 
     /// Functions whose code loads one of `targets` with a RIP-relative `lea`.
     fn functions_referencing(&self, targets: &[u32]) -> Vec<u32> {
-        let mut functions: Vec<u32> = self
-            .references()
-            .lea_sites(targets)
-            .into_iter()
-            .filter_map(|reference| self.functions.function_containing(self.image, reference))
-            .collect();
-        functions.sort_unstable();
-        functions.dedup();
-        functions
+        functions_containing(self.references().lea_sites(targets), |reference| {
+            self.functions.function_containing(self.image, reference)
+        })
     }
 
     /// The slot layout of `interface`, named from its IPC proxy.
@@ -857,9 +853,7 @@ impl Analysis<'_> {
             .decode(function, BODY_WINDOW)
             .iter()
             .any(|instruction| {
-                instruction.flow_control() == FlowControl::Call
-                    && instruction.op0_kind() == OpKind::NearBranch64
-                    && instruction.near_branch_target() == u64::from(check_app_ownership)
+                near_call_target(instruction) == Some(u64::from(check_app_ownership))
             });
         if !calls_ownership {
             return Err("BuildDepotDependency does not check app ownership".to_owned());
@@ -939,11 +933,9 @@ impl Analysis<'_> {
         let saved_this = saved_this.ok_or("BUpdateLicenses does not keep this")?;
         let mut targets: Vec<u64> = Vec::new();
         for (index, instruction) in body.iter().enumerate() {
-            if instruction.flow_control() != FlowControl::Call
-                || instruction.op0_kind() != OpKind::NearBranch64
-            {
+            let Some(target) = near_call_target(instruction) else {
                 continue;
-            }
+            };
             let rcx_source = body[index.saturating_sub(6)..index]
                 .iter()
                 .rev()
@@ -957,8 +949,8 @@ impl Analysis<'_> {
                     && previous.op1_kind() == OpKind::Register
                     && previous.op1_register() == saved_this
             });
-            if passes_this && !targets.contains(&instruction.near_branch_target()) {
-                targets.push(instruction.near_branch_target());
+            if passes_this && !targets.contains(&target) {
+                targets.push(target);
             }
         }
         let target = single(targets, "functions BUpdateLicenses passes this to")? as u32;
@@ -1001,10 +993,7 @@ impl Analysis<'_> {
                 && instruction.op0_register() == Register::RCX
                 && instruction.op1_kind() == OpKind::Register
         };
-        let direct_call = |instruction: &Instruction| {
-            instruction.mnemonic() == Mnemonic::Call
-                && instruction.op0_kind() == OpKind::NearBranch64
-        };
+        let direct_call = |instruction: &Instruction| near_call_target(instruction).is_some();
         body.windows(5).any(|window| {
             receiver(&window[0])
                 && direct_call(&window[1])
@@ -1014,7 +1003,7 @@ impl Analysis<'_> {
                 && window[1].near_branch_target() != window[3].near_branch_target()
                 && window[4].mnemonic() == Mnemonic::Mov
                 && window[4].op0_register() == Register::AL
-                && Self::has_immediate(&window[4], 1)
+                && has_immediate(&window[4], 1)
         })
     }
 
@@ -1024,11 +1013,8 @@ impl Analysis<'_> {
         let mut targets: Vec<u32> = self
             .body(subscribed, 0x600)
             .iter()
-            .filter(|instruction| {
-                instruction.flow_control() == FlowControl::Call
-                    && instruction.op0_kind() == OpKind::NearBranch64
-            })
-            .map(|instruction| instruction.near_branch_target() as u32)
+            .filter_map(near_call_target)
+            .map(|target| target as u32)
             .filter(|&target| self.is_package_lookup(target))
             .collect();
         targets.dedup();
@@ -1130,10 +1116,7 @@ impl Analysis<'_> {
         let mut targets: Vec<u32> = body
             .iter()
             .enumerate()
-            .filter(|(_, instruction)| {
-                instruction.flow_control() == FlowControl::Call
-                    && instruction.op0_kind() == OpKind::NearBranch64
-            })
+            .filter(|(_, instruction)| near_call_target(instruction).is_some())
             .filter(|(index, _)| {
                 let window = &body[index.saturating_sub(8)..*index];
                 restores(window, Register::RDX, steam_id) && restores(window, Register::R9, app_id)
@@ -1195,8 +1178,7 @@ impl Analysis<'_> {
                 let call = &body[index];
                 // The AppID is the low 24 bits of the result, masked right away
                 // or on a copy a few instructions later.
-                let masked_call = call.flow_control() == FlowControl::Call
-                    && call.op0_kind() == OpKind::NearBranch64
+                let masked_call = near_call_target(call).is_some()
                     && body[index + 1..body.len().min(index + 7)]
                         .iter()
                         .any(|mask| {
@@ -1348,11 +1330,7 @@ impl Analysis<'_> {
             .iter()
             .enumerate()
             .find_map(|(index, call)| {
-                if call.flow_control() != FlowControl::Call
-                    || call.op0_kind() != OpKind::NearBranch64
-                {
-                    return None;
-                }
+                let target = near_call_target(call)? as u32;
                 let member = body[..index].iter().rev().take(8).find_map(|previous| {
                     (previous.mnemonic() == Mnemonic::Add
                         && previous.op0_kind() == OpKind::Register
@@ -1363,7 +1341,7 @@ impl Analysis<'_> {
                         ))
                     .then(|| previous.immediate(1))
                 })?;
-                Some((call.near_branch_target() as u32, member))
+                Some((target, member))
             })
             .ok_or_else(|| format!("{METHOD} does not look the call up"))?;
         let engine_member = member.wrapping_add(u64::from(subobject));
@@ -1454,21 +1432,6 @@ impl Analysis<'_> {
         Ok(wrapper)
     }
 
-    fn has_immediate(instruction: &Instruction, value: u64) -> bool {
-        (0..instruction.op_count()).any(|operand| {
-            matches!(
-                instruction.op_kind(operand),
-                OpKind::Immediate8
-                    | OpKind::Immediate16
-                    | OpKind::Immediate32
-                    | OpKind::Immediate8to16
-                    | OpKind::Immediate8to32
-                    | OpKind::Immediate8to64
-                    | OpKind::Immediate32to64
-            ) && instruction.immediate(operand) == value
-        })
-    }
-
     /// The remote storage write behind `IClientRemoteStorage::FileWrite`; it
     /// rejects data over 100 MB.
     fn remote_storage_file_write(&self) -> Result<u32, String> {
@@ -1504,12 +1467,10 @@ impl Analysis<'_> {
             let mut next = Vec::new();
             for &caller in &frontier {
                 for instruction in self.body(caller, 0x1000) {
-                    if instruction.flow_control() != FlowControl::Call
-                        || instruction.op0_kind() != OpKind::NearBranch64
-                    {
+                    let Some(target) = near_call_target(&instruction).map(|target| target as u32)
+                    else {
                         continue;
-                    }
-                    let target = instruction.near_branch_target() as u32;
+                    };
                     if !seen.contains(&target) {
                         seen.push(target);
                         next.push(target);
@@ -1536,8 +1497,7 @@ impl Analysis<'_> {
             .filter(|&function| {
                 let body = self.body(function, 0x200);
                 let stride = body.iter().any(|instruction| {
-                    instruction.mnemonic() == Mnemonic::Imul
-                        && Self::has_immediate(instruction, 0x38)
+                    instruction.mnemonic() == Mnemonic::Imul && has_immediate(instruction, 0x38)
                 });
                 let key = body.iter().any(|instruction| {
                     instruction.mnemonic() == Mnemonic::Cmp
@@ -1667,9 +1627,7 @@ impl Analysis<'_> {
             .map(|&slot| self.text.through_thunk(slot))
             .filter(|&function| {
                 self.body(function, 0x2000).iter().any(|instruction| {
-                    instruction.flow_control() == FlowControl::Call
-                        && instruction.op0_kind() == OpKind::NearBranch64
-                        && instruction.near_branch_target() == u64::from(get_app_by_id)
+                    near_call_target(instruction) == Some(u64::from(get_app_by_id))
                 })
             })
             .collect();
@@ -1809,16 +1767,14 @@ impl Analysis<'_> {
         let mut operator_new = None;
         let mut handler = None;
         for (index, instruction) in body[..at].iter().enumerate() {
-            if instruction.flow_control() == FlowControl::Call
-                && instruction.op0_kind() == OpKind::NearBranch64
-            {
+            if let Some(target) = near_call_target(instruction) {
                 let sized = index.checked_sub(1).is_some_and(|previous| {
                     let previous = &body[previous];
                     previous.mnemonic() == Mnemonic::Mov
                         && previous.op0_register() == Register::ECX
-                        && Self::has_immediate(previous, JS_METHOD_BINDING_SIZE)
+                        && has_immediate(previous, JS_METHOD_BINDING_SIZE)
                 });
-                operator_new = sized.then_some(instruction.near_branch_target() as u32);
+                operator_new = sized.then_some(target as u32);
                 handler = None;
             } else if instruction.mnemonic() == Mnemonic::Lea
                 && instruction.is_ip_rel_memory_operand()
@@ -1852,7 +1808,7 @@ impl Analysis<'_> {
             if instruction.mnemonic() == Mnemonic::Mov
                 && instruction.op0_register() == Register::R9D
             {
-                kind_one = Self::has_immediate(instruction, 1);
+                kind_one = has_immediate(instruction, 1);
             } else if matches!(
                 instruction.flow_control(),
                 FlowControl::IndirectCall | FlowControl::IndirectBranch
@@ -1899,10 +1855,9 @@ impl Analysis<'_> {
         body.windows(2).find_map(|pair| {
             (pair[0].mnemonic() == Mnemonic::Mov
                 && pair[0].op0_register() == Register::EDX
-                && Self::has_immediate(&pair[0], size)
-                && pair[1].flow_control() == FlowControl::Call
-                && pair[1].op0_kind() == OpKind::NearBranch64)
-                .then(|| pair[1].near_branch_target() as u32)
+                && has_immediate(&pair[0], size)
+                && near_call_target(&pair[1]).is_some())
+            .then(|| pair[1].near_branch_target() as u32)
         })
     }
 
@@ -1911,18 +1866,15 @@ impl Analysis<'_> {
     /// set. Returns the complete-object destructor.
     fn scalar_deleting_destructor(&self, function: u32, operator_delete: u32) -> Option<u32> {
         let body = self.body(function, 0x60);
-        let first_call = body.iter().position(|instruction| {
-            instruction.flow_control() == FlowControl::Call
-                && instruction.op0_kind() == OpKind::NearBranch64
-        })?;
+        let first_call = body
+            .iter()
+            .position(|instruction| near_call_target(instruction).is_some())?;
         let tests_flag = body[first_call + 1..]
             .first()
-            .is_some_and(|test| test.mnemonic() == Mnemonic::Test && Self::has_immediate(test, 1));
-        let frees = body[first_call + 1..].iter().any(|instruction| {
-            instruction.flow_control() == FlowControl::Call
-                && instruction.op0_kind() == OpKind::NearBranch64
-                && instruction.near_branch_target() == u64::from(operator_delete)
-        });
+            .is_some_and(|test| test.mnemonic() == Mnemonic::Test && has_immediate(test, 1));
+        let frees = body[first_call + 1..]
+            .iter()
+            .any(|instruction| near_call_target(instruction) == Some(u64::from(operator_delete)));
         (tests_flag && frees).then(|| body[first_call].near_branch_target() as u32)
     }
 }
@@ -2072,27 +2024,6 @@ const VOLATILE: [Register; 7] = [
     Register::R11,
 ];
 
-fn written_registers(
-    factory: &mut iced_x86::InstructionInfoFactory,
-    instruction: &Instruction,
-) -> Vec<Register> {
-    factory
-        .info(instruction)
-        .used_registers()
-        .iter()
-        .filter(|used| {
-            matches!(
-                used.access(),
-                iced_x86::OpAccess::Write
-                    | iced_x86::OpAccess::ReadWrite
-                    | iced_x86::OpAccess::CondWrite
-                    | iced_x86::OpAccess::ReadCondWrite
-            )
-        })
-        .map(|used| used.register().full_register())
-        .collect()
-}
-
 impl Analysis<'_> {
     fn cloud_http(&self, start: u32) -> Result<CloudHttp, String> {
         let (host, path, base) = self.http_request_strings()?;
@@ -2140,11 +2071,9 @@ impl Analysis<'_> {
         .into();
         let mut calls = Vec::new();
         for instruction in self.body(function, window) {
-            if instruction.flow_control() == FlowControl::Call
-                && instruction.op0_kind() == OpKind::NearBranch64
-            {
+            if let Some(target) = near_call_target(&instruction) {
                 calls.push(MemberCall {
-                    target: instruction.near_branch_target() as u32,
+                    target: target as u32,
                     first: held.get(&Register::RCX).copied(),
                     second: held.get(&Register::RDX).copied(),
                 });
@@ -2310,10 +2239,7 @@ impl Analysis<'_> {
         let mut built: Vec<(u64, u32)> = Vec::new();
         let mut found = Vec::new();
         for instruction in self.body(function, 0x1000) {
-            if instruction.flow_control() == FlowControl::Call
-                && instruction.op0_kind() == OpKind::NearBranch64
-            {
-                let target = instruction.near_branch_target() as u32;
+            if let Some(target) = near_call_target(&instruction).map(|target| target as u32) {
                 if let (true, Some(Stack(offset))) =
                     (builders.contains(&target), held.get(&Register::RCX))
                 {
@@ -2497,10 +2423,7 @@ impl Analysis<'_> {
                     .map(|&slot| (slot, instruction.memory_displacement64()));
                 continue;
             }
-            if instruction.flow_control() == FlowControl::Call
-                && instruction.op0_kind() == OpKind::NearBranch64
-                && instruction.near_branch_target() == u64::from(lookup)
-            {
+            if near_call_target(instruction) == Some(u64::from(lookup)) {
                 let Some((slot, offset)) = cache else {
                     continue;
                 };
@@ -2510,7 +2433,7 @@ impl Analysis<'_> {
                         && store.memory_base() == Register::RAX
                         && store.memory_index() == Register::None
                         && store.memory_size().size() == 1
-                        && Self::has_immediate(store, 1))
+                        && has_immediate(store, 1))
                     .then(|| store.memory_displacement64() as usize)
                 });
                 if let Some(flag) = flag {

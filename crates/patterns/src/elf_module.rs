@@ -2,6 +2,8 @@
 //! its mapping in the running process. Function bounds come from
 //! `.eh_frame_hdr`'s binary search table and the FDEs it points at.
 
+use crate::code_search::{rip_lea_target, whole_string_offsets};
+
 /// `.eh_frame_hdr` encodings this reader accepts: a PC-relative signed 32-bit
 /// `.eh_frame` pointer, an unsigned 32-bit count, and a table of signed 32-bit
 /// values relative to the header.
@@ -47,8 +49,12 @@ impl<'a> ElfModule<'a> {
         })
     }
 
-    fn read_u8(&self, vaddr: u64) -> Option<u8> {
-        self.bytes_at(vaddr, 1).map(|bytes| bytes[0])
+    /// The bytes from `vaddr` to the end of its segment.
+    fn bytes_from(&self, vaddr: u64) -> Option<&'a [u8]> {
+        self.segments.iter().find_map(|segment| {
+            let start = usize::try_from(vaddr.checked_sub(segment.vaddr)?).ok()?;
+            (start < segment.bytes.len()).then(|| &segment.bytes[start..])
+        })
     }
 
     fn read_u32(&self, vaddr: u64) -> Option<u32> {
@@ -67,26 +73,15 @@ impl<'a> ElfModule<'a> {
     /// read-only data. Writable segments are skipped: the running process may
     /// change them while they are read.
     pub fn string_vaddrs(&self, text: &str) -> Vec<u64> {
-        let needle = text.as_bytes();
-        let mut found = Vec::new();
-        for segment in self
-            .segments
+        self.segments
             .iter()
             .filter(|segment| !segment.executable && !segment.writable)
-        {
-            let bytes = segment.bytes;
-            let mut from = 0;
-            while let Some(position) = memchr::memmem::find(&bytes[from..], needle) {
-                let at = from + position;
-                let starts = at == 0 || bytes[at - 1] == 0;
-                let ends = bytes.get(at + needle.len()) == Some(&0);
-                if starts && ends {
-                    found.push(segment.vaddr + at as u64);
-                }
-                from = at + 1;
-            }
-        }
-        found
+            .flat_map(|segment| {
+                whole_string_offsets(segment.bytes, text)
+                    .into_iter()
+                    .map(|at| segment.vaddr + at as u64)
+            })
+            .collect()
     }
 
     /// Addresses of x86-64 `lea reg, [rip + disp32]` instructions in the code
@@ -95,63 +90,54 @@ impl<'a> ElfModule<'a> {
         let Some(code) = self.code() else {
             return Vec::new();
         };
-        let bytes = code.bytes;
-        (0..(bytes.len() + 1).saturating_sub(7))
+        (0..code.bytes.len())
             .filter(|&at| {
-                matches!(bytes[at], 0x48 | 0x4c)
-                    && bytes[at + 1] == 0x8d
-                    && bytes[at + 2] & 0xc7 == 0x05
+                rip_lea_target(code.bytes, at, code.vaddr)
+                    .is_some_and(|target| targets.contains(&target))
             })
-            .filter_map(|at| {
-                let displacement = i32::from_le_bytes(bytes[at + 3..at + 7].try_into().ok()?);
-                let instruction = code.vaddr + at as u64;
-                let target = (instruction + 7).wrapping_add_signed(i64::from(displacement));
-                targets.contains(&target).then_some(instruction)
-            })
+            .map(|at| code.vaddr + at as u64)
             .collect()
     }
 
     /// The function table of `.eh_frame_hdr`.
     pub fn functions(&self) -> Result<FunctionTable, String> {
         let header = self.eh_frame_hdr.ok_or("the module has no .eh_frame_hdr")?;
-        let read = |offset: u64| self.read_u8(header + offset);
-        if read(0) != Some(1) {
-            return Err(".eh_frame_hdr version is not 1".to_owned());
-        }
-        if (read(1), read(2), read(3))
-            != (
-                Some(EH_PE_PCREL_SDATA4),
-                Some(EH_PE_UDATA4),
-                Some(EH_PE_DATAREL_SDATA4),
-            )
-        {
-            return Err(".eh_frame_hdr uses unsupported encodings".to_owned());
-        }
-        let count = self
-            .read_u32(header + 8)
-            .ok_or(".eh_frame_hdr is truncated")? as usize;
-        let table_len = count
-            .checked_mul(8)
-            .ok_or(".eh_frame_hdr table is too large")?;
-        if self.bytes_at(header + 12, table_len).is_none() {
-            return Err(".eh_frame_hdr table is truncated".to_owned());
-        }
-        let mut entries = Vec::with_capacity(count);
-        for index in 0..count as u64 {
-            let entry = header + 12 + index * 8;
-            let (Some(start), Some(fde)) = (self.read_i32(entry), self.read_i32(entry + 4)) else {
-                return Err(".eh_frame_hdr table is truncated".to_owned());
-            };
-            entries.push((
-                header.wrapping_add_signed(i64::from(start)),
-                header.wrapping_add_signed(i64::from(fde)),
-            ));
-        }
+        let bytes = self
+            .bytes_from(header)
+            .ok_or(".eh_frame_hdr is truncated")?;
+        let entries = eh_frame_hdr_table(bytes, header)?;
         if !entries.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
             return Err(".eh_frame_hdr table is not sorted".to_owned());
         }
         Ok(FunctionTable { entries })
     }
+}
+
+/// The binary search table of the `.eh_frame_hdr` in `header`, mapped at
+/// `vaddr`: each function start with the address of its FDE.
+pub(crate) fn eh_frame_hdr_table(header: &[u8], vaddr: u64) -> Result<Vec<(u64, u64)>, String> {
+    let fixed = header.get(..12).ok_or(".eh_frame_hdr is truncated")?;
+    if fixed[..4] != [1, EH_PE_PCREL_SDATA4, EH_PE_UDATA4, EH_PE_DATAREL_SDATA4] {
+        return Err(format!(
+            "unsupported .eh_frame_hdr encoding {:02x?}",
+            &fixed[..4]
+        ));
+    }
+    let count = u32::from_le_bytes([fixed[8], fixed[9], fixed[10], fixed[11]]) as usize;
+    let table_len = count
+        .checked_mul(8)
+        .ok_or(".eh_frame_hdr table is too large")?;
+    let table = header[12..]
+        .get(..table_len)
+        .ok_or(".eh_frame_hdr table is truncated")?;
+    let relative = |field: &[u8]| {
+        let value = i32::from_le_bytes([field[0], field[1], field[2], field[3]]);
+        vaddr.wrapping_add_signed(i64::from(value))
+    };
+    Ok(table
+        .chunks_exact(8)
+        .map(|entry| (relative(&entry[..4]), relative(&entry[4..])))
+        .collect())
 }
 
 /// Function starts and their FDEs, sorted by start.
