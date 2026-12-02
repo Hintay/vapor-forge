@@ -1419,7 +1419,7 @@ impl Context<'_, '_> {
                 Some((call.near_branch_target() as u32, member))
             })
             .ok_or_else(|| format!("{METHOD} does not look the call up"))?;
-        let engine_member = member + u64::from(subobject);
+        let engine_member = member.wrapping_add(u64::from(subobject));
         let mut matches: Vec<u32> = self
             .call_sites(lookup)
             .into_iter()
@@ -1429,7 +1429,12 @@ impl Context<'_, '_> {
                 let body = self.body(function, 0x800);
                 let same_member = body.iter().any(|instruction| {
                     instruction.mnemonic() == Mnemonic::Add
+                        && instruction.op0_kind() == OpKind::Register
                         && instruction.op0_register() == Register::RCX
+                        && matches!(
+                            instruction.op1_kind(),
+                            OpKind::Immediate32to64 | OpKind::Immediate8to64
+                        )
                         && instruction.immediate(1) == engine_member
                 });
                 let posts_completion = body.iter().any(|instruction| {
