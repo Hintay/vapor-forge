@@ -138,9 +138,7 @@ mod linux_audit {
             return;
         }
 
-        use vapor_forge_hooks::{
-            ensure_runtime_initialized, install_hook_batch, is_hook_batch_finished, HookBatch,
-        };
+        use vapor_forge_hooks::{ensure_runtime_initialized, install_hook_batch, HookBatch};
 
         clear_audit_env_for_steam();
         if !ensure_runtime_initialized() {
@@ -152,13 +150,6 @@ mod linux_audit {
         }
         if steamui_seen {
             install_hook_batch(HookBatch::SteamUi);
-        }
-
-        let steamclient_finished =
-            !steamclient_seen || is_hook_batch_finished(HookBatch::SteamClient);
-        let steamui_finished = !steamui_seen || is_hook_batch_finished(HookBatch::SteamUi);
-        if steamclient_finished && steamui_finished {
-            vapor_forge_hooks::restore_trampoline_pages_rx();
         }
     }
 

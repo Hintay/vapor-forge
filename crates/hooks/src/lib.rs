@@ -56,8 +56,4 @@ pub(crate) mod vtable_scan;
 pub(crate) mod watcher;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use client::install::{
-    ensure_runtime_initialized, install_hook_batch, is_hook_batch_finished, HookBatch,
-};
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use vapor_forge_hook_engine::detour::restore_trampoline_pages_rx;
+pub use client::install::{ensure_runtime_initialized, install_hook_batch, HookBatch};

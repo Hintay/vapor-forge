@@ -113,7 +113,6 @@ pub fn install_hook_batch(batch: HookBatch) {
             "hook-install: hook batch rejected because runtime initialization failed"
         );
         disable_hook_batch_capabilities(batch, "runtime initialization failed");
-        mark_hook_batch_finished(batch);
         return;
     }
     if !steam_hook_batch_supported(batch) {
@@ -124,30 +123,17 @@ pub fn install_hook_batch(batch: HookBatch) {
             "hook-install: Steam hook batch skipped on an unsupported platform"
         );
         disable_hook_batch_capabilities(batch, "platform is unsupported");
-        mark_hook_batch_finished(batch);
         return;
     }
     match batch {
         HookBatch::SteamClient => steamclient::install_hook_batch(),
         HookBatch::SteamUi => steamui::install_hook_batch(),
     }
+    // Trampolines stay executable but stop being writable; the next detour
+    // reopens them before it is built.
+    vapor_forge_hook_engine::detour::restore_trampoline_pages_rx();
 }
 
-pub fn is_hook_batch_finished(batch: HookBatch) -> bool {
-    match batch {
-        HookBatch::SteamClient => steamclient::STEAMCLIENT_BATCH_FINISHED.load(Ordering::Acquire),
-        HookBatch::SteamUi => steamui::STEAMUI_BATCH_FINISHED.load(Ordering::Acquire),
-    }
-}
-
-fn mark_hook_batch_finished(batch: HookBatch) {
-    match batch {
-        HookBatch::SteamClient => {
-            steamclient::STEAMCLIENT_BATCH_FINISHED.store(true, Ordering::Release)
-        }
-        HookBatch::SteamUi => steamui::STEAMUI_BATCH_FINISHED.store(true, Ordering::Release),
-    }
-}
 
 fn steam_hook_batch_supported(batch: HookBatch) -> bool {
     match batch {

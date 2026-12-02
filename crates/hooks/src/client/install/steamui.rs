@@ -1,12 +1,10 @@
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 
 use tracing::{info, warn};
 
 static STEAMUI_BATCH_INSTALL_ONCE: Once = Once::new();
-pub(super) static STEAMUI_BATCH_FINISHED: AtomicBool = AtomicBool::new(false);
 
 /// Called from la_activity after steamui.so reaches a consistent loader state.
 /// Safe to call multiple times; installs only once.
@@ -23,7 +21,6 @@ pub(super) fn install_hook_batch() {
                     false
                 }
             };
-            STEAMUI_BATCH_FINISHED.store(true, Ordering::Release);
             info!(installed, "hook-install: steamui batch finished");
         }
         #[cfg(not(windows))]
@@ -36,7 +33,6 @@ pub(super) fn install_hook_batch() {
                     super::HookBatch::SteamUi,
                     "steamui executable mapping is unavailable",
                 );
-                STEAMUI_BATCH_FINISHED.store(true, Ordering::Release);
                 info!(installed = false, "hook-install: steamui batch finished");
                 return;
             };
@@ -46,12 +42,10 @@ pub(super) fn install_hook_batch() {
                     super::HookBatch::SteamUi,
                     "steamui pattern target is unavailable",
                 );
-                STEAMUI_BATCH_FINISHED.store(true, Ordering::Release);
                 info!(installed = false, "hook-install: steamui batch finished");
                 return;
             };
             let installed = crate::ui::install::install(&ui_code, &registry);
-            STEAMUI_BATCH_FINISHED.store(true, Ordering::Release);
             info!(installed, "hook-install: steamui batch finished");
         }
     });
