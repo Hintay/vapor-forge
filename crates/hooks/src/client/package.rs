@@ -384,13 +384,15 @@ fn append_grown(
     if unsafe { vec.try_append(value) } {
         return true;
     }
+    // The memory leads the vector, so a pointer to the whole vector is also
+    // one to its memory, and it still covers the size a GrowVector-based
+    // callable adjusts.
+    const _: () =
+        assert!(std::mem::offset_of!(vapor_forge_steam_native_abi::CUtlVector<u32>, m_memory) == 0);
     // SAFETY: `vec` is Steam's live CUtlVector<u32> and `grow` is the matching
     // CUtlMemory implementation resolved before hook activation.
     unsafe {
-        grow(
-            &mut vec.m_memory as *mut vapor_forge_steam_native_abi::CUtlMemory<u32> as *mut c_void,
-            GROW_BATCH,
-        );
+        grow(std::ptr::from_mut(vec).cast::<c_void>(), GROW_BATCH);
         vec.try_append(value)
     }
 }
