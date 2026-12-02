@@ -134,24 +134,11 @@ pub fn install_hook_batch(batch: HookBatch) {
     vapor_forge_hook_engine::detour::restore_trampoline_pages_rx();
 }
 
-
 fn steam_hook_batch_supported(batch: HookBatch) -> bool {
     match batch {
         HookBatch::SteamClient => cfg!(any(target_os = "linux", target_os = "macos", windows)),
         HookBatch::SteamUi => steamui_hooks_supported(),
     }
-}
-
-fn package_injection_supported() -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
-}
-
-fn vmt_scanner_supported() -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
-}
-
-fn env_hooks_supported() -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
 fn steamui_hooks_supported() -> bool {
@@ -812,31 +799,16 @@ fn do_install() {
     };
     info!(patterns = registry.len(), "patterns loaded");
 
-    if vmt_scanner_supported() {
-        crate::vtable_scan::warmup();
-    } else {
-        info!(
-            arch = current_hook_architecture(),
-            "hook-install: VMT scanner hooks disabled on this architecture"
-        );
-    }
+    crate::vtable_scan::warmup();
 
     // Resolve pkg0 injection function addresses. These are not hooks and are called directly.
-    if package_injection_supported() {
-        // SAFETY: registry entries are resolved and semantically validated
-        // against this live steamclient executable mapping.
-        unsafe { super::package::resolve_functions(&code, &registry) };
-
-        if super::package::all_functions_resolved() {
-            info!("hook-install: pkg0 functions resolved (4/4)");
-        } else {
-            warn!("hook-install: some pkg0 functions not resolved, injection may be limited");
-        }
+    // SAFETY: registry entries are resolved and semantically validated
+    // against this live steamclient executable mapping.
+    unsafe { super::package::resolve_functions(&code, &registry) };
+    if super::package::all_functions_resolved() {
+        info!("hook-install: pkg0 functions resolved (4/4)");
     } else {
-        info!(
-            arch = current_hook_architecture(),
-            "hook-install: pkg0 injection disabled on this architecture"
-        );
+        warn!("hook-install: some pkg0 functions not resolved, injection may be limited");
     }
 
     // Create every detour before finalizing their shared trampoline storage.
@@ -926,11 +898,7 @@ fn do_install() {
     if ported_to_this_architecture("current IPC AppID resolver") {
         super::current_app::resolve(&code);
     }
-    let d_get_pkg_info = if package_injection_supported() {
-        package_info::create_detour()
-    } else {
-        None
-    };
+    let d_get_pkg_info = package_info::create_detour();
     let check_ownership = d_ownership.as_ref().map(|detour| detour.callee_addr);
     let mut d_ticket_ext = resolve_cuser_adapter(
         &code,
@@ -1055,45 +1023,31 @@ fn do_install() {
         super::cloud_http::HTTP_JOB_START_NAME,
         super::cloud_http::hk_http_job_start as super::cloud_http::HttpJobStartFn,
     );
-    let mut d_write_vdf = if vmt_scanner_supported() {
-        resolve_from_registry(
-            &registry,
-            &code,
-            "CConfigStore::WriteVdfFile",
-            super::cloud::hk_write_vdf_file as super::cloud::WriteVdfFileFn,
-        )
-    } else {
-        None
-    };
-    let mut d_build_spawn_env = if env_hooks_supported() {
-        resolve_from_registry(
-            &registry,
-            &code,
-            "CUser::BuildSpawnEnvBlock",
-            super::env::hk_build_spawn_env_block as super::env::BuildSpawnEnvBlockFn,
-        )
-    } else {
-        None
-    };
-    let mut d_spawn_process = if env_hooks_supported() {
-        resolve_from_registry(
-            &registry,
-            &code,
-            "CUser::SpawnProcess",
-            super::env::hk_spawn_process as super::env::SpawnProcessFn,
-        )
-    } else {
-        None
-    };
+    let mut d_write_vdf = resolve_from_registry(
+        &registry,
+        &code,
+        "CConfigStore::WriteVdfFile",
+        super::cloud::hk_write_vdf_file as super::cloud::WriteVdfFileFn,
+    );
+    let mut d_build_spawn_env = resolve_from_registry(
+        &registry,
+        &code,
+        "CUser::BuildSpawnEnvBlock",
+        super::env::hk_build_spawn_env_block as super::env::BuildSpawnEnvBlockFn,
+    );
+    let mut d_spawn_process = resolve_from_registry(
+        &registry,
+        &code,
+        "CUser::SpawnProcess",
+        super::env::hk_spawn_process as super::env::SpawnProcessFn,
+    );
 
     // Resolve SetEnvString as a raw fn pointer for library injection, and as a
     // detour so LD_PRELOAD writes made by Steam can be merged with ours.
     // The writer's convention decides which replacement can be installed: a
     // three-argument detour in front of a five-parameter callee would forward a
     // short argument list.
-    if env_hooks_supported() {
-        super::env::resolve_set_env_string(&registry, &code);
-    }
+    super::env::resolve_set_env_string(&registry, &code);
     let env_writer_abi = super::env::set_env_string_abi();
     let d_set_env_string = matches!(
         env_writer_abi,
