@@ -8,7 +8,6 @@ use crate::{AppId, ConfigError};
 
 /// Root runtime configuration. Lua scripts extend the app-specific state.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
     #[serde(default)]
     pub runtime: RuntimeSection,
@@ -37,7 +36,6 @@ pub struct RuntimeConfig {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RuntimeSection {
     #[serde(default = "default_log_level")]
     pub log_level: String,
@@ -49,7 +47,6 @@ pub struct RuntimeSection {
 
 /// Steam internal toast notifications shown through SteamUI WebUI.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ToastSection {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -59,7 +56,6 @@ pub struct ToastSection {
 
 /// Development-only local control API.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DebugSection {
     #[serde(default = "default_debug_control_api")]
     pub control_api: bool,
@@ -70,7 +66,6 @@ pub struct DebugSection {
 /// - `inject`: apps the user does NOT own. Full ownership + optional DLC.
 /// - `shared`: family sharing concurrent-play unlock.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AppsSection {
     #[serde(default)]
     inject: Vec<InjectApp>,
@@ -82,7 +77,6 @@ pub struct AppsSection {
 
 /// An app to inject ownership for, with optional DLC list.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct InjectApp {
     pub id: AppId,
     #[serde(default)]
@@ -117,7 +111,6 @@ pub enum TicketMode {
 /// - Neither set = all family-shared apps are unlocked.
 /// - `enabled = false` disables entirely.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SharedSection {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -154,7 +147,6 @@ impl Default for SharedSection {
 
 /// Cloud backend selection and settings for controlled apps.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CloudSection {
     #[serde(default)]
     pub backend: CloudBackendMode,
@@ -184,7 +176,6 @@ pub enum CloudBackendMode {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LocalCloudSection {
     #[serde(default)]
     pub path: String,
@@ -193,7 +184,6 @@ pub struct LocalCloudSection {
 }
 
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CumulusCloudSection {
     #[serde(default)]
     pub server_url: String,
@@ -230,7 +220,6 @@ impl Default for CumulusCloudSection {
 
 /// Optional Syncthing integration for the local cloud repository.
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SyncthingSection {
     #[serde(default)]
     pub enabled: bool,
@@ -270,7 +259,6 @@ impl Default for SyncthingSection {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ScriptingSection {
     #[serde(default)]
     pub paths: Vec<String>,
@@ -278,7 +266,6 @@ pub struct ScriptingSection {
 
 /// Achievement/stats schema configuration.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AchievementsSection {
     #[serde(default)]
     pub offline_schema: bool,
@@ -305,7 +292,6 @@ pub struct AppAvatarSection {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AppAvatarRule {
     pub flag: String,
     pub avatar: AppId,
@@ -455,7 +441,6 @@ impl<'de> serde::Deserialize<'de> for SteamIdSection {
 /// composes for the game (its overlay renderers), so they reach the game
 /// process even though Steam writes that variable after the launch hooks ran.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LibraryInjectSection {
     #[serde(default)]
     pub libs: Vec<LibraryInjectEntry>,
@@ -484,7 +469,6 @@ pub struct LibraryInjectSection {
 /// flag = "-loaderfix"  # on for any app whose launch options carry the flag
 /// ```
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LoaderFixSection {
     #[serde(default)]
     pub apps: Vec<AppId>,
@@ -495,7 +479,6 @@ pub struct LoaderFixSection {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LibraryInjectEntry {
     pub path: String,
     #[serde(default)]
@@ -512,7 +495,6 @@ pub struct LibraryInjectEntry {
 /// - Delegate captured tickets: always persisted to disk.
 /// - Other tickets (Lua-provided, real intercepted): controlled by `cache`.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TicketSection {
     /// Persistence for non-delegate, non-derived tickets (Lua-provided or
     /// intercepted real tickets). Default: disk.
@@ -538,7 +520,6 @@ pub enum TicketCacheMode {
 
 /// Manifest request-code provider configuration.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ManifestSection {
     #[serde(default = "default_manifest_providers")]
     pub providers: Vec<ManifestSource>,
@@ -651,7 +632,6 @@ pub enum ManifestResponseFormat {
 /// A provider defined in the config file, so a new source can be used without
 /// waiting for a build that knows about it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct CustomManifestProvider {
     /// Identifies the entry in logs and in the rate-limit cooldown table.
     pub name: String,
@@ -974,12 +954,31 @@ impl AppsSection {
     }
 }
 
+/// A parsed config and the keys it skipped.
+#[derive(Debug)]
+pub struct Loaded {
+    pub config: RuntimeConfig,
+    /// Dotted paths of keys this build does not know.
+    pub ignored: Vec<String>,
+}
+
 impl RuntimeConfig {
-    pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path)?;
-        let config: Self = toml::from_str(&text)?;
+    /// Load the config at `path`. Keys this build does not know (renamed or
+    /// removed options) are skipped and returned by their dotted path, so a
+    /// stale key does not discard the whole file.
+    pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
+        Self::parse(&std::fs::read_to_string(path)?)
+    }
+
+    /// Parse config text; see [`RuntimeConfig::load`].
+    pub fn parse(text: &str) -> Result<Loaded, ConfigError> {
+        let mut ignored = Vec::new();
+        let config: Self =
+            serde_ignored::deserialize(toml::de::Deserializer::parse(text)?, |path| {
+                ignored.push(path.to_string());
+            })?;
         config.apps.app_index();
-        Ok(config)
+        Ok(Loaded { config, ignored })
     }
 
     pub fn app_category(&self, app_id: AppId) -> Option<AppCategory> {

@@ -104,15 +104,17 @@ pub fn ensure_runtime_initialized() -> bool {
         // Early init so config loading errors can be logged.
         vapor_forge_diagnostics::init("info");
 
-        let (base_config, config_path) = match load_config() {
+        let (loaded, config_path) = match load_config() {
             Ok(loaded) => loaded,
             Err(error) => {
                 tracing::error!(%error, "hook-install: runtime initialization rejected");
                 return;
             }
         };
+        let base_config = loaded.config;
 
         vapor_forge_diagnostics::init(&base_config.runtime.log_level);
+        warn_ignored_keys(&config_path, &loaded.ignored);
 
         // Execute Lua scripts and merge addappid results into config.
         let (config, script_runtime) = build_runtime(&base_config);
@@ -375,11 +377,20 @@ fn config_path_in(base: Option<&Path>) -> Option<std::path::PathBuf> {
     base.map(|base| vapor_forge_core::paths::config_dir_in(base).join(CONFIG_FILENAME))
 }
 
-fn load_config() -> Result<(RuntimeConfig, std::path::PathBuf), String> {
+/// Report config keys this build skipped, such as renamed options.
+pub(crate) fn warn_ignored_keys(path: &Path, ignored: &[String]) {
+    for key in ignored {
+        tracing::warn!(path = %path.display(), key, "config: unknown key ignored");
+    }
+}
+
+fn load_config() -> Result<(vapor_forge_config::Loaded, std::path::PathBuf), String> {
     load_config_in(vapor_forge_core::paths::config_base().as_deref())
 }
 
-fn load_config_in(base: Option<&Path>) -> Result<(RuntimeConfig, std::path::PathBuf), String> {
+fn load_config_in(
+    base: Option<&Path>,
+) -> Result<(vapor_forge_config::Loaded, std::path::PathBuf), String> {
     let Some(path) = config_path_in(base) else {
         return Err(
             "the user configuration directory is unavailable; configuration path cannot be resolved"
@@ -497,9 +508,11 @@ mod tests {
     fn absent_config_creates_and_loads_the_default_template() {
         let base = temp_dir("default-config");
 
-        let (config, path) = load_config_in(Some(&base)).unwrap();
+        let (loaded, path) = load_config_in(Some(&base)).unwrap();
+        let config = loaded.config;
 
         assert!(path.is_file());
+        assert!(loaded.ignored.is_empty());
         assert!(config.apps.inject().is_empty());
         assert!(matches!(
             config.cloud.backend,

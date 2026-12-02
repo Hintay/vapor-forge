@@ -176,6 +176,7 @@ pub(super) fn simulate_offline(
 fn load_sim_config(path: Option<&str>) -> Result<RuntimeConfig, String> {
     match path {
         Some(path) => RuntimeConfig::load(std::path::Path::new(path))
+            .map(|loaded| loaded.config)
             .map_err(|error| format!("load config {path:?} failed: {error}")),
         None => Ok(RuntimeConfig::default()),
     }

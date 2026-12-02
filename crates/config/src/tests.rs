@@ -15,7 +15,7 @@ fn parses_empty_config() {
 }
 
 #[test]
-fn rejects_unknown_fields_in_every_config_table() {
+fn ignores_and_reports_unknown_fields_in_every_config_table() {
     let cases = [
         ("root", "unknown = true"),
         ("runtime", "[runtime]\nunknown = true"),
@@ -47,13 +47,31 @@ fn rejects_unknown_fields_in_every_config_table() {
     ];
 
     for (name, text) in cases {
-        let error = toml::from_str::<RuntimeConfig>(text)
-            .expect_err(&format!("{name} should reject unknown fields"));
-        assert!(
-            error.to_string().contains("unknown field"),
-            "unexpected {name} error: {error}"
-        );
+        let loaded = RuntimeConfig::parse(text)
+            .unwrap_or_else(|error| panic!("{name} should parse: {error}"));
+        let expected = if name == "root" {
+            "unknown".to_owned()
+        } else {
+            format!("{name}.unknown")
+        };
+        // Array tables report their element index, e.g. `apps.inject.0.unknown`.
+        let reported = loaded
+            .ignored
+            .iter()
+            .map(|key| key.replace(".0.", "."))
+            .collect::<Vec<_>>();
+        assert_eq!(reported, [expected], "unexpected {name} report");
     }
+}
+
+#[test]
+fn a_renamed_option_does_not_discard_the_config() {
+    let loaded = RuntimeConfig::parse(
+        "[runtime]\nlog_level = \"debug\"\npatterns_url = \"https://example.invalid/{arch}.toml\"\n",
+    )
+    .expect("a stale key should not reject the config");
+    assert_eq!(loaded.config.runtime.log_level, "debug");
+    assert_eq!(loaded.ignored, ["runtime.patterns_url"]);
 }
 
 #[test]
@@ -261,16 +279,16 @@ providers = [
 }
 
 #[test]
-fn manifest_custom_provider_rejects_unknown_keys() {
-    let error = toml::from_str::<RuntimeConfig>(
+fn manifest_custom_provider_reports_unknown_keys() {
+    let loaded = RuntimeConfig::parse(
         r#"
 [manifest]
 providers = [{ name = "mirror", url = "https://x/{gid}", agent = "typo" }]
 "#,
     )
-    .expect_err("an unknown key should be rejected");
+    .expect("an unknown key should not reject the config");
 
-    assert!(error.to_string().contains("agent"));
+    assert_eq!(loaded.ignored, ["manifest.providers.0.agent"]);
 }
 
 #[test]

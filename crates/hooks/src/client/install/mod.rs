@@ -33,7 +33,8 @@ pub use runtime::ensure_runtime_initialized;
 pub(crate) use runtime::{
     build_runtime, build_script_dirs, config, effective_ticket_mode,
     ensure_runtime_services_for_config, merge_script_apps, package_state, runtime_generation,
-    runtime_snapshot, script_state, steam_install_root, RuntimeSnapshot, IPC_SERVER, TICKET_CACHE,
+    runtime_snapshot, script_state, steam_install_root, warn_ignored_keys, RuntimeSnapshot,
+    IPC_SERVER, TICKET_CACHE,
 };
 
 // ---------------------------------------------------------------------------

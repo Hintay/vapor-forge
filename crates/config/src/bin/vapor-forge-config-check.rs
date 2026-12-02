@@ -15,8 +15,9 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("read {} failed: {error}", args.config_path.display()))?;
     let dry_run = RuntimeConfig::sync_default_template_dry_run(&text)
         .map_err(|error| format!("template sync dry-run failed: {error}"))?;
-    let config = toml::from_str::<RuntimeConfig>(&dry_run.synced)
+    let loaded = RuntimeConfig::parse(&dry_run.synced)
         .map_err(|error| format!("synced config parse failed: {error}"))?;
+    let config = loaded.config;
 
     // Custom manifest providers are hand-written, so surface what the runtime
     // would skip instead of leaving the user to read the logs.
@@ -30,6 +31,7 @@ fn run() -> Result<(), String> {
             kept_commented_examples: dry_run.kept_commented_examples,
             pruned_commented_examples: dry_run.pruned_commented_examples,
             manifest_rejections,
+            ignored_keys: loaded.ignored,
             final_config_debug: format!("{config:#?}"),
             synced_toml: args.show_synced.then_some(dry_run.synced),
         };
@@ -49,6 +51,7 @@ fn run() -> Result<(), String> {
         &dry_run.pruned_commented_examples,
     );
     print_list("manifest_rejections", &manifest_rejections);
+    print_list("ignored_keys", &loaded.ignored);
 
     println!("final_config:");
     println!("{config:#?}");
@@ -136,6 +139,7 @@ struct JsonOutput {
     kept_commented_examples: Vec<String>,
     pruned_commented_examples: Vec<String>,
     manifest_rejections: Vec<String>,
+    ignored_keys: Vec<String>,
     final_config_debug: String,
     synced_toml: Option<String>,
 }

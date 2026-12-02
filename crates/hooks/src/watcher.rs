@@ -360,8 +360,9 @@ fn expand_dir(dir: &str) -> PathBuf {
 
 fn reload_config(path: &Path, publish: impl FnOnce(RuntimeConfig)) -> bool {
     match RuntimeConfig::load(path) {
-        Ok(base_config) => {
-            publish(base_config);
+        Ok(loaded) => {
+            crate::client::install::warn_ignored_keys(path, &loaded.ignored);
+            publish(loaded.config);
             true
         }
         Err(error) => {

@@ -92,7 +92,7 @@ Lua scripts are also loaded from `{Steam}/config/lua/` if the directory exists.
 
 ## Configuration
 
-All configuration lives in `~/.config/vapor-forge/config.toml`. The file is optional. If no config exists, Vapor Forge creates a starter file from `res/config.default.toml` with recommended defaults and commented examples. Existing files are never rewritten by the runtime. Defaults are applied for every missing field, unknown fields are rejected, and changes are picked up automatically through hot-reload. The `vapor-forge-config-check` tool can preview template updates explicitly.
+All configuration lives in `~/.config/vapor-forge/config.toml`. The file is optional. If no config exists, Vapor Forge creates a starter file from `res/config.default.toml` with recommended defaults and commented examples. Existing files are never rewritten by the runtime. Defaults are applied for every missing field, unknown fields (such as a renamed option) are skipped with a warning in the log, and changes are picked up automatically through hot-reload. The `vapor-forge-config-check` tool can preview template updates explicitly.
 
 See `res/config.default.toml` for the full generated template and commented examples.
 
