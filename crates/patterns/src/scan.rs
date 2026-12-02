@@ -556,77 +556,24 @@ fn resolve_entry(
     }
 
     let match_count = matches.len();
-    let follow_error =
-        |error: crate::PatternError| ResolveError::Follow(error.to_string(), match_count);
-    let arm64 = code.arch == CodeArch::Arm64;
-    let pic_entry = |target: usize| match (entry.pic_entry, code.arch) {
-        (false, _) => Ok(target),
-        (true, CodeArch::X86) => {
-            find_pic_entry(haystack, target).ok_or(ResolveError::PicEntryNotFound)
+    let target_offset = match (entry.follow, matches.as_slice()) {
+        // Every match is a candidate call site; the callee pattern chooses.
+        (FollowMode::Call, _) => {
+            pic_entry(code, entry, resolve_call_target(code, entry, &matches)?)?
         }
-        (true, _) => Err(ResolveError::PicEntryNotFound),
-    };
-    // Follows one match to the function it names.
-    let follow = |offset: usize| -> Result<usize, ResolveError> {
-        let target = match entry.follow {
-            FollowMode::None => offset,
-            FollowMode::Relative if arm64 => {
-                arm64::follow_branch(haystack, offset).map_err(follow_error)?
-            }
-            FollowMode::Relative => {
-                let target = follow_relative_call(haystack, offset).map_err(follow_error)?;
-                if target < 0 || target as usize >= haystack.len() {
-                    return Err(ResolveError::Follow(
-                        "relative target is out of bounds".to_owned(),
-                        match_count,
-                    ));
-                }
-                target as usize
-            }
-            FollowMode::Upward => {
-                let prologue = entry.prologue.ok_or(ResolveError::MissingPrologue)?;
-                if arm64 {
-                    arm64::find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
-                } else {
-                    find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
-                }
-                .map_err(follow_error)?
-            }
-            FollowMode::Entry => find_entry_pushes(haystack, offset, u32::from(code.arch.bits()))
-                .map_err(follow_error)?,
-            FollowMode::Call => resolve_call_target(code, entry, &[offset])?,
-        };
-        pic_entry(target)
-    };
-
-    let target_offset = match entry.follow {
-        FollowMode::Call => pic_entry(resolve_call_target(code, entry, &matches)?)?,
-        // Several body matches may sit in one function; the candidates are
-        // the functions, and a validator judges each one from its entry.
-        FollowMode::Entry if arm64 => {
-            let mut functions = matches
+        (_, [offset]) => follow_match(code, entry, *offset, match_count)?,
+        // The validator judges functions, so each match is followed to its
+        // function before one is chosen.
+        (_, many) => {
+            let mut functions = many
                 .iter()
-                .map(|&offset| arm64::containing_function(&code.function_starts, offset))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(follow_error)?;
+                .filter_map(|&offset| follow_match(code, entry, offset, match_count).ok())
+                .collect::<Vec<_>>();
+            functions.sort_unstable();
             functions.dedup();
-            pic_entry(select_match(haystack, entry, &functions, accept)?)?
+            select_match(haystack, entry, &functions, accept)
+                .map_err(|_| ResolveError::Ambiguous(match_count))?
         }
-        _ => match matches.as_slice() {
-            [offset] => follow(*offset)?,
-            // The validator judges functions, so each match is followed to
-            // its function before one is chosen.
-            many => {
-                let mut functions = many
-                    .iter()
-                    .filter_map(|&offset| follow(offset).ok())
-                    .collect::<Vec<_>>();
-                functions.sort_unstable();
-                functions.dedup();
-                select_match(haystack, entry, &functions, accept)
-                    .map_err(|_| ResolveError::Ambiguous(match_count))?
-            }
-        },
     };
 
     Ok(ResolveResult {
@@ -637,65 +584,85 @@ fn resolve_entry(
 }
 
 /// Every function `entry` leads to: each pattern match followed as its
-/// follow mode says, without choosing among them. Call-mode entries and
-/// arm64 `Entry` entries are not supported.
+/// follow mode says, without choosing among them.
 pub fn candidate_targets(
     code: &CodeView<'_>,
     entry: &PatternRef<'_>,
 ) -> Result<Vec<usize>, ResolveError> {
-    let haystack = code.bytes;
     let pattern = Pattern::parse(entry.pattern)
         .map_err(|error| ResolveError::PatternParse(error.to_string()))?;
     let alignment = code.arch.instruction_alignment();
     let matches = pattern
-        .find_all(haystack)
+        .find_all(code.bytes)
         .into_iter()
         .filter(|offset| offset % alignment == 0)
         .collect::<Vec<_>>();
-    let match_count = matches.len();
-    let follow_error =
-        |error: crate::PatternError| ResolveError::Follow(error.to_string(), match_count);
-    if code.arch == CodeArch::Arm64 || entry.pic_entry {
-        return Err(ResolveError::Follow(
-            "candidate targets are read from x86 code without PIC entries".to_owned(),
-            match_count,
-        ));
-    }
-    let mut targets = Vec::with_capacity(matches.len());
-    for offset in matches {
-        let target = match entry.follow {
-            FollowMode::None => offset,
-            FollowMode::Relative => {
-                let target = follow_relative_call(haystack, offset).map_err(follow_error)?;
-                usize::try_from(target)
-                    .ok()
-                    .filter(|&target| target < haystack.len())
-                    .ok_or_else(|| {
-                        ResolveError::Follow(
-                            "relative target is out of bounds".to_owned(),
-                            match_count,
-                        )
-                    })?
-            }
-            FollowMode::Upward => {
-                let prologue = entry.prologue.ok_or(ResolveError::MissingPrologue)?;
-                find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
-                    .map_err(follow_error)?
-            }
-            FollowMode::Entry => find_entry_pushes(haystack, offset, u32::from(code.arch.bits()))
-                .map_err(follow_error)?,
-            FollowMode::Call => {
-                return Err(ResolveError::Follow(
-                    "call-mode entries have no candidate targets".to_owned(),
-                    match_count,
-                ))
-            }
-        };
-        targets.push(target);
-    }
+    let mut targets = matches
+        .iter()
+        .map(|&offset| follow_match(code, entry, offset, matches.len()))
+        .collect::<Result<Vec<_>, _>>()?;
     targets.sort_unstable();
     targets.dedup();
     Ok(targets)
+}
+
+/// The function one match of `entry` leads to.
+fn follow_match(
+    code: &CodeView<'_>,
+    entry: &PatternRef<'_>,
+    offset: usize,
+    match_count: usize,
+) -> Result<usize, ResolveError> {
+    let haystack = code.bytes;
+    let follow_error =
+        |error: crate::PatternError| ResolveError::Follow(error.to_string(), match_count);
+    let arm64 = code.arch == CodeArch::Arm64;
+    let target = match entry.follow {
+        FollowMode::None => offset,
+        FollowMode::Relative if arm64 => {
+            arm64::follow_branch(haystack, offset).map_err(follow_error)?
+        }
+        FollowMode::Relative => {
+            usize::try_from(follow_relative_call(haystack, offset).map_err(follow_error)?)
+                .ok()
+                .filter(|&target| target < haystack.len())
+                .ok_or_else(|| {
+                    ResolveError::Follow("relative target is out of bounds".to_owned(), match_count)
+                })?
+        }
+        FollowMode::Upward => {
+            let prologue = entry.prologue.ok_or(ResolveError::MissingPrologue)?;
+            if arm64 {
+                arm64::find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
+            } else {
+                find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
+            }
+            .map_err(follow_error)?
+        }
+        // A body match on arm64 names the function that contains it.
+        FollowMode::Entry if arm64 => {
+            arm64::containing_function(&code.function_starts, offset).map_err(follow_error)?
+        }
+        FollowMode::Entry => find_entry_pushes(haystack, offset, u32::from(code.arch.bits()))
+            .map_err(follow_error)?,
+        FollowMode::Call => resolve_call_target(code, entry, &[offset])?,
+    };
+    pic_entry(code, entry, target)
+}
+
+/// The PIC entry before `target` for entries that ask for one (x86 only).
+fn pic_entry(
+    code: &CodeView<'_>,
+    entry: &PatternRef<'_>,
+    target: usize,
+) -> Result<usize, ResolveError> {
+    match (entry.pic_entry, code.arch) {
+        (false, _) => Ok(target),
+        (true, CodeArch::X86) => {
+            find_pic_entry(code.bytes, target).ok_or(ResolveError::PicEntryNotFound)
+        }
+        (true, _) => Err(ResolveError::PicEntryNotFound),
+    }
 }
 
 fn select_match(
