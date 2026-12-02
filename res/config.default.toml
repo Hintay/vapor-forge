@@ -21,6 +21,7 @@ targets_url = "https://raw.githubusercontent.com/Hintay/vapor-forge/main/res/tar
 [toast]
 enabled = true
 init = true                 # show a startup toast after SteamUI bridge is ready
+update = true               # announce a newer published Vapor Forge release
 
 # Family sharing concurrent-play unlock.
 [apps.shared]

@@ -11,6 +11,7 @@ fn parses_empty_config() {
     assert!(config.should_bypass_sharing(AppId(480)));
     assert!(config.toast.enabled);
     assert!(config.toast.init);
+    assert!(config.toast.update);
     assert_eq!(config.debug.control_api, cfg!(debug_assertions));
 }
 
@@ -124,6 +125,7 @@ fn template_parses_and_keeps_safe_defaults() {
     assert!(!config.runtime.diagnostics);
     assert!(config.toast.enabled);
     assert!(config.toast.init);
+    assert!(config.toast.update);
     assert!(config.apps.shared.enabled);
     assert!(!config.has_any_inject_apps());
     assert!(!config.cloud_enabled_for_controlled_apps());

@@ -3,24 +3,40 @@
     "loaded": {
       "title": "Vapor Forge",
       "body": "Loaded successfully"
+    },
+    "update_available": {
+      "title": "Vapor Forge",
+      "body": "Version {version} is available"
     }
   },
   "schinese": {
     "loaded": {
       "title": "Vapor Forge",
       "body": "已成功加载"
+    },
+    "update_available": {
+      "title": "Vapor Forge",
+      "body": "新版本 {version} 已发布"
     }
   },
   "tchinese": {
     "loaded": {
       "title": "Vapor Forge",
       "body": "已成功載入"
+    },
+    "update_available": {
+      "title": "Vapor Forge",
+      "body": "新版本 {version} 已發布"
     }
   },
   "japanese": {
     "loaded": {
       "title": "Vapor Forge",
       "body": "正常に読み込まれました"
+    },
+    "update_available": {
+      "title": "Vapor Forge",
+      "body": "新しいバージョン {version} が公開されました"
     }
   }
 }

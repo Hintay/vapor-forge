@@ -52,6 +52,9 @@ pub struct ToastSection {
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub init: bool,
+    /// Check GitHub for a newer published release at startup and announce it.
+    #[serde(default = "default_true")]
+    pub update: bool,
 }
 
 /// Development-only local control API.
@@ -847,6 +850,7 @@ impl Default for ToastSection {
         Self {
             enabled: true,
             init: true,
+            update: true,
         }
     }
 }

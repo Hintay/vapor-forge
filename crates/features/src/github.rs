@@ -1,0 +1,91 @@
+//! Minimal GitHub access shared by the online hotfix fetch and the update check.
+
+use std::time::Duration;
+
+const API: &str = "https://api.github.com";
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(3000);
+const TOTAL_TIMEOUT: Duration = Duration::from_millis(8000);
+/// A comparison lists the changed files with their patches, so it can run to a
+/// few megabytes when the head is far ahead.
+const MAX_COMPARE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RELEASE_BYTES: u64 = 1024 * 1024;
+
+/// The repository Vapor Forge is published from.
+pub(crate) const OWNER: &str = "Hintay";
+pub(crate) const REPO: &str = "vapor-forge";
+
+/// HTTPS-only agent with short timeouts.
+pub(crate) fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .https_only(true)
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_global(Some(TOTAL_TIMEOUT))
+        .build()
+        .new_agent()
+}
+
+/// Where a head reference stands relative to a base commit.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum Ancestry {
+    Ahead,
+    /// `behind`, `identical` or `diverged`.
+    NotAhead(String),
+    /// The repository does not have one of the two references.
+    Unknown,
+}
+
+/// The latest published release, excluding drafts and prereleases.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct Release {
+    pub tag_name: String,
+    pub html_url: String,
+}
+
+/// Ask GitHub where `head` stands relative to `base`.
+pub(crate) fn compare(owner: &str, repo: &str, base: &str, head: &str) -> Result<Ancestry, String> {
+    #[derive(serde::Deserialize)]
+    struct Comparison {
+        status: String,
+    }
+
+    let url = format!("{API}/repos/{owner}/{repo}/compare/{base}...{head}?per_page=1");
+    let Some(comparison) = get_json::<Comparison>(&url, MAX_COMPARE_BYTES)
+        .map_err(|error| format!("GitHub comparison failed: {error}"))?
+    else {
+        return Ok(Ancestry::Unknown);
+    };
+    Ok(match comparison.status.as_str() {
+        "ahead" => Ancestry::Ahead,
+        _ => Ancestry::NotAhead(comparison.status),
+    })
+}
+
+/// The repository's latest release, or `None` when it has none.
+pub(crate) fn latest_release(owner: &str, repo: &str) -> Result<Option<Release>, String> {
+    let url = format!("{API}/repos/{owner}/{repo}/releases/latest");
+    get_json(&url, MAX_RELEASE_BYTES)
+        .map_err(|error| format!("GitHub release query failed: {error}"))
+}
+
+/// GET a JSON document; a 404 is `None`.
+fn get_json<T: serde::de::DeserializeOwned>(url: &str, limit: u64) -> Result<Option<T>, String> {
+    let response = agent()
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "vapor-forge")
+        .call();
+    let mut response = match response {
+        Ok(response) => response,
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let body = response
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_string()
+        .map_err(|error| format!("read failed: {error}"))?;
+    serde_json::from_str(&body)
+        .map(Some)
+        .map_err(|error| format!("malformed response: {error}"))
+}

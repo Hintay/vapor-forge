@@ -10,6 +10,7 @@ static NEXT_TOAST_ID: AtomicU64 = AtomicU64::new(1);
 const DEFAULT_TITLE: &str = "Vapor Forge";
 const INIT_BODY: &str = "Loaded successfully";
 const DEFAULT_DURATION_MS: u32 = 5000;
+const UPDATE_DURATION_MS: u32 = 10000;
 const STEAMUI_BRIDGE_JS: &str = include_str!("ui/steamui_bridge.js");
 const TOAST_JS: &str = include_str!("ui/toast.js");
 const TOAST_I18N: &str = include_str!("ui/toast_i18n.json");
@@ -23,6 +24,8 @@ pub struct ToastRequest {
     style: ToastStyle,
     action: ToastAction,
     message_key: String,
+    /// Values substituted for `{name}` in the localized title and body.
+    params: Vec<(String, String)>,
     title: String,
     body: String,
     logo: ToastLogo,
@@ -73,6 +76,7 @@ impl ToastRequest {
             style,
             action,
             message_key: String::new(),
+            params: Vec::new(),
             title: if title.is_empty() {
                 DEFAULT_TITLE.to_owned()
             } else {
@@ -86,6 +90,11 @@ impl ToastRequest {
 
     fn with_message_key(mut self, message_key: &str) -> Self {
         self.message_key = message_key.to_owned();
+        self
+    }
+
+    fn with_param(mut self, name: &str, value: &str) -> Self {
+        self.params.push((name.to_owned(), value.to_owned()));
         self
     }
 }
@@ -245,6 +254,24 @@ pub fn show_init_toast(config: &RuntimeConfig) {
     }
 }
 
+/// Announce a published release newer than this build; activating the toast
+/// opens `release_url` in the Steam browser.
+pub fn show_update_toast(version: &str, release_url: &str) {
+    enqueue_toast(
+        ToastRequest::new(
+            ToastKind::Info,
+            ToastStyle::Banner,
+            DEFAULT_TITLE,
+            &format!("Version {version} is available"),
+            ToastLogo::Default,
+            UPDATE_DURATION_MS,
+            ToastAction::OpenSteamUrl(format!("steam://openurl/{release_url}")),
+        )
+        .with_message_key("update_available")
+        .with_param("version", version),
+    );
+}
+
 pub fn has_pending_work() -> bool {
     pending_count() != 0
 }
@@ -295,11 +322,12 @@ pub fn toast_script(toast: &ToastRequest) -> String {
         toast.duration_ms
     };
     format!(
-        "(function(){{try{{if(!window.VaporForgeToastBridge||!window.VaporForgeToastBridge.showToast){{return false;}}window.VaporForgeToastBridge.showToast({{id:{},kind:\"{}\",style:\"{}\",messageKey:\"{}\",title:\"{}\",body:\"{}\",logoMode:\"{}\",icon:\"{}\",duration:{},playSound:true,sound:{},eType:{},critical:{},action:{{kind:\"{}\",target:\"{}\"}}}});return true;}}catch(e){{try{{console.log('[VaporForgeToast] show error: '+e);}}catch(_){{}}}}}})();",
+        "(function(){{try{{if(!window.VaporForgeToastBridge||!window.VaporForgeToastBridge.showToast){{return false;}}window.VaporForgeToastBridge.showToast({{id:{},kind:\"{}\",style:\"{}\",messageKey:\"{}\",params:{{{}}},title:\"{}\",body:\"{}\",logoMode:\"{}\",icon:\"{}\",duration:{},playSound:true,sound:{},eType:{},critical:{},action:{{kind:\"{}\",target:\"{}\"}}}});return true;}}catch(e){{try{{console.log('[VaporForgeToast] show error: '+e);}}catch(_){{}}}}}})();",
         toast.id,
         toast.kind.as_js_str(),
         toast.style.as_js_str(),
         js_escape(&toast.message_key),
+        js_params(&toast.params),
         js_escape(&toast.title),
         js_escape(&toast.body),
         toast.logo.as_js_mode(),
@@ -311,6 +339,14 @@ pub fn toast_script(toast: &ToastRequest) -> String {
         toast.action.as_js_kind(),
         js_escape(toast.action.target())
     )
+}
+
+fn js_params(params: &[(String, String)]) -> String {
+    params
+        .iter()
+        .map(|(name, value)| format!("\"{}\":\"{}\"", js_escape(name), js_escape(value)))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn js_escape(input: &str) -> String {
@@ -384,6 +420,7 @@ mod tests {
             style: ToastStyle::Accent,
             action: ToastAction::Dismiss,
             message_key: String::new(),
+            params: Vec::new(),
             title: "t".to_owned(),
             body: "b".to_owned(),
             logo: ToastLogo::Default,
@@ -408,6 +445,7 @@ mod tests {
             style: ToastStyle::Banner,
             action: ToastAction::Dismiss,
             message_key: String::new(),
+            params: Vec::new(),
             title: "t".to_owned(),
             body: "b".to_owned(),
             logo: ToastLogo::Hidden,
@@ -427,6 +465,7 @@ mod tests {
             style: ToastStyle::Accent,
             action: ToastAction::OpenSteamUrl("steam://open/downloads".to_owned()),
             message_key: String::new(),
+            params: Vec::new(),
             title: "t".to_owned(),
             body: "b".to_owned(),
             logo: ToastLogo::Custom("https://example.invalid/icon.png".to_owned()),
@@ -439,6 +478,25 @@ mod tests {
     }
 
     #[test]
+    fn toast_script_serializes_params() {
+        let toast = ToastRequest::new(
+            ToastKind::Info,
+            ToastStyle::Banner,
+            "t",
+            "b",
+            ToastLogo::Default,
+            5000,
+            ToastAction::Dismiss,
+        )
+        .with_message_key("update_available")
+        .with_param("version", "v1.2\"3");
+        let script = toast_script(&toast);
+        assert!(
+            script.contains("messageKey:\"update_available\",params:{\"version\":\"v1.2\\\"3\"}")
+        );
+    }
+
+    #[test]
     fn toast_script_serializes_decky_route_action() {
         let toast = ToastRequest {
             id: 45,
@@ -446,6 +504,7 @@ mod tests {
             style: ToastStyle::Accent,
             action: ToastAction::OpenDeckyRoute("/decky/settings/plugins".to_owned()),
             message_key: String::new(),
+            params: Vec::new(),
             title: "t".to_owned(),
             body: "b".to_owned(),
             logo: ToastLogo::Default,

@@ -24,18 +24,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
+
+use crate::github::{self, Ancestry};
 use vapor_forge_patterns::registry::{
     PatternRegistry, PatternTarget, EMBEDDED_COMMIT, EMBEDDED_SOURCE,
 };
 
-const CONNECT_TIMEOUT_MS: u64 = 3000;
-const TOTAL_TIMEOUT_MS: u64 = 8000;
 const MAX_HOTFIX_BYTES: u64 = 1024 * 1024;
-/// A comparison lists the changed files with their patches, so it can run to a
-/// few megabytes when the branch is far ahead.
-const MAX_COMPARE_BYTES: u64 = 16 * 1024 * 1024;
 const GITHUB_RAW_HOST: &str = "https://raw.githubusercontent.com/";
-const GITHUB_API: &str = "https://api.github.com";
 const MODULES: [&str; 2] = ["steamclient", "steamui"];
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -164,16 +160,6 @@ struct GithubSource {
     reference: String,
 }
 
-/// Where the served branch stands relative to a build's commit.
-#[derive(Debug, Eq, PartialEq)]
-enum Ancestry {
-    Ahead,
-    /// `behind`, `identical` or `diverged`.
-    NotAhead(String),
-    /// The repository does not have the build's commit.
-    UnknownCommit,
-}
-
 /// Decide whether `body`, downloaded from `url`, is newer than `build`.
 fn freshness(
     url: &str,
@@ -202,7 +188,7 @@ fn freshness(
             "{} is {status} relative to this build",
             source.reference
         )),
-        Ancestry::UnknownCommit => {
+        Ancestry::Unknown => {
             Freshness::NotNewer("this build's commit is not in the repository".to_owned())
         }
     })
@@ -232,37 +218,7 @@ fn github_source(url: &str) -> Option<GithubSource> {
 
 /// Ask GitHub where `source`'s reference stands relative to `commit`.
 fn compare_on_github(source: &GithubSource, commit: &str) -> Result<Ancestry, String> {
-    #[derive(serde::Deserialize)]
-    struct Comparison {
-        status: String,
-    }
-
-    let url = format!(
-        "{GITHUB_API}/repos/{}/{}/compare/{commit}...{}?per_page=1",
-        source.owner, source.repo, source.reference
-    );
-    let response = fetch_agent()
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "vapor-forge")
-        .call();
-    let mut response = match response {
-        Ok(response) => response,
-        Err(ureq::Error::StatusCode(404)) => return Ok(Ancestry::UnknownCommit),
-        Err(error) => return Err(format!("GitHub comparison failed: {error}")),
-    };
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_COMPARE_BYTES)
-        .read_to_string()
-        .map_err(|error| format!("GitHub comparison read failed: {error}"))?;
-    let comparison: Comparison = serde_json::from_str(&body)
-        .map_err(|error| format!("GitHub comparison is malformed: {error}"))?;
-    Ok(match comparison.status.as_str() {
-        "ahead" => Ancestry::Ahead,
-        _ => Ancestry::NotAhead(comparison.status),
-    })
+    github::compare(&source.owner, &source.repo, commit, &source.reference)
 }
 
 /// Remove the candidate cached from `expanded_url` and every active hotfix for
@@ -294,7 +250,7 @@ fn do_fetch(url: &str) -> Result<String, String> {
     if !url.starts_with("https://") {
         return Err("hotfix URL must use HTTPS".to_owned());
     }
-    let agent = fetch_agent();
+    let agent = github::agent();
 
     let body = agent
         .get(url)
@@ -311,15 +267,6 @@ fn do_fetch(url: &str) -> Result<String, String> {
     }
 
     Ok(body)
-}
-
-fn fetch_agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .https_only(true)
-        .timeout_connect(Some(std::time::Duration::from_millis(CONNECT_TIMEOUT_MS)))
-        .timeout_global(Some(std::time::Duration::from_millis(TOTAL_TIMEOUT_MS)))
-        .build()
-        .new_agent()
 }
 
 pub fn pattern_cache_path(target: PatternTarget, module: &str) -> Option<PathBuf> {
@@ -723,7 +670,7 @@ pattern = "{pattern}"
         for ancestry in [
             || Ok(Ancestry::NotAhead("behind".to_owned())),
             || Ok(Ancestry::NotAhead("diverged".to_owned())),
-            || Ok(Ancestry::UnknownCommit),
+            || Ok(Ancestry::Unknown),
         ] {
             assert!(matches!(judge(ancestry), Ok(Freshness::NotNewer(_))));
         }
@@ -874,7 +821,7 @@ pattern = "{pattern}"
 
     #[test]
     fn fetch_transport_rejects_non_https_redirects() {
-        assert!(fetch_agent().config().https_only());
+        assert!(github::agent().config().https_only());
     }
 
     #[test]

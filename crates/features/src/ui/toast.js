@@ -291,9 +291,15 @@
         var messages = locales[state.language] || english;
         var translated = messages[key] || english[key];
         if (!translated) return toast;
+        var params = toast.params || {};
+        function fill(text) {
+          return String(text).replace(/\{(\w+)\}/g, function(match, name) {
+            return Object.prototype.hasOwnProperty.call(params, name) ? String(params[name]) : match;
+          });
+        }
         return Object.assign({}, toast, {
-          title: translated.title || toast.title,
-          body: translated.body || toast.body
+          title: translated.title ? fill(translated.title) : toast.title,
+          body: translated.body ? fill(translated.body) : toast.body
         });
       }
 
