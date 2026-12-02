@@ -492,7 +492,7 @@ pub mod arm64 {
     use std::collections::HashMap;
 
     use super::RequestLayout64;
-    use crate::arm64::{decode, Insn, ZR_OR_SP};
+    use crate::arm64::{decode_at, Insn, ZR_OR_SP};
 
     const CONSUMER_WINDOW: usize = 0x80;
     /// Instructions before the request load that may set up the buffer.
@@ -529,14 +529,6 @@ pub mod arm64 {
         Slot(usize, i64),
     }
 
-    fn insn_at(code: &[u8], offset: usize) -> Option<Insn> {
-        let bytes = code.get(offset..offset.checked_add(4)?)?;
-        Some(decode(
-            u32::from_le_bytes(bytes.try_into().ok()?),
-            offset as i64,
-        ))
-    }
-
     /// `(handler offset, body)` for the consumer whose request load (from
     /// handle field `request`) is at `start`.
     fn consumer(code: &[u8], start: usize, request: usize) -> Option<(usize, bool)> {
@@ -546,7 +538,7 @@ pub mod arm64 {
         // the walk starts a little earlier; calls there only clobber.
         let lead = start.saturating_sub(LEAD_WINDOW);
         for offset in (lead..start).step_by(4) {
-            let insn = insn_at(code, offset)?;
+            let insn = decode_at(code, offset)?;
             if matches!(insn, Insn::Bl { .. } | Insn::Blr { .. }) {
                 registers.retain(|register, _| *register >= 19);
                 continue;
@@ -568,11 +560,11 @@ pub mod arm64 {
             }
         }
         // The request load's base is the handle, however it was reached.
-        if let Some(Insn::Load { rn, .. }) = insn_at(code, start) {
+        if let Some(Insn::Load { rn, .. }) = decode_at(code, start) {
             registers.insert(rn, Handle);
         }
         for offset in (start..start.saturating_add(CONSUMER_WINDOW)).step_by(4) {
-            let insn = insn_at(code, offset)?;
+            let insn = decode_at(code, offset)?;
             match insn {
                 Insn::Blr { rn } => {
                     let Some(Slot(handler, slot)) = registers.get(&rn).copied() else {
@@ -655,14 +647,14 @@ pub mod arm64 {
                 size: 8,
                 simd: false,
                 ..
-            }) = insn_at(code, index * 4)
+            }) = decode_at(code, index * 4)
             else {
                 return false;
             };
             offset as usize == layout.body_data
                 && rn != ZR_OR_SP
                 && (index.saturating_sub(4)..(index + 5).min(count)).any(|other| {
-                    matches!(insn_at(code, other * 4), Some(Insn::Load { rn: base, offset, size: 4, simd: false, .. })
+                    matches!(decode_at(code, other * 4), Some(Insn::Load { rn: base, offset, size: 4, simd: false, .. })
                         if base == rn && offset as usize == layout.body_size)
                 })
         });

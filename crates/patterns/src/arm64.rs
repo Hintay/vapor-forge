@@ -11,6 +11,12 @@ fn word(haystack: &[u8], offset: usize) -> Option<u32> {
         .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
 }
 
+/// The instruction at `offset` of `code`, decoded with `offset` as its
+/// address.
+pub fn decode_at(code: &[u8], offset: usize) -> Option<Insn> {
+    Some(decode(word(code, offset)?, offset as i64))
+}
+
 /// Target of a `B imm26` or `BL imm26` encoding at `pc`.
 pub fn branch_imm26_target(insn: u32, pc: i64) -> Option<i64> {
     if insn & 0x7C00_0000 != 0x1400_0000 {
@@ -345,7 +351,10 @@ impl Insn {
             Self::Other(word) => {
                 let branch_or_system = word & 0x1C00_0000 == 0x1400_0000;
                 let store = word & 0x0A00_0000 == 0x0800_0000 && word & 0x0040_0000 == 0;
-                let rt = (!branch_or_system && !store).then_some((word & 0x1F) as u8);
+                // SIMD and floating-point data processing writes a vector
+                // register, whose number is not a general register's.
+                let vector = word & 0x0E00_0000 == 0x0E00_0000;
+                let rt = (!branch_or_system && !store && !vector).then_some((word & 0x1F) as u8);
                 [rt, writeback_imm9(word).map(|_| reg(word, 5)), None]
             }
         }

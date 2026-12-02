@@ -681,19 +681,11 @@ pub mod arm64 {
         AppInfoLookup, TreeLayout, FLAG_STORE_WINDOW, GET_OR_ADD_SCOPE, MARK_UNKNOWN_SCOPE,
         MAX_CACHE_OFFSET, MAX_FIELD_OFFSET, MIN_CACHE_OFFSET,
     };
-    use crate::arm64::{decode as decode_insn, trace, GotReader, Insn, Origin, ZR_OR_SP};
+    use crate::arm64::{decode_at, trace, GotReader, Insn, Origin, ZR_OR_SP};
 
     /// An ADRP is followed by the ADD that completes a string address within
     /// this many instructions.
     const ADRP_REACH: usize = 64;
-
-    fn insn_at(code: &[u8], offset: usize) -> Option<Insn> {
-        let bytes = code.get(offset..offset.checked_add(4)?)?;
-        Some(decode_insn(
-            u32::from_le_bytes(bytes.try_into().ok()?),
-            offset as i64,
-        ))
-    }
 
     /// Offsets of `text` stored as a whole NUL-terminated string.
     fn string_offsets(code: &[u8], text: &str) -> Vec<usize> {
@@ -725,14 +717,14 @@ pub mod arm64 {
             if word & 0x9F00_0000 != 0x9000_0000 {
                 continue;
             }
-            let Some(Insn::Adrp { rd, page }) = insn_at(code, offset) else {
+            let Some(Insn::Adrp { rd, page }) = decode_at(code, offset) else {
                 continue;
             };
             if !targets.iter().any(|&target| target as i64 & !0xFFF == page) {
                 continue;
             }
             for next in (1..=ADRP_REACH).map(|step| offset + step * 4) {
-                let Some(insn) = insn_at(code, next) else {
+                let Some(insn) = decode_at(code, next) else {
                     break;
                 };
                 if let Insn::AddImm { rn, imm, .. } = insn {
@@ -799,7 +791,7 @@ pub mod arm64 {
         let mut pending: Option<(MemberCall, usize)> = None;
         let mut flagged = Vec::new();
         for offset in (start..end.min(code.len())).step_by(4) {
-            let Some(insn) = insn_at(code, offset) else {
+            let Some(insn) = decode_at(code, offset) else {
                 break;
             };
             let get = |register: u8| {
@@ -908,10 +900,8 @@ pub mod arm64 {
                 Some((rd, value)) if rd != ZR_OR_SP => registers[usize::from(rd)] = value,
                 Some(_) => {}
                 None => {
-                    let vector_only =
-                        matches!(insn, Insn::Other(word) if word & 0x0E00_0000 == 0x0E00_0000);
                     for register in insn.written().into_iter().flatten() {
-                        if !vector_only && register != ZR_OR_SP {
+                        if register != ZR_OR_SP {
                             registers[usize::from(register)] = None;
                         }
                     }

@@ -283,24 +283,18 @@ pub fn resolve_get_steam_id_implementation(
 /// `mov xN, #-adjust; add x0, x0, xN; b implementation` (or `sub x0, x0,
 /// #adjust; b implementation`).
 pub mod arm64 {
-    use crate::arm64::{decode, trace, Insn, Origin, ZR_OR_SP};
+    use crate::arm64::{decode_at, trace, Insn, Origin, ZR_OR_SP};
 
     const THUNK_SCAN: usize = 0x10;
     const IMPLEMENTATION_SCAN: usize = 0x80;
-
-    fn insn(code: &[u8], offset: usize) -> Option<Insn> {
-        let bytes = code.get(offset..offset.checked_add(4)?)?;
-        let word = u32::from_le_bytes(bytes.try_into().ok()?);
-        Some(decode(word, offset as i64))
-    }
 
     /// The `this` adjustment at `offset` and the offset after it: `sub x0,
     /// x0, #adj`, or the adjustment in a scratch register, added negative
     /// (clang) or subtracted (GCC).
     fn this_adjustment(code: &[u8], offset: usize) -> Option<usize> {
-        match insn(code, offset)? {
+        match decode_at(code, offset)? {
             Insn::SubImm { rd: 0, rn: 0, .. } => Some(offset + 4),
-            Insn::MovImm { rd, value } if rd != 0 => match insn(code, offset + 4)? {
+            Insn::MovImm { rd, value } if rd != 0 => match decode_at(code, offset + 4)? {
                 Insn::AddReg {
                     rd: 0,
                     rn: 0,
@@ -333,7 +327,7 @@ pub mod arm64 {
         if jump >= offset + THUNK_SCAN {
             return None;
         }
-        match insn(code, jump)? {
+        match decode_at(code, jump)? {
             Insn::B { target } => usize::try_from(target)
                 .ok()
                 .filter(|&target| target < code.len()),
@@ -358,8 +352,8 @@ pub mod arm64 {
     /// folded in, `mov xN, #disp; ldr x0, [x0, xN]; ret` (clang) or
     /// `mov xN, #adj; add x0, x0, xN; ldur x0, [x0, #disp]; ret` (GCC).
     pub fn validate_get_steam_id(code: &[u8], offset: usize) -> bool {
-        let (load, ret) = match insn(code, offset) {
-            Some(Insn::MovImm { rd, .. }) if rd != 0 => match insn(code, offset + 4) {
+        let (load, ret) = match decode_at(code, offset) {
+            Some(Insn::MovImm { rd, .. }) if rd != 0 => match decode_at(code, offset + 4) {
                 Some(Insn::LoadIndexed {
                     rt: 0,
                     rn: 0,
@@ -372,7 +366,7 @@ pub mod arm64 {
                     rn: 0,
                     rm,
                     shift: 0,
-                }) if rm == rd => match insn(code, offset + 8) {
+                }) if rm == rd => match decode_at(code, offset + 8) {
                     Some(Insn::Load {
                         rt: 0,
                         rn: 0,
@@ -393,7 +387,7 @@ pub mod arm64 {
             }) => (true, offset + 4),
             _ => (false, 0),
         };
-        load && matches!(insn(code, ret), Some(Insn::Ret))
+        load && matches!(decode_at(code, ret), Some(Insn::Ret))
     }
 
     /// Resolve the `CUser::RequiresLegacyCDKey` implementation behind the

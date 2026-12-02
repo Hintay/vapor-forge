@@ -398,7 +398,11 @@ fn immediate(instruction: &Instruction) -> Option<usize> {
 
 /// The i686 `call __x86.get_pc_thunk.<reg>` / `add <reg>, imm32` prologue pair
 /// that establishes the GOT-relative base every global reference is taken from.
-fn find_pic_anchor(code_base: usize, code: &[u8], site_offset: usize) -> Option<(Register, usize)> {
+pub(crate) fn find_pic_anchor(
+    code_base: usize,
+    code: &[u8],
+    site_offset: usize,
+) -> Option<(Register, usize)> {
     let start = site_offset.saturating_sub(PIC_LOOKBACK);
     for call_offset in (start..site_offset).rev() {
         if code.get(call_offset) != Some(&0xe8) {
@@ -440,7 +444,7 @@ fn find_pic_anchor(code_base: usize, code: &[u8], site_offset: usize) -> Option<
     None
 }
 
-fn x86_register(code: u8) -> Option<Register> {
+pub(crate) fn x86_register(code: u8) -> Option<Register> {
     [
         Register::EAX,
         Register::ECX,
@@ -455,16 +459,16 @@ fn x86_register(code: u8) -> Option<Register> {
     .copied()
 }
 
-fn add_x86_displacement(address: usize, displacement: i32) -> usize {
+pub(crate) fn add_x86_displacement(address: usize, displacement: i32) -> usize {
     (address as u32).wrapping_add(displacement as u32) as usize
 }
 
-fn read_u32(code: &[u8], offset: usize) -> Option<u32> {
+pub(crate) fn read_u32(code: &[u8], offset: usize) -> Option<u32> {
     code.get(offset..offset + 4)
         .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn read_i32(code: &[u8], offset: usize) -> Option<i32> {
+pub(crate) fn read_i32(code: &[u8], offset: usize) -> Option<i32> {
     read_u32(code, offset).map(|value| value as i32)
 }
 
@@ -476,18 +480,10 @@ pub mod arm64 {
     use std::collections::{HashMap, HashSet};
 
     use super::{WorkItemSite, MAX_ITEM_SIZE, MIN_ITEM_SIZE, MIN_TIMER_VPTRS, WINDOW};
-    use crate::arm64::{decode as decode_insn, GotReader, Insn, ZR_OR_SP};
+    use crate::arm64::{decode_at, GotReader, Insn, ZR_OR_SP};
 
     /// Longest base constructor walked before giving up.
     const CONSTRUCTOR_WINDOW: usize = 0x200;
-
-    fn insn_at(code: &[u8], offset: usize) -> Option<Insn> {
-        let bytes = code.get(offset..offset.checked_add(4)?)?;
-        Some(decode_insn(
-            u32::from_le_bytes(bytes.try_into().ok()?),
-            offset as i64,
-        ))
-    }
 
     /// Known register contents of a straight-line walk. Addresses are
     /// offsets into `code`.
@@ -637,7 +633,7 @@ pub mod arm64 {
         let mut stores = Vec::new();
         let end = constructor.saturating_add(CONSTRUCTOR_WINDOW);
         for offset in (constructor..end).step_by(4) {
-            let Some(insn) = insn_at(code, offset) else {
+            let Some(insn) = decode_at(code, offset) else {
                 break;
             };
             record_store(&machine, insn, &object, &mut stores);
@@ -656,24 +652,13 @@ pub mod arm64 {
                     object.remove(&rd);
                 }
             } else {
-                for written in written(insn) {
+                for written in insn.written().into_iter().flatten() {
                     object.remove(&written);
                 }
             }
             machine.step(insn);
         }
         stores
-    }
-
-    /// General registers `insn` may overwrite. SIMD and floating-point data
-    /// processing (`movi v0.2d, #0` while zeroing) writes vector registers
-    /// only, whose numbers the generic decoder would mistake for x0..x31.
-    fn written(insn: Insn) -> impl Iterator<Item = u8> {
-        let vector_only = matches!(insn, Insn::Other(word) if word & 0x0E00_0000 == 0x0E00_0000);
-        insn.written()
-            .into_iter()
-            .flatten()
-            .filter(move |_| !vector_only)
     }
 
     fn all_ones(width: usize) -> u64 {
@@ -710,7 +695,7 @@ pub mod arm64 {
         let mut pool_slot = None;
         let mut add_work_item = None;
         for offset in (start..end).step_by(4) {
-            let Some(insn) = insn_at(code, offset) else {
+            let Some(insn) = decode_at(code, offset) else {
                 break;
             };
             match insn {
@@ -783,11 +768,11 @@ pub mod arm64 {
                     item.remove(&rd);
                 }
             } else {
-                for written in written(insn) {
+                for written in insn.written().into_iter().flatten() {
                     item.remove(&written);
                 }
             }
-            for written in written(insn) {
+            for written in insn.written().into_iter().flatten() {
                 if written != ZR_OR_SP {
                     loaded[usize::from(written)] = None;
                 }

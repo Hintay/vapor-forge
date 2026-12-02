@@ -11,9 +11,11 @@ use std::collections::{HashMap, HashSet};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
+use crate::current_app::near_call_target;
+use crate::work_item_site::{add_x86_displacement, find_pic_anchor};
+
 const FORWARD_WINDOW: usize = 0x180;
 const BACKWARD_WINDOW: usize = 0x90;
-const PIC_LOOKBACK: usize = 0x100;
 const MIN_ENGINE_FIELD: usize = 0x100;
 const MAX_ENGINE_FIELD: usize = 0x10000;
 const MIN_AGREEING_PRODUCERS: usize = 2;
@@ -49,7 +51,7 @@ pub fn discover(
     };
     let mut layouts: HashMap<EngineWorkItemSite, usize> = HashMap::new();
     let mut cursor = 0usize;
-    while let Some(relative) = find_bytes(&code[cursor..], anchor) {
+    while let Some(relative) = memchr::memmem::find(&code[cursor..], anchor) {
         let offset = cursor + relative;
         if let Some(site) = decode_producer(bitness, code_base, code, offset) {
             *layouts.entry(site).or_default() += 1;
@@ -90,7 +92,7 @@ fn decode_producer(
         return None;
     }
     decoder.decode_out(&mut instruction);
-    let allocate = direct_call_target(&instruction)?;
+    let allocate = near_call_target(&instruction)? as usize;
 
     let item_register = if bitness == 64 {
         Register::RAX
@@ -160,7 +162,7 @@ fn decode_producer(
                 expressions.insert(Register::RSP, *expression);
             }
         }
-        if let Some(target) = direct_call_target(&instruction) {
+        if let Some(target) = near_call_target(&instruction).map(|target| target as usize) {
             let argument = if bitness == 64 {
                 expressions.get(&Register::RDI).copied()
             } else {
@@ -297,7 +299,7 @@ fn decode_producer_prefix(
                     }
                 }
             }
-            if direct_call_target(&instruction).is_some() {
+            if near_call_target(&instruction).is_some() {
                 for &(lea_instruction, offset) in &recent_leas {
                     if decoded.saturating_sub(lea_instruction) <= 3 {
                         mutexes.insert(offset);
@@ -347,18 +349,6 @@ fn allocation_size_instruction(instruction: &Instruction, bitness: u32, expected
     }
 }
 
-fn direct_call_target(instruction: &Instruction) -> Option<usize> {
-    if instruction.mnemonic() != Mnemonic::Call {
-        return None;
-    }
-    match instruction.op0_kind() {
-        OpKind::NearBranch32 | OpKind::NearBranch64 => {
-            Some(instruction.near_branch_target() as usize)
-        }
-        _ => None,
-    }
-}
-
 fn resolve_global_memory(
     instruction: &Instruction,
     pic: Option<(Register, usize)>,
@@ -376,96 +366,6 @@ fn resolve_global_memory(
     ))
 }
 
-fn find_pic_anchor(code_base: usize, code: &[u8], site_offset: usize) -> Option<(Register, usize)> {
-    let start = site_offset.saturating_sub(PIC_LOOKBACK);
-    for call_offset in (start..site_offset).rev() {
-        if code.get(call_offset) != Some(&0xe8) {
-            continue;
-        }
-        let Some(relative) = read_i32(code, call_offset + 1) else {
-            continue;
-        };
-        let after_call = (code_base as u32)
-            .wrapping_add(call_offset as u32)
-            .wrapping_add(5);
-        let Some(thunk_offset) = (after_call.wrapping_add(relative as u32) as usize)
-            .checked_sub(code_base)
-            .filter(|offset| *offset < code.len())
-        else {
-            continue;
-        };
-        let Some(thunk) = code.get(thunk_offset..thunk_offset + 4) else {
-            continue;
-        };
-        if thunk[0] != 0x8b || thunk[1] & 0xc7 != 0x04 || thunk[2] != 0x24 || thunk[3] != 0xc3 {
-            continue;
-        }
-        let register_code = (thunk[1] >> 3) & 7;
-        let add_offset = call_offset + 5;
-        let immediate = if register_code == 0 && code.get(add_offset) == Some(&0x05) {
-            let Some(value) = read_u32(code, add_offset + 1) else {
-                continue;
-            };
-            value
-        } else if code.get(add_offset) == Some(&0x81)
-            && code.get(add_offset + 1) == Some(&(0xc0 | register_code))
-        {
-            let Some(value) = read_u32(code, add_offset + 2) else {
-                continue;
-            };
-            value
-        } else {
-            continue;
-        };
-        return Some((
-            x86_register(register_code)?,
-            after_call.wrapping_add(immediate) as usize,
-        ));
-    }
-    None
-}
-
-fn x86_register(code: u8) -> Option<Register> {
-    [
-        Register::EAX,
-        Register::ECX,
-        Register::EDX,
-        Register::EBX,
-        Register::ESP,
-        Register::EBP,
-        Register::ESI,
-        Register::EDI,
-    ]
-    .get(code as usize)
-    .copied()
-}
-
-fn add_x86_displacement(address: usize, displacement: i32) -> usize {
-    (address as u32).wrapping_add(displacement as u32) as usize
-}
-
-fn read_u32(code: &[u8], offset: usize) -> Option<u32> {
-    code.get(offset..offset + 4)
-        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-fn read_i32(code: &[u8], offset: usize) -> Option<i32> {
-    read_u32(code, offset).map(|value| value as i32)
-}
-
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let first = *needle.first()?;
-    let mut cursor = 0usize;
-    while let Some(relative) = memchr::memchr(first, haystack.get(cursor..)?) {
-        let offset = cursor + relative;
-        if haystack.get(offset..offset + needle.len()) == Some(needle) {
-            return Some(offset);
-        }
-        cursor = offset.saturating_add(1);
-    }
-    None
-}
-
 /// arm64 form of [`discover`]. A producer allocates the 0x28-byte item with
 /// `mov w0, #0x28; bl new`, after locking `engine + mutex` and before growing
 /// `engine + queue` (a `CUtlVector` whose allocation count and size follow at
@@ -477,7 +377,7 @@ pub mod arm64 {
         DiscoveredEngineWorkItemSite, EngineWorkItemSite, MAX_ENGINE_FIELD, MIN_AGREEING_PRODUCERS,
         MIN_ENGINE_FIELD,
     };
-    use crate::arm64::{decode, GotReader, Insn, ZR_OR_SP};
+    use crate::arm64::{decode_at, GotReader, Insn, ZR_OR_SP};
 
     const ITEM_SIZE: usize = 0x28;
     const BACKWARD_WINDOW: usize = 0x60;
@@ -494,27 +394,18 @@ pub mod arm64 {
         Field(u64, u64),
     }
 
-    fn insn_at(code: &[u8], offset: usize) -> Option<Insn> {
-        let bytes = code.get(offset..offset.checked_add(4)?)?;
-        Some(decode(
-            u32::from_le_bytes(bytes.try_into().ok()?),
-            offset as i64,
-        ))
-    }
-
     fn word_at(code: &[u8], offset: usize) -> Option<u32> {
         Some(u32::from_le_bytes(
             code.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
         ))
     }
 
-    /// General registers `insn` writes; SIMD data processing writes none.
+    /// General registers `insn` writes.
     fn written(insn: Insn) -> impl Iterator<Item = u8> {
-        let vector_only = matches!(insn, Insn::Other(word) if word & 0x0E00_0000 == 0x0E00_0000);
         insn.written()
             .into_iter()
             .flatten()
-            .filter(move |register| !vector_only && *register != ZR_OR_SP)
+            .filter(|register| *register != ZR_OR_SP)
     }
 
     struct Walk<'a> {
@@ -612,7 +503,7 @@ pub mod arm64 {
     }
 
     fn producer(code: &[u8], anchor: usize, got: GotReader<'_>) -> Option<EngineWorkItemSite> {
-        let Insn::Bl { target: allocate } = insn_at(code, anchor + 4)? else {
+        let Insn::Bl { target: allocate } = decode_at(code, anchor + 4)? else {
             return None;
         };
         let allocate = usize::try_from(allocate).ok()?;
@@ -621,7 +512,7 @@ pub mod arm64 {
         let mut walk = Walk::new(got);
         let mut mutex = None;
         for offset in (anchor.saturating_sub(BACKWARD_WINDOW)..anchor).step_by(4) {
-            let insn = insn_at(code, offset)?;
+            let insn = decode_at(code, offset)?;
             match insn {
                 Insn::Bl { .. } => {
                     mutex = match walk.get(0) {
@@ -653,7 +544,7 @@ pub mod arm64 {
         let mut grows = Vec::new();
         let end = anchor.saturating_add(FORWARD_WINDOW);
         for offset in (anchor + 8..end).step_by(4) {
-            let insn = insn_at(code, offset)?;
+            let insn = decode_at(code, offset)?;
             match insn {
                 Insn::Load {
                     rn,
@@ -915,7 +806,8 @@ mod tests {
             };
             let mut code = code;
             for start in [0x40, 0x240] {
-                let call = start + find_bytes(&code[start..], anchor).unwrap() + anchor.len();
+                let call =
+                    start + memchr::memmem::find(&code[start..], anchor).unwrap() + anchor.len();
                 code[call] = 0x90;
             }
             assert!(discover(bitness, BASE, &code).is_err());

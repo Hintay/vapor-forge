@@ -79,7 +79,7 @@ fn decode(
     Some(instructions)
 }
 
-fn near_call_target(instruction: &Instruction) -> Option<u64> {
+pub(crate) fn near_call_target(instruction: &Instruction) -> Option<u64> {
     (instruction.mnemonic() == Mnemonic::Call
         && matches!(
             instruction.op0_kind(),
