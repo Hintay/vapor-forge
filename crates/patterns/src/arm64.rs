@@ -431,7 +431,7 @@ pub fn decode(word: u32, pc: i64) -> Insn {
         );
         return Insn::Adrp {
             rd,
-            page: (pc & !0xFFF) + (imm << 12),
+            page: (pc & !0xFFF).wrapping_add(imm << 12),
         };
     }
 
@@ -540,12 +540,20 @@ pub fn decode(word: u32, pc: i64) -> Insn {
         return Insn::Rev { rd, rn };
     }
 
+    // Bitfield moves: the 32-bit forms leave immr and imms above 31
+    // unallocated, so those words decode as nothing in particular.
+    let bitfield_fields = |top: u32| {
+        let imms = (word >> 10) & 0x3F;
+        let immr = (word >> 16) & 0x3F;
+        (imms <= top && immr <= top).then_some((imms, immr))
+    };
+
     // UBFM with imms covering the top bit is LSR.
     if word & 0x7F80_0000 == 0x5300_0000 {
-        let imms = (word >> 10) & 0x3F;
         let top = if wide { 63 } else { 31 };
-        let immr = (word >> 16) & 0x3F;
-        if (word >> 22) & 1 == u32::from(wide) {
+        if let Some((imms, immr)) =
+            bitfield_fields(top).filter(|_| (word >> 22) & 1 == u32::from(wide))
+        {
             if imms == top {
                 return Insn::Lsr {
                     rd,
@@ -566,9 +574,10 @@ pub fn decode(word: u32, pc: i64) -> Insn {
     // SBFM with imms below immr is SBFIZ: a sign-extended field shifted
     // left, as a scaled 32-bit index. Kept as LSL by the field position.
     if word & 0x7F80_0000 == 0x1300_0000 && (word >> 22) & 1 == u32::from(wide) {
-        let imms = (word >> 10) & 0x3F;
-        let immr = (word >> 16) & 0x3F;
         let size = if wide { 64 } else { 32 };
+        let Some((imms, immr)) = bitfield_fields(size - 1) else {
+            return Insn::Other(word);
+        };
         if imms < immr {
             return Insn::Lsl {
                 rd,
@@ -1241,6 +1250,43 @@ mod tests {
             follow_last_call_before_ret(&haystack, 12, 64),
             Err(PatternError::NoCallTarget)
         );
+    }
+
+    #[test]
+    fn bitfield_moves_decode_every_field_combination() {
+        // The image layer decodes every word of a text section, data and
+        // unallocated encodings included, so no field value may overflow.
+        for base in [0x1300_0000u32, 0x5300_0000] {
+            for sf_n in [0, 0x8040_0000, 0x8000_0000, 0x0040_0000] {
+                for immr in 0..64 {
+                    for imms in 0..64 {
+                        decode_one(base | sf_n | (immr << 16) | (imms << 10) | 0x21);
+                    }
+                }
+            }
+        }
+        // sbfiz w0, w1, #2, #30 and the 32-bit form with immr 33 (unallocated).
+        assert_eq!(
+            decode_one(0x131E_7420),
+            Insn::Lsl {
+                rd: 0,
+                rn: 1,
+                shift: 2
+            }
+        );
+        assert!(matches!(decode_one(0x1321_7420), Insn::Other(_)));
+    }
+
+    #[test]
+    fn any_word_decodes_without_overflow() {
+        let mut word = 0x2545_F491u32;
+        for _ in 0..1_000_000 {
+            word ^= word << 13;
+            word ^= word >> 17;
+            word ^= word << 5;
+            decode(word, 0x7FFF_FFFF_F000);
+            decode(word, 0);
+        }
     }
 
     fn decode_one(word: u32) -> Insn {
