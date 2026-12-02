@@ -4,11 +4,10 @@
 
 use tracing::{debug, info, warn};
 use vapor_forge_features::online_patterns::{self, PromotionResult};
-use vapor_forge_patterns::msvc_vtable::PeImage;
 use vapor_forge_patterns::registry::{
     PatternArchitecture, PatternRegistry, PatternTarget, SteamBinaryFamily,
 };
-use vapor_forge_patterns::win_targets::{self, Overrides};
+use vapor_forge_patterns::win_targets::{Analysis, Overrides};
 
 fn target() -> Option<PatternTarget> {
     Some(PatternTarget {
@@ -20,13 +19,13 @@ fn target() -> Option<PatternTarget> {
 /// The addresses the active hotfix locates in `module` ("steamclient" or
 /// "steamui"), after a newer candidate that validates against the running
 /// module has been made active.
-pub(crate) fn overrides(module: &str, image: &PeImage<'_>) -> Overrides {
+pub(crate) fn overrides(module: &str, analysis: &Analysis<'_>) -> Overrides {
     let Some(target) = target() else {
         return Overrides::default();
     };
     let patterns_url = super::config().runtime.patterns_url.clone();
     if !patterns_url.is_empty() {
-        promote_candidate(&patterns_url, target, module, image);
+        promote_candidate(&patterns_url, target, module, analysis);
     }
     let Some(path) =
         online_patterns::pattern_cache_path(target, module).filter(|path| path.is_file())
@@ -34,7 +33,7 @@ pub(crate) fn overrides(module: &str, image: &PeImage<'_>) -> Overrides {
         return Overrides::default();
     };
     match PatternRegistry::with_hotfix(&path, target)
-        .and_then(|registry| win_targets::locate_patterns(image, module, &registry))
+        .and_then(|registry| analysis.locate_patterns(module, &registry))
     {
         Ok(located) => {
             info!(
@@ -60,14 +59,20 @@ pub(crate) fn overrides(module: &str, image: &PeImage<'_>) -> Overrides {
     }
 }
 
-fn promote_candidate(patterns_url: &str, target: PatternTarget, module: &str, image: &PeImage<'_>) {
+fn promote_candidate(
+    patterns_url: &str,
+    target: PatternTarget,
+    module: &str,
+    analysis: &Analysis<'_>,
+) {
     let result =
         online_patterns::validate_and_promote_candidate(patterns_url, target, module, |content| {
             let text = std::str::from_utf8(content)
                 .map_err(|error| format!("candidate is not UTF-8: {error}"))?;
             let registry = PatternRegistry::from_hotfix_text(text, target)
                 .map_err(|error| format!("candidate rejected: {error}"))?;
-            win_targets::locate_patterns(image, module, &registry)
+            analysis
+                .locate_patterns(module, &registry)
                 .map(|_| ())
                 .map_err(|error| format!("semantic validation failed: {error}"))
         });

@@ -1,11 +1,11 @@
 //! SteamUI.dll library and reverse bridge hooks. Targets come from
-//! [`vapor_forge_patterns::win_targets::resolve_steamui`].
+//! [`vapor_forge_patterns::win_targets::Analysis::resolve_steamui`].
 
 use core::ffi::c_void;
 
 use tracing::{error, info, warn};
 use vapor_forge_patterns::msvc_vtable::PeImage;
-use vapor_forge_patterns::win_targets::{self, SteamUiTargets};
+use vapor_forge_patterns::win_targets::{Analysis, SteamUiTargets};
 
 use super::{CodeRegion, RepeatedFieldAddFn, RepeatedFieldReserveFn};
 
@@ -30,11 +30,14 @@ pub(crate) fn install() -> Result<bool, &'static str> {
             .get(text.rva as usize..(text.rva + text.virtual_size) as usize)
             .ok_or("steamui.dll code section is outside the image")?,
     };
-    let overrides = crate::client::install::windows_hotfix::overrides("steamui", &image);
-    let targets = win_targets::resolve_steamui(&image, &overrides).map_err(|error| {
-        error!(%error, "steamui: SteamUI.dll targets did not resolve");
-        "steamui hook targets did not resolve"
-    })?;
+    let targets = {
+        let analysis = Analysis::new(&image).map_err(|error| {
+            error!(%error, "steamui: SteamUI.dll targets did not resolve");
+            "steamui hook targets did not resolve"
+        })?;
+        let overrides = crate::client::install::windows_hotfix::overrides("steamui", &analysis);
+        analysis.resolve_steamui(&overrides)
+    };
     report_targets(&targets);
 
     let absolute = |rva: &Result<u32, String>| rva.as_ref().map_or(0, |rva| base + *rva as usize);

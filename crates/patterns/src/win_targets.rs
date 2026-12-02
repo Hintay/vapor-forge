@@ -304,40 +304,6 @@ pub struct CurrentApp {
 /// RVAs. Each still has to pass the target's check before it is used.
 pub type Overrides = BTreeMap<String, u32>;
 
-/// Check that each named RVA is the target it names, by the same semantic
-/// checks the resolver applies.
-pub fn check_targets(image: &PeImage<'_>, located: &Overrides) -> Result<(), String> {
-    Analysis::new(image)?.check_targets(located)
-}
-
-/// Locate the targets a hotfix names for `module` ("steamclient" or
-/// "steamui") with their patterns. A pattern matching more than once is
-/// settled by the target's check, and every located address must pass it.
-pub fn locate_patterns(
-    image: &PeImage<'_>,
-    module: &str,
-    registry: &PatternRegistry,
-) -> Result<Overrides, String> {
-    Analysis::new(image)?.locate_patterns(module, registry)
-}
-
-pub fn resolve(image: &PeImage<'_>, overrides: &Overrides) -> Result<WindowsTargets, String> {
-    Ok(Analysis::new(image)?.resolve(overrides))
-}
-
-pub fn resolve_steamui(
-    image: &PeImage<'_>,
-    overrides: &Overrides,
-) -> Result<SteamUiTargets, String> {
-    Ok(Analysis::new(image)?.resolve_steamui(overrides))
-}
-
-/// Functions of `image` the check of target `name` accepts. A tool measure of
-/// how specific a check is: each should accept exactly one function.
-pub fn accepted_functions(image: &PeImage<'_>, name: &str) -> Result<Vec<u32>, String> {
-    Analysis::new(image)?.accepted_functions(name)
-}
-
 /// What the locators read from one image: `.text`, the `.pdata` function
 /// index and the RTTI vtables, built once. Code references and interface
 /// layouts are built on first use; all of it is freed with the analysis.
@@ -373,7 +339,8 @@ impl<'a> Analysis<'a> {
         &self.vtables
     }
 
-    /// See [`check_targets`].
+    /// Check that each named RVA is the target it names, by the same
+    /// semantic checks the resolver applies.
     pub fn check_targets(&self, located: &Overrides) -> Result<(), String> {
         for (name, &rva) in located {
             self.check(name, rva)
@@ -382,7 +349,9 @@ impl<'a> Analysis<'a> {
         Ok(())
     }
 
-    /// See [`locate_patterns`].
+    /// Locate the targets a hotfix names for `module` ("steamclient" or
+    /// "steamui") with their patterns. A pattern matching more than once is
+    /// settled by the target's check, and every located address must pass it.
     pub fn locate_patterns(
         &self,
         module: &str,
@@ -417,7 +386,8 @@ impl<'a> Analysis<'a> {
         Ok(located)
     }
 
-    /// See [`accepted_functions`].
+    /// Functions the check of target `name` accepts. A tool measure of how
+    /// specific a check is: each should accept exactly one function.
     pub fn accepted_functions(&self, name: &str) -> Result<Vec<u32>, String> {
         let mut accepted = Vec::new();
         for function in self.functions.begins() {
@@ -433,7 +403,7 @@ impl<'a> Analysis<'a> {
         Ok(accepted)
     }
 
-    /// See [`resolve`].
+    /// Every steamclient64.dll target, located automatically or from `overrides`.
     pub fn resolve(&self, overrides: &Overrides) -> WindowsTargets {
         let check_app_ownership = self.locate(overrides, names::CHECK_APP_OWNERSHIP, || {
             self.check_app_ownership()
@@ -564,7 +534,7 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    /// See [`resolve_steamui`].
+    /// Every SteamUI.dll target, located automatically or from `overrides`.
     pub fn resolve_steamui(&self, overrides: &Overrides) -> SteamUiTargets {
         let get_app_by_id =
             self.locate(overrides, names::GET_APP_BY_ID, || self.ui_get_app_by_id());
