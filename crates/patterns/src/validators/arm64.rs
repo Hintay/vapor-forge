@@ -6,178 +6,175 @@
 //! the calling convention fixes them, so a different register allocation
 //! between builds does not change the verdict.
 
-use super::{evidence_result, Evidence, SemanticCheck};
+use super::{Evidence, SemanticCheck};
 use crate::arm64::{trace, Insn, Origin, Step, ZR_OR_SP};
 
 const STEAMCLIENT_CHECKS: &[SemanticCheck] = &[
-    SemanticCheck {
-        name: "CUser::CheckAppOwnership",
-        label: "CUser::CheckAppOwnership body",
-        validate: validate_check_app_ownership,
-    },
-    SemanticCheck {
-        name: "CUser::GetSubscribedApps",
-        label: "CUser::GetSubscribedApps body",
-        validate: validate_get_subscribed_apps,
-    },
-    SemanticCheck {
-        name: "CCMConnection::RecvPkt",
-        label: "CCMConnection::RecvPkt body",
-        validate: validate_ccm_recv_pkt,
-    },
-    SemanticCheck {
-        name: "CShaderCacheManager::GetShaderCacheDepot",
-        label: "CShaderCacheManager::GetShaderCacheDepot accessor",
-        validate: validate_get_shader_cache_depot,
-    },
-    SemanticCheck {
-        name: "BuildDepotDependency",
-        label: "BuildDepotDependency body",
-        validate: validate_build_depot_dependency,
-    },
-    SemanticCheck {
-        name: "CConfigStore::WriteVdfFile",
-        label: "CConfigStore::WriteVdfFile body",
-        validate: validate_write_vdf_file,
-    },
-    SemanticCheck {
-        name: "CUser::SpawnProcess",
-        label: "CUser::SpawnProcess body",
-        validate: validate_spawn_process,
-    },
-    SemanticCheck {
-        name: "CUser::BuildSpawnEnvBlock",
-        label: "CUser::BuildSpawnEnvBlock body",
-        validate: validate_build_spawn_env_block,
-    },
-    SemanticCheck {
-        name: "CUtlMemory::Grow",
-        label: "CUtlMemory::Grow body",
-        validate: validate_cutl_memory_grow,
-    },
-    SemanticCheck {
-        name: "CPackageInfo::GetPackageInfo",
-        label: "CPackageInfo::GetPackageInfo package map",
-        validate: validate_get_package_info,
-    },
-    SemanticCheck {
-        name: "CUser::RemoveSiteLicenses",
-        label: "CUser::RemoveSiteLicenses body",
-        validate: validate_remove_site_licenses,
-    },
-    SemanticCheck {
-        name: "LoadDepotDecryptionKey",
-        label: "LoadDepotDecryptionKey body",
-        validate: validate_load_depot_key,
-    },
-    SemanticCheck {
-        name: "SetEnvString",
-        label: "SetEnvString body",
-        validate: validate_set_env_string,
-    },
-    SemanticCheck {
-        name: "CSteamEngine::SetAPICallResult",
-        label: "CSteamEngine::SetAPICallResult body",
-        validate: validate_set_api_call_result,
-    },
-    SemanticCheck {
-        name: "CSteamEngine::RegisterInternalCallback",
-        label: "CSteamEngine::RegisterInternalCallback wrapper",
-        validate: validate_register_internal_callback,
-    },
-    SemanticCheck {
-        name: "CUserInterface::Init",
-        label: "CUserInterface::Init owner setup",
-        validate: validate_user_interface_init,
-    },
-    SemanticCheck {
-        name: "CUserInterface::~CUserInterface",
-        label: "CUserInterface destructor owner cleanup",
-        validate: validate_user_interface_destructor,
-    },
-    SemanticCheck {
-        name: "CUser::MarkLicenseAsChanged",
-        label: "CUser::MarkLicenseAsChanged body",
-        validate: validate_mark_license_changed,
-    },
-    SemanticCheck {
-        name: "CWebSocketConnection::BBuildAndAsyncSendFrame",
-        label: "CWebSocketConnection::BBuildAndAsyncSendFrame body",
-        validate: validate_websocket_send_frame,
-    },
-    SemanticCheck {
-        name: "CWebSocketConnection::PostDelayedCloseWorkItem",
-        label: "CWebSocketConnection::PostDelayedCloseWorkItem body",
-        validate: validate_websocket_delayed_close,
-    },
-    SemanticCheck {
-        name: "CWorkThreadPool::AddWorkItem",
-        label: "CWorkThreadPool::AddWorkItem body",
-        validate: validate_add_work_item,
-    },
-    SemanticCheck {
-        name: "CFamilySharing::GetLockingAccount",
-        label: "CFamilySharing::GetLockingAccount body",
-        validate: validate_get_locking_account,
-    },
-    SemanticCheck {
-        name: "CHTTPRequestJob::Start",
-        label: "CHTTPRequestJob::Start body",
-        validate: validate_http_request_job_start,
-    },
-    SemanticCheck {
-        name: "CNetPacket::Alloc",
-        label: "CNetPacket::Alloc body",
-        validate: validate_cnet_packet_alloc,
-    },
-    SemanticCheck {
-        name: "CNetPacket::Init",
-        label: "CNetPacket::Init body",
-        validate: validate_cnet_packet_init,
-    },
-    SemanticCheck {
-        name: "CNetPacket::Release",
-        label: "CNetPacket::Release body",
-        validate: validate_cnet_packet_release,
-    },
+    SemanticCheck::new(
+        "CUser::CheckAppOwnership",
+        check_app_ownership_evidence,
+        "ownership result + license state",
+    ),
+    SemanticCheck::new(
+        "CUser::GetSubscribedApps",
+        get_subscribed_apps_evidence,
+        "args=appid-list flags",
+    ),
+    SemanticCheck::new(
+        "CCMConnection::RecvPkt",
+        ccm_recv_pkt_evidence,
+        "packet wrapper + downstream dispatch",
+    ),
+    SemanticCheck::new(
+        "CShaderCacheManager::GetShaderCacheDepot",
+        get_shader_cache_depot_evidence,
+        "local app-info shader depot accessor",
+    )
+    .labelled("CShaderCacheManager::GetShaderCacheDepot accessor"),
+    SemanticCheck::new(
+        "BuildDepotDependency",
+        build_depot_dependency_evidence,
+        "args=depot dependency",
+    ),
+    SemanticCheck::new(
+        "CConfigStore::WriteVdfFile",
+        write_vdf_file_evidence,
+        "vdf write path",
+    ),
+    SemanticCheck::new(
+        "CUser::SpawnProcess",
+        spawn_process_evidence,
+        "spawn process args",
+    ),
+    SemanticCheck::new(
+        "CUser::BuildSpawnEnvBlock",
+        build_spawn_env_block_evidence,
+        "spawn env builder",
+    ),
+    SemanticCheck::new("CUtlMemory::Grow", cutl_memory_grow_evidence, "cutlmemory"),
+    SemanticCheck::new(
+        "CPackageInfo::GetPackageInfo",
+        get_package_info_evidence,
+        "package map",
+    )
+    .labelled("CPackageInfo::GetPackageInfo package map"),
+    SemanticCheck::new(
+        "CUser::RemoveSiteLicenses",
+        remove_site_licenses_evidence,
+        "site-license",
+    ),
+    SemanticCheck::new(
+        "LoadDepotDecryptionKey",
+        load_depot_key_evidence,
+        "args=depot key buffer",
+    ),
+    SemanticCheck::derived(
+        "SetEnvString",
+        set_env_string_evidence,
+        set_env_string_detail,
+    ),
+    SemanticCheck::new(
+        "CSteamEngine::SetAPICallResult",
+        set_api_call_result_evidence,
+        "SysV",
+    ),
+    SemanticCheck::derived(
+        "CSteamEngine::RegisterInternalCallback",
+        register_internal_callback_evidence,
+        register_internal_callback_detail,
+    )
+    .labelled("CSteamEngine::RegisterInternalCallback wrapper"),
+    SemanticCheck::new(
+        "CUserInterface::Init",
+        user_interface_init_evidence,
+        "owner setup",
+    )
+    .labelled("CUserInterface::Init owner setup"),
+    SemanticCheck::new(
+        "CUserInterface::~CUserInterface",
+        user_interface_destructor_evidence,
+        "owner cleanup",
+    )
+    .labelled("CUserInterface destructor owner cleanup"),
+    SemanticCheck::new(
+        "CUser::MarkLicenseAsChanged",
+        mark_license_changed_evidence,
+        "license",
+    ),
+    SemanticCheck::new(
+        "CWebSocketConnection::BBuildAndAsyncSendFrame",
+        websocket_send_frame_evidence,
+        "websocket",
+    ),
+    SemanticCheck::new(
+        "CWebSocketConnection::PostDelayedCloseWorkItem",
+        websocket_delayed_close_evidence,
+        "CNet",
+    ),
+    SemanticCheck::new(
+        "CWorkThreadPool::AddWorkItem",
+        add_work_item_evidence,
+        "pool",
+    ),
+    SemanticCheck::new(
+        "CFamilySharing::GetLockingAccount",
+        get_locking_account_evidence,
+        "family library lock lookup",
+    ),
+    SemanticCheck::new(
+        "CHTTPRequestJob::Start",
+        http_request_job_start_evidence,
+        "start",
+    ),
+    SemanticCheck::new("CNetPacket::Alloc", cnet_packet_alloc_evidence, "allocator"),
+    SemanticCheck::new(
+        "CNetPacket::Init",
+        cnet_packet_init_evidence,
+        "argument stores into packet fields",
+    ),
+    SemanticCheck::new(
+        "CNetPacket::Release",
+        cnet_packet_release_evidence,
+        "refcount decrement",
+    ),
 ];
 
 const STEAMUI_CHECKS: &[SemanticCheck] = &[
-    SemanticCheck {
-        name: "CSteamUIAppController::RunFrame",
-        label: "CSteamUIAppController::RunFrame body",
-        validate: validate_steamui_run_frame,
-    },
-    SemanticCheck {
-        name: "CSteamUIAppController::FillInAppOverview",
-        label: "CSteamUIAppController::FillInAppOverview body",
-        validate: validate_fill_in_app_overview,
-    },
-    SemanticCheck {
-        name: "CSteamApp::IsVisibleInGamesList",
-        label: "CSteamApp::IsVisibleInGamesList body",
-        validate: validate_is_visible_in_games_list,
-    },
-    SemanticCheck {
-        name: "CSteamUIAppController::BuildCompleteAppOverviewChange",
-        label: "CSteamUIAppController::BuildCompleteAppOverviewChange body",
-        validate: validate_build_complete_app_overview_change,
-    },
-    SemanticCheck {
-        name: "CSteamUIAppController::GetAppByID",
-        label: "CSteamUIAppController::GetAppByID body",
-        validate: validate_get_app_by_id,
-    },
-    SemanticCheck {
-        name: "CUpdateManager::MarkAppChange",
-        label: "CUpdateManager::MarkAppChange body",
-        validate: validate_mark_app_change,
-    },
-    SemanticCheck {
-        name: "google::protobuf::RepeatedField<uint32>::Reserve",
-        label: "google::protobuf::RepeatedField<uint32>::Reserve body",
-        validate: validate_repeated_field_reserve,
-    },
+    SemanticCheck::new(
+        "CSteamUIAppController::RunFrame",
+        steamui_run_frame_evidence,
+        "ui",
+    ),
+    SemanticCheck::new(
+        "CSteamUIAppController::FillInAppOverview",
+        fill_in_app_overview_evidence,
+        "app overview builder",
+    ),
+    SemanticCheck::new(
+        "CSteamApp::IsVisibleInGamesList",
+        is_visible_in_games_list_evidence,
+        "visibility",
+    ),
+    SemanticCheck::new(
+        "CSteamUIAppController::BuildCompleteAppOverviewChange",
+        build_complete_app_overview_change_evidence,
+        "CAppOverviewChange layout",
+    ),
+    SemanticCheck::new(
+        "CSteamUIAppController::GetAppByID",
+        get_app_by_id_evidence,
+        "app lookup",
+    ),
+    SemanticCheck::new(
+        "CUpdateManager::MarkAppChange",
+        mark_app_change_evidence,
+        "app change",
+    ),
+    SemanticCheck::new(
+        "google::protobuf::RepeatedField<uint32>::Reserve",
+        repeated_field_reserve_evidence,
+        "repeated field",
+    ),
 ];
 
 /// Validators registered for one library.
@@ -186,74 +183,6 @@ pub(super) fn checks(module: &str) -> &'static [SemanticCheck] {
         "steamclient" => STEAMCLIENT_CHECKS,
         "steamui" => STEAMUI_CHECKS,
         _ => &[],
-    }
-}
-
-pub(super) fn validate_live(
-    module: &str,
-    name: &str,
-    code: &[u8],
-    offset: usize,
-) -> Result<(), String> {
-    let check = checks(module)
-        .iter()
-        .find(|check| check.name == name)
-        .ok_or_else(|| format!("no live semantic validator is registered for {name:?}"))?;
-    if (check.validate)(code, offset).is_some() {
-        return Ok(());
-    }
-    Err(failure_evidence(name, code, offset)
-        .map(|evidence| evidence.describe())
-        .unwrap_or_else(|| "semantic validation failed".to_owned()))
-}
-
-/// The evidence behind a failed validator, for diagnostics.
-pub(super) fn failure_evidence(name: &str, code: &[u8], offset: usize) -> Option<Evidence> {
-    match name {
-        "CUser::CheckAppOwnership" => check_app_ownership_evidence(code, offset),
-        "CUser::GetSubscribedApps" => get_subscribed_apps_evidence(code, offset),
-        "CCMConnection::RecvPkt" => ccm_recv_pkt_evidence(code, offset),
-        "CShaderCacheManager::GetShaderCacheDepot" => get_shader_cache_depot_evidence(code, offset),
-        "BuildDepotDependency" => build_depot_dependency_evidence(code, offset),
-        "CConfigStore::WriteVdfFile" => write_vdf_file_evidence(code, offset),
-        "CUser::SpawnProcess" => spawn_process_evidence(code, offset),
-        "CUser::BuildSpawnEnvBlock" => build_spawn_env_block_evidence(code, offset),
-        "CUtlMemory::Grow" => cutl_memory_grow_evidence(code, offset),
-        "CPackageInfo::GetPackageInfo" => get_package_info_evidence(code, offset),
-        "CUser::RemoveSiteLicenses" => remove_site_licenses_evidence(code, offset),
-        "LoadDepotDecryptionKey" => load_depot_key_evidence(code, offset),
-        "SetEnvString" => set_env_string_evidence(code, offset),
-        "CSteamEngine::SetAPICallResult" => set_api_call_result_evidence(code, offset),
-        "CSteamEngine::RegisterInternalCallback" => {
-            register_internal_callback_evidence(code, offset)
-        }
-        "CUserInterface::Init" => user_interface_init_evidence(code, offset),
-        "CUserInterface::~CUserInterface" => user_interface_destructor_evidence(code, offset),
-        "CUser::MarkLicenseAsChanged" => mark_license_changed_evidence(code, offset),
-        "CWebSocketConnection::BBuildAndAsyncSendFrame" => {
-            websocket_send_frame_evidence(code, offset)
-        }
-        "CWebSocketConnection::PostDelayedCloseWorkItem" => {
-            websocket_delayed_close_evidence(code, offset)
-        }
-        "CWorkThreadPool::AddWorkItem" => add_work_item_evidence(code, offset),
-        "CFamilySharing::GetLockingAccount" => get_locking_account_evidence(code, offset),
-        "CHTTPRequestJob::Start" => http_request_job_start_evidence(code, offset),
-        "CNetPacket::Alloc" => cnet_packet_alloc_evidence(code, offset),
-        "CSteamUIAppController::RunFrame" => steamui_run_frame_evidence(code, offset),
-        "CSteamUIAppController::FillInAppOverview" => fill_in_app_overview_evidence(code, offset),
-        "CSteamApp::IsVisibleInGamesList" => is_visible_in_games_list_evidence(code, offset),
-        "CSteamUIAppController::BuildCompleteAppOverviewChange" => {
-            build_complete_app_overview_change_evidence(code, offset)
-        }
-        "CSteamUIAppController::GetAppByID" => get_app_by_id_evidence(code, offset),
-        "CUpdateManager::MarkAppChange" => mark_app_change_evidence(code, offset),
-        "google::protobuf::RepeatedField<uint32>::Reserve" => {
-            repeated_field_reserve_evidence(code, offset)
-        }
-        "CNetPacket::Init" => cnet_packet_init_evidence(code, offset),
-        "CNetPacket::Release" => cnet_packet_release_evidence(code, offset),
-        _ => None,
     }
 }
 
@@ -659,13 +588,6 @@ fn adds_field_offset(body: &Body, range: std::ops::Range<u64>) -> bool {
 
 /// `CUser::CheckAppOwnership`: fills the ownership result block through one
 /// pointer and walks the owned-app vector.
-fn validate_check_app_ownership(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        check_app_ownership_evidence(code, offset),
-        "ownership result + license state",
-    )
-}
-
 fn check_app_ownership_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0xA00)?;
     Some(Evidence::required([
@@ -688,13 +610,6 @@ fn check_app_ownership_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
 
 /// `CUser::GetSubscribedApps(this, apps, max, include_hidden)`: walks the
 /// 0x50-byte license entries and asks the package lookup for their state.
-fn validate_get_subscribed_apps(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        get_subscribed_apps_evidence(code, offset),
-        "args=appid-list flags",
-    )
-}
-
 fn get_subscribed_apps_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x280)?;
     let license_vector = license_vector_count(&body).is_some();
@@ -725,13 +640,6 @@ fn get_subscribed_apps_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
 
 /// `CCMConnection::RecvPkt(this, packet)`: wraps the packet in receive mode
 /// and hands the original packet to the downstream receiver's slot 3.
-fn validate_ccm_recv_pkt(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        ccm_recv_pkt_evidence(code, offset),
-        "packet wrapper + downstream dispatch",
-    )
-}
-
 fn ccm_recv_pkt_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x280)?;
     let factory = body
@@ -771,13 +679,6 @@ fn ccm_recv_pkt_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 
 /// `CShaderCacheManager::GetShaderCacheDepot(app_info)`: reads the AppID
 /// and looks up the game type, then the shader depot, in the app-info store.
-fn validate_get_shader_cache_depot(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        get_shader_cache_depot_evidence(code, offset),
-        "local app-info shader depot accessor",
-    )
-}
-
 fn get_shader_cache_depot_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x120)?;
     let lookup = |key: u64| {
@@ -811,13 +712,6 @@ fn get_shader_cache_depot_evidence(code: &[u8], offset: usize) -> Option<Evidenc
 
 /// `BuildDepotDependency(user, depot, ...)`: opens its profiling scope,
 /// checks ownership through the user's app manager and reads the app state.
-fn validate_build_depot_dependency(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        build_depot_dependency_evidence(code, offset),
-        "args=depot dependency",
-    )
-}
-
 fn build_depot_dependency_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     // GCC moves the profiling scope entry past the main body.
     let body = Body::new(code, offset, 0x800)?;
@@ -846,10 +740,6 @@ fn build_depot_dependency_evidence(code: &[u8], offset: usize) -> Option<Evidenc
 
 /// `CConfigStore::WriteVdfFile`: rejects files over 100 MiB, then forwards
 /// all six arguments to the writer with the write flag set.
-fn validate_write_vdf_file(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(write_vdf_file_evidence(code, offset), "vdf write path")
-}
-
 fn write_vdf_file_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x140)?;
     let size_cap = body.any(|step| match step.insn {
@@ -885,10 +775,6 @@ fn write_vdf_file_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 
 /// `CUser::SpawnProcess`: allocates the launch context, checks the game id
 /// type and forwards its trailing arguments to the environment builder.
-fn validate_spawn_process(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(spawn_process_evidence(code, offset), "spawn process args")
-}
-
 fn spawn_process_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x500)?;
     // The context's size differs between builds, but its "no value" sentinel
@@ -939,13 +825,6 @@ fn spawn_process_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 
 /// `CUser::BuildSpawnEnvBlock`: keeps its trailing arguments, formats the
 /// Steam launch id and appends entries to the environment vector.
-fn validate_build_spawn_env_block(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        build_spawn_env_block_evidence(code, offset),
-        "spawn env builder",
-    )
-}
-
 fn build_spawn_env_block_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x300)?;
     Some(Evidence::required([
@@ -969,10 +848,6 @@ fn build_spawn_env_block_evidence(code: &[u8], offset: usize) -> Option<Evidence
 /// `CUtlMemory<uint32>::Grow(memory, count)`: grows the allocation count
 /// through the 4-byte growth policy and reallocates through the global
 /// allocator.
-fn validate_cutl_memory_grow(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(cutl_memory_grow_evidence(code, offset), "cutlmemory")
-}
-
 fn cutl_memory_grow_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x180)?;
     Some(Evidence::required([
@@ -1010,10 +885,6 @@ fn cutl_memory_grow_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 /// the package map's red-black tree (root at +0x20, 32-byte nodes at +0x38,
 /// keyed at +0x10, holding the info pointer at +0x18) that creates a missing
 /// 0xA0-byte info and refreshes its access token.
-fn validate_get_package_info(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(get_package_info_evidence(code, offset), "package map")
-}
-
 fn get_package_info_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x140)?;
     let root = body
@@ -1062,10 +933,6 @@ fn get_package_info_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 /// `CUser::RemoveSiteLicenses(user)`: drops site licenses from the license
 /// vector one entry at a time, then rebuilds the license cache and sends the
 /// change.
-fn validate_remove_site_licenses(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(remove_site_licenses_evidence(code, offset), "site-license")
-}
-
 fn remove_site_licenses_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x140)?;
     let count = license_vector_count(&body);
@@ -1095,13 +962,6 @@ fn remove_site_licenses_evidence(code: &[u8], offset: usize) -> Option<Evidence>
 /// `LoadDepotDecryptionKey(depot, ..., key)`: reserves a 0x80-byte key
 /// buffer, reads the key through the config store and sets the buffer's put
 /// position to what was read.
-fn validate_load_depot_key(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        load_depot_key_evidence(code, offset),
-        "args=depot key buffer",
-    )
-}
-
 fn load_depot_key_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x100)?;
     Some(Evidence::required([
@@ -1128,20 +988,49 @@ fn load_depot_key_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 /// the env map. The writer took `(env, name, value)` and later grew a mode and
 /// a separator, `(env, name, value, mode, separator)`; the older one instead
 /// first drops the name from the set at `env + 0x60`.
-fn validate_set_env_string(code: &[u8], offset: usize) -> Option<&'static str> {
+fn set_env_string_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x180)?;
-    if !set_env_string_evidence_in(&body).is_complete() {
-        return None;
-    }
-    Some(if takes_mode_and_separator(&body) {
-        "env map insertion, mode and separator"
-    } else {
-        "env map insertion, name and value"
-    })
+    // `set.Remove(&name)`: x0 = env + 0x60, x1 = the stack slot holding name.
+    let drops_existing_name = body.steps.windows(3).any(|window| {
+        let [set, key, call] = window else {
+            return false;
+        };
+        matches!(set.insn, Insn::AddImm { rd: 0, rn, imm: 0x60 } if from_argument(set, rn, 0))
+            && matches!(key.insn, Insn::AddImm { rd: 1, rn: ZR_OR_SP, imm }
+                if key.slots.contains(&(imm as i64, Origin::Argument(1))))
+            && matches!(call.insn, Insn::Bl { .. })
+    });
+    Some(Evidence::required([
+        (
+            "name and value copies",
+            body.any(|step| passes_argument(step, 1, 1))
+                && body.any(|step| passes_argument(step, 1, 2)),
+        ),
+        (
+            "known writer ABI",
+            takes_mode_and_separator(&body) || drops_existing_name,
+        ),
+        (
+            "insertion into the env map",
+            body.any(|step| {
+                matches!(step.insn, Insn::Bl { .. })
+                    && matches!(
+                        step.origin(0),
+                        Some(Origin::Argument(0) | Origin::ArgumentPlus(0, _))
+                    )
+            }),
+        ),
+    ]))
 }
 
-fn set_env_string_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    Some(set_env_string_evidence_in(&Body::new(code, offset, 0x180)?))
+fn set_env_string_detail(code: &[u8], offset: usize) -> Option<&'static str> {
+    Some(
+        if takes_mode_and_separator(&Body::new(code, offset, 0x180)?) {
+            "env map insertion, mode and separator"
+        } else {
+            "env map insertion, name and value"
+        },
+    )
 }
 
 fn takes_mode_and_separator(body: &Body) -> bool {
@@ -1154,47 +1043,9 @@ fn takes_mode_and_separator(body: &Body) -> bool {
     stored(3, 4) && (stored(4, 1) || masked_argument_spilled(body, 4))
 }
 
-fn set_env_string_evidence_in(body: &Body) -> Evidence {
-    // `set.Remove(&name)`: x0 = env + 0x60, x1 = the stack slot holding name.
-    let drops_existing_name = body.steps.windows(3).any(|window| {
-        let [set, key, call] = window else {
-            return false;
-        };
-        matches!(set.insn, Insn::AddImm { rd: 0, rn, imm: 0x60 } if from_argument(set, rn, 0))
-            && matches!(key.insn, Insn::AddImm { rd: 1, rn: ZR_OR_SP, imm }
-                if key.slots.contains(&(imm as i64, Origin::Argument(1))))
-            && matches!(call.insn, Insn::Bl { .. })
-    });
-    Evidence::required([
-        (
-            "name and value copies",
-            body.any(|step| passes_argument(step, 1, 1))
-                && body.any(|step| passes_argument(step, 1, 2)),
-        ),
-        (
-            "known writer ABI",
-            takes_mode_and_separator(body) || drops_existing_name,
-        ),
-        (
-            "insertion into the env map",
-            body.any(|step| {
-                matches!(step.insn, Insn::Bl { .. })
-                    && matches!(
-                        step.origin(0),
-                        Some(Origin::Argument(0) | Origin::ArgumentPlus(0, _))
-                    )
-            }),
-        ),
-    ])
-}
-
 /// `CSteamEngine::SetAPICallResult(engine, context, api_call, pipe, payload,
 /// size, callback)`: records a result in the 0x38-byte call-result map keyed
 /// by the API call and queues the completion callback 703.
-fn validate_set_api_call_result(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(set_api_call_result_evidence(code, offset), "SysV")
-}
-
 fn set_api_call_result_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x800)?;
     Some(Evidence::required([
@@ -1215,16 +1066,15 @@ fn set_api_call_result_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
 /// hooks the one-argument wrapper `(handler)`, which inlines the method and
 /// uses the global engine. Each platform accepts only the shape it hooks, told
 /// apart by the image header the code starts with.
-fn validate_register_internal_callback(code: &[u8], offset: usize) -> Option<&'static str> {
-    let label = match internal_callback_shape(code)? {
-        InternalCallbackShape::Method => "two-argument",
-        InternalCallbackShape::Wrapper => "one-argument",
-    };
-    evidence_result(register_internal_callback_evidence(code, offset), label)
-}
-
 fn register_internal_callback_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     register_internal_callback_shape(code, offset, internal_callback_shape(code)?)
+}
+
+fn register_internal_callback_detail(code: &[u8], _offset: usize) -> Option<&'static str> {
+    Some(match internal_callback_shape(code)? {
+        InternalCallbackShape::Method => "two-argument",
+        InternalCallbackShape::Wrapper => "one-argument",
+    })
 }
 
 /// The shape hooked in the image `code` starts with: the method in Mach-O
@@ -1297,10 +1147,6 @@ fn register_internal_callback_shape(
 
 /// `CUserInterface::Init(owner, user, pipe)`: stores the handles and builds
 /// every client interface into the owner.
-fn validate_user_interface_init(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(user_interface_init_evidence(code, offset), "owner setup")
-}
-
 fn user_interface_init_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0xC00)?;
     let handles = (body.any(|step| {
@@ -1331,13 +1177,6 @@ fn user_interface_init_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
 
 /// `CUserInterface::~CUserInterface(owner)`: once the owner's refcount is
 /// zero, releases every interface and clears its slot.
-fn validate_user_interface_destructor(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        user_interface_destructor_evidence(code, offset),
-        "owner cleanup",
-    )
-}
-
 fn user_interface_destructor_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0xC00)?;
     let calls = body.steps.iter().filter(|step| is_call(step)).count();
@@ -1380,10 +1219,6 @@ fn user_interface_destructor_evidence(code: &[u8], offset: usize) -> Option<Evid
 /// package in the user's changed-license set, promoting an existing entry to
 /// added, then marks every app of the package as changed through the package
 /// map.
-fn validate_mark_license_changed(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(mark_license_changed_evidence(code, offset), "license")
-}
-
 fn mark_license_changed_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x300)?;
     let spilled = |argument: u8, size: u8| {
@@ -1446,10 +1281,6 @@ fn mark_license_changed_evidence(code: &[u8], offset: usize) -> Option<Evidence>
 /// `CWebSocketConnection::BBuildAndAsyncSendFrame(conn, opcode, data, len)`:
 /// builds the 14-byte frame header (FIN | opcode, then a 7-bit, 16-bit or
 /// 64-bit length) and masks the payload with a big-endian key.
-fn validate_websocket_send_frame(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(websocket_send_frame_evidence(code, offset), "websocket")
-}
-
 fn websocket_send_frame_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x300)?;
     Some(Evidence::required([
@@ -1493,10 +1324,6 @@ fn websocket_send_frame_evidence(code: &[u8], offset: usize) -> Option<Evidence>
 /// `CWebSocketConnection::PostDelayedCloseWorkItem(conn)`: checks the
 /// connection state, allocates a delayed close work item and posts it to the
 /// global pool.
-fn validate_websocket_delayed_close(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(websocket_delayed_close_evidence(code, offset), "CNet")
-}
-
 fn websocket_delayed_close_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x200)?;
     // The freshly allocated item is what reaches the pool.
@@ -1540,10 +1367,6 @@ fn websocket_delayed_close_evidence(code: &[u8], offset: usize) -> Option<Eviden
 
 /// `CWorkThreadPool::AddWorkItem(pool, item)`: gates on the pool's state and
 /// capacity and the item's state, then enqueues under the pool lock.
-fn validate_add_work_item(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(add_work_item_evidence(code, offset), "pool")
-}
-
 fn add_work_item_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x400)?;
     let pool_fields = {
@@ -1612,13 +1435,6 @@ fn add_work_item_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 /// the lock tree (0x38-byte nodes keyed at +0x10) and returns the account
 /// holding the lock, or 0 when a lender is free (+0x1C) or the holder is this
 /// account.
-fn validate_get_locking_account(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        get_locking_account_evidence(code, offset),
-        "family library lock lookup",
-    )
-}
-
 fn get_locking_account_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x140)?;
     let compares_with = |index: usize, argument: u8| {
@@ -1673,10 +1489,6 @@ fn get_locking_account_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
 
 /// `CHTTPRequestJob::Start(manager, job, request)`: counts the manager's
 /// outstanding jobs, reads the job's start state and sets its request flags.
-fn validate_http_request_job_start(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(http_request_job_start_evidence(code, offset), "start")
-}
-
 fn http_request_job_start_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x240)?;
     Some(Evidence::required([
@@ -1712,10 +1524,6 @@ fn http_request_job_start_evidence(code: &[u8], offset: usize) -> Option<Evidenc
 
 /// `CNetPacket::Alloc`: allocates the packet through the global allocator
 /// interface and constructs it in place.
-fn validate_cnet_packet_alloc(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(cnet_packet_alloc_evidence(code, offset), "allocator")
-}
-
 fn cnet_packet_alloc_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x80)?;
     let allocation = body
@@ -1746,13 +1554,6 @@ fn cnet_packet_alloc_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 
 /// `CNetPacket::Init(packet, conn_id, data, size, owned_data, add_ref)`:
 /// stores its arguments straight into the packet.
-fn validate_cnet_packet_init(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        cnet_packet_init_evidence(code, offset),
-        "argument stores into packet fields",
-    )
-}
-
 fn cnet_packet_init_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x200)?;
     let stored = |argument: u8, size: u8| {
@@ -1789,13 +1590,6 @@ fn cnet_packet_init_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 
 /// `CNetPacket::Release(packet)`: decrements the refcount first thing and
 /// frees the packet when it reaches zero.
-fn validate_cnet_packet_release(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        cnet_packet_release_evidence(code, offset),
-        "refcount decrement",
-    )
-}
-
 fn cnet_packet_release_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     // First thing after any frame setup.
     let body = Body::new(code, offset, 0x40)?;
@@ -1845,10 +1639,6 @@ fn string_address(step: &Step) -> Option<usize> {
 
 /// `CSteamUIAppController::RunFrame(controller)`: narrows the frame time to
 /// float and compares it with throttled task timestamps on the controller.
-fn validate_steamui_run_frame(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(steamui_run_frame_evidence(code, offset), "ui")
-}
-
 fn steamui_run_frame_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x800)?;
     let timestamps = body
@@ -1890,13 +1680,6 @@ fn steamui_run_frame_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 /// `CSteamUIAppController::FillInAppOverview(controller, overview, app)`:
 /// fills the overview message from the app's virtual getters. The macOS
 /// CSteamApp is read through its vtable rather than fixed field offsets.
-fn validate_fill_in_app_overview(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        fill_in_app_overview_evidence(code, offset),
-        "app overview builder",
-    )
-}
-
 fn fill_in_app_overview_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     // GCC moves the profiling scope entry past the main body.
     let body = Body::new(code, offset, 0x1800)?;
@@ -1930,13 +1713,6 @@ fn has_direct_caller(code: &[u8], offset: usize) -> bool {
 
 /// `CSteamApp::IsVisibleInGamesList(app)`: filters on the app type (0x20 and
 /// 0x40 at +0x3C), then asks the app's own virtual predicates.
-fn validate_is_visible_in_games_list(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        is_visible_in_games_list_evidence(code, offset),
-        "visibility",
-    )
-}
-
 fn is_visible_in_games_list_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x600)?;
     let type_check = |value: i64| {
@@ -1995,13 +1771,6 @@ fn folded_type_check(body: &Body) -> bool {
 /// `CSteamUIAppController::BuildCompleteAppOverviewChange(controller, change,
 /// ...)`: marks the change message as a full update and fills its app
 /// overviews (+0x18), with removed app IDs following at +0x30.
-fn validate_build_complete_app_overview_change(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        build_complete_app_overview_change_evidence(code, offset),
-        "CAppOverviewChange layout",
-    )
-}
-
 fn build_complete_app_overview_change_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x800)?;
     Some(Evidence::required([
@@ -2037,10 +1806,6 @@ fn build_complete_app_overview_change_evidence(code: &[u8], offset: usize) -> Op
 
 /// `CSteamUIAppController::GetAppByID(controller, app_id, mode)`: hashes the
 /// app ID into the controller's app map.
-fn validate_get_app_by_id(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(get_app_by_id_evidence(code, offset), "app lookup")
-}
-
 fn get_app_by_id_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x400)?;
     Some(Evidence::required([
@@ -2064,10 +1829,6 @@ fn get_app_by_id_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 
 /// `CUpdateManager::MarkAppChange(manager, app_id, change)`: ignores empty
 /// requests, counts the change and looks the app up by ID.
-fn validate_mark_app_change(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(mark_app_change_evidence(code, offset), "app change")
-}
-
 fn mark_app_change_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x200)?;
     // A branch on each argument, or (GCC) both compared with zero and folded
@@ -2096,13 +1857,6 @@ fn mark_app_change_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 
 /// `RepeatedField<uint32>::Reserve(field, new_size)`: reallocates a 4-byte
 /// element array behind an 8-byte header when capacity falls short.
-fn validate_repeated_field_reserve(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        repeated_field_reserve_evidence(code, offset),
-        "repeated field",
-    )
-}
-
 fn repeated_field_reserve_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x200)?;
     Some(Evidence::required([
@@ -2141,6 +1895,14 @@ fn repeated_field_reserve_evidence(code: &[u8], offset: usize) -> Option<Evidenc
 mod tests {
     use super::*;
 
+    fn validate(name: &str, code: &[u8], offset: usize) -> Option<&'static str> {
+        checks("steamclient")
+            .iter()
+            .find(|check| check.name == name)
+            .expect("validator is registered")
+            .validate(code, offset)
+    }
+
     fn code(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|word| word.to_le_bytes()).collect()
     }
@@ -2165,7 +1927,7 @@ mod tests {
 
     #[test]
     fn recv_pkt_forwards_the_original_packet() {
-        assert!(validate_ccm_recv_pkt(&recv_pkt(0xAA14_03E1), 0).is_some());
+        assert!(validate("CCMConnection::RecvPkt", &recv_pkt(0xAA14_03E1), 0).is_some());
         let evidence = ccm_recv_pkt_evidence(&recv_pkt(0xAA13_03E1), 0).unwrap();
         assert_eq!(
             evidence.describe(),
@@ -2190,15 +1952,23 @@ mod tests {
                 0xD65F_03C0, // ret
             ])
         };
-        assert!(validate_get_shader_cache_depot(&body(0xB940_0E61), 0).is_some());
-        assert!(validate_get_shader_cache_depot(&body(0xB940_0E81), 0).is_none());
+        let accepts = |app_info: u32| {
+            validate(
+                "CShaderCacheManager::GetShaderCacheDepot",
+                &body(app_info),
+                0,
+            )
+            .is_some()
+        };
+        assert!(accepts(0xB940_0E61));
+        assert!(!accepts(0xB940_0E81));
     }
 
     #[test]
     fn validators_reject_misaligned_or_out_of_range_entries() {
         let body = recv_pkt(0xAA14_03E1);
-        assert!(validate_ccm_recv_pkt(&body, 2).is_none());
-        assert!(validate_ccm_recv_pkt(&body, body.len()).is_none());
+        assert!(validate("CCMConnection::RecvPkt", &body, 2).is_none());
+        assert!(validate("CCMConnection::RecvPkt", &body, body.len()).is_none());
     }
 
     #[test]

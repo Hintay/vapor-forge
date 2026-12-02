@@ -45,22 +45,18 @@ fn scan_semantic_checks(
     vaddr: u64,
     resolved: &HashMap<&str, usize>,
     checks: &[SemanticCheck],
-    arch: SemanticArch,
 ) -> bool {
     let mut failed = false;
     for check in checks {
         let Some(&offset) = resolved.get(check.name) else {
             continue;
         };
-        match (check.validate)(code, offset) {
-            Some(detail) => println!("  OK   {:<58} {}", check.label, detail),
-            None => {
-                let detail = semantic_failure_evidence(arch, check.name, code, offset)
-                    .map(|evidence| evidence.describe())
-                    .unwrap_or_else(|| "semantic validation failed".to_owned());
+        match check.verify(code, offset) {
+            Ok(detail) => println!("  OK   {:<58} {}", check.label(), detail),
+            Err(detail) => {
                 println!(
                     "  FAIL {:<58} va=0x{:x} required ({})",
-                    check.label,
+                    check.label(),
                     vaddr + offset as u64,
                     detail
                 );
@@ -1022,13 +1018,7 @@ fn reachable_instruction_offsets(
 
 pub fn scan_steamui64_layouts(code: &[u8], vaddr: u64, resolved: &HashMap<&str, usize>) -> bool {
     let mut failed = false;
-    failed |= scan_semantic_checks(
-        code,
-        vaddr,
-        resolved,
-        STEAMUI64_SEMANTIC_CHECKS,
-        SemanticArch::X86_64,
-    );
+    failed |= scan_semantic_checks(code, vaddr, resolved, STEAMUI64_SEMANTIC_CHECKS);
 
     if let Some(&add_offset) = resolved.get("google::protobuf::RepeatedField<uint32>::Add") {
         if is_x64_reflection_repeated_field_setter(code, add_offset) {
@@ -1089,13 +1079,7 @@ pub fn scan_steamui64_layouts(code: &[u8], vaddr: u64, resolved: &HashMap<&str, 
 
 pub fn scan_steamui32_layouts(code: &[u8], vaddr: u64, resolved: &HashMap<&str, usize>) -> bool {
     let mut failed = false;
-    failed |= scan_semantic_checks(
-        code,
-        vaddr,
-        resolved,
-        STEAMUI32_SEMANTIC_CHECKS,
-        SemanticArch::X86,
-    );
+    failed |= scan_semantic_checks(code, vaddr, resolved, STEAMUI32_SEMANTIC_CHECKS);
 
     if let Some(&fill_offset) = resolved.get("CSteamUIAppController::FillInAppOverview") {
         match discover_steam_app32_layout(code, fill_offset) {
@@ -1178,13 +1162,7 @@ pub fn scan_steamclient64_layouts(
     resolved: &HashMap<&str, usize>,
 ) -> bool {
     let mut failed = false;
-    failed |= scan_semantic_checks(
-        code,
-        vaddr,
-        resolved,
-        STEAMCLIENT64_SEMANTIC_CHECKS,
-        SemanticArch::X86_64,
-    );
+    failed |= scan_semantic_checks(code, vaddr, resolved, STEAMCLIENT64_SEMANTIC_CHECKS);
     failed |= scan_cnet_packet_layout(code, vaddr, resolved, 64);
     failed |= scan_work_item_site(code, vaddr, resolved, 64);
     failed |= scan_env_writer_abi(code, vaddr, resolved, 64);
@@ -1231,13 +1209,7 @@ pub fn scan_steamclient32_layouts(
     resolved: &HashMap<&str, usize>,
 ) -> bool {
     let mut failed = false;
-    failed |= scan_semantic_checks(
-        code,
-        vaddr,
-        resolved,
-        STEAMCLIENT32_SEMANTIC_CHECKS,
-        SemanticArch::X86,
-    );
+    failed |= scan_semantic_checks(code, vaddr, resolved, STEAMCLIENT32_SEMANTIC_CHECKS);
     failed |= scan_cnet_packet_layout(code, vaddr, resolved, 32);
     failed |= scan_work_item_site(code, vaddr, resolved, 32);
     failed |= scan_env_writer_abi(code, vaddr, resolved, 32);
@@ -1688,4 +1660,261 @@ fn package_info64_evidence(
         ) == (Some(0x20), Some(0x38), Some(0x20), Some(0x10), Some(0x18)),
     );
     Some(evidence)
+}
+
+fn set_stat_adapter32_evidence(
+    code: &[u8],
+    offset: usize,
+    implementation_slot: u8,
+) -> Option<Evidence> {
+    let bytes = bounded_tail(code, offset, 0x120)?;
+    let old_shape = has_seq(bytes, &[0x8b, 0x6c, 0x24, 0x4c])
+        && has_seq(bytes, &[0x8b, 0x44, 0x24, 0x50, 0xf3, 0x0f, 0x7e, 0x08])
+        && has_seq(bytes, &[0xff, 0xd0, 0x83, 0xc4, 0x4c]);
+    let current_shape = has_seq(bytes, &[0x83, 0xec, 0x48])
+        && has_seq(bytes, &[0x8b, 0x74, 0x24, 0x5c, 0x8b, 0x06])
+        && has_seq(bytes, &[0x8b, 0x44, 0x24, 0x60, 0xf3, 0x0f, 0x7e, 0x00])
+        && has_seq(bytes, &[0xff, 0xd7, 0x83, 0xc4, 0x20]);
+    Some(Evidence::required([
+        ("known cdecl adapter layout", old_shape || current_shape),
+        (
+            "typed SetStat implementation slot",
+            has_seq(bytes, &[0x8b, 0x80, implementation_slot, 0x00, 0x00, 0x00])
+                || has_seq(bytes, &[0x8b, 0xb8, implementation_slot, 0x00, 0x00, 0x00]),
+        ),
+    ]))
+}
+
+fn named_achievement_adapter32_evidence(
+    code: &[u8],
+    offset: usize,
+    implementation_slot: u8,
+) -> Option<Evidence> {
+    let bytes = bounded_tail(code, offset, 0x120)?;
+    let old_shape = has_seq(bytes, &[0x8b, 0x6c, 0x24, 0x4c])
+        && has_seq(bytes, &[0x8b, 0x44, 0x24, 0x50, 0xf3, 0x0f, 0x7e, 0x08])
+        && has_seq(bytes, &[0xff, 0x74, 0x24, 0x54])
+        && has_seq(bytes, &[0xff, 0xd0, 0x83, 0xc4, 0x4c]);
+    let current_shape = has_seq(bytes, &[0x83, 0xec, 0x48])
+        && has_seq(bytes, &[0x8b, 0x74, 0x24, 0x5c, 0x8b, 0x06])
+        && has_seq(bytes, &[0x8b, 0x44, 0x24, 0x60, 0xf3, 0x0f, 0x7e, 0x00])
+        && has_seq(bytes, &[0xff, 0xd7, 0x83, 0xc4, 0x20]);
+    let current_clear_shape = implementation_slot == 0xf4
+        && has_seq(bytes, &[0x83, 0xec, 0x5c])
+        && has_seq(bytes, &[0x8b, 0x74, 0x24, 0x70])
+        && has_seq(bytes, &[0x8b, 0x06, 0x8b, 0x80, 0xf4, 0x00, 0x00, 0x00])
+        && has_seq(bytes, &[0x8b, 0x44, 0x24, 0x7c, 0xf3, 0x0f, 0x7e, 0x00]);
+    Some(Evidence::required([
+        (
+            "known named adapter layout",
+            old_shape || current_shape || current_clear_shape,
+        ),
+        (
+            "named achievement implementation slot",
+            has_seq(bytes, &[0x8b, 0x80, implementation_slot, 0x00, 0x00, 0x00])
+                || has_seq(bytes, &[0x8b, 0xb8, implementation_slot, 0x00, 0x00, 0x00]),
+        ),
+    ]))
+}
+
+fn store_stats_adapter32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
+    let bytes = bounded_tail(code, offset, 0x180)?;
+    Some(Evidence::required([
+        (
+            "cdecl CGameID argument",
+            has_seq(bytes, &[0x8b, 0x45, 0x0c, 0x8b, 0x30, 0x8b, 0x58, 0x04])
+                || has_seq(bytes, &[0x8b, 0x45, 0x0c, 0x8b, 0x38, 0x8b, 0x40, 0x04]),
+        ),
+        (
+            "CGameID validation",
+            has_seq(bytes, &[0xc1, 0xe8, 0x18])
+                && (has_seq(bytes, &[0xf7, 0xc6, 0xff, 0xff, 0xff, 0x00])
+                    || has_seq(bytes, &[0xf7, 0xc7, 0xff, 0xff, 0xff, 0x00])),
+        ),
+        (
+            "StoreStats result preservation",
+            has_seq(bytes, &[0x89, 0xc7, 0x74]),
+        ),
+    ]))
+}
+
+fn set_stat_int_adapter64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
+    let bytes = bounded_tail(code, offset, 0x80)?;
+    let old_shape = has_asm64(bytes, |a| a.mov(rbp, rdx))
+        && has_asm64(bytes, |a| a.mov(r12d, ecx))
+        && has_asm64(bytes, |a| a.mov(qword_ptr(rsp), rax))
+        && has_asm64(bytes, |a| a.mov(rdx, rsp));
+    let current_shape = has_asm64(bytes, |a| a.mov(r12, rdx))
+        && has_asm64(bytes, |a| a.mov(ebx, ecx))
+        && has_asm64(bytes, |a| a.lea(rdx, qword_ptr(rsp + 0x08)));
+    Some(Evidence::required([
+        ("known integer adapter layout", old_shape || current_shape),
+        (
+            "int32 implementation slot",
+            has_seq(bytes, &[0x4c, 0x8b, 0xa8, 0xc8, 0x01, 0x00, 0x00]),
+        ),
+        (
+            "CGameID forwarding",
+            has_asm64(bytes, |a| a.mov(rax, qword_ptr(rsi))),
+        ),
+    ]))
+}
+
+fn set_stat_float_adapter64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
+    let bytes = bounded_tail(code, offset, 0x80)?;
+    let old_shape = has_asm64(bytes, |a| a.mov(rbp, rdx))
+        && has_asm64(bytes, |a| a.mov(r12, qword_ptr(rax + 0x1D0)))
+        && has_asm64(bytes, |a| a.lea(rdx, qword_ptr(rsp + 0x10)));
+    let current_shape = has_asm64(bytes, |a| a.mov(r12, rdx))
+        && has_asm64(bytes, |a| a.mov(rbx, qword_ptr(rax + 0x1D0)))
+        && has_asm64(bytes, |a| a.lea(rdx, qword_ptr(rsp + 0x18)));
+    Some(Evidence::required([
+        (
+            "float argument preservation",
+            has_seq(bytes, &[0xf3, 0x0f, 0x11, 0x44, 0x24, 0x0c])
+                && has_seq(bytes, &[0xf3, 0x0f, 0x10, 0x44, 0x24, 0x0c]),
+        ),
+        ("known float adapter layout", old_shape || current_shape),
+        (
+            "CGameID forwarding",
+            has_asm64(bytes, |a| a.mov(rax, qword_ptr(rsi))),
+        ),
+    ]))
+}
+
+fn set_achievement_adapter64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
+    let bytes = bounded_tail(code, offset, 0x80)?;
+    let old_shape = has_asm64(bytes, |a| a.mov(rbp, rdx))
+        && has_asm64(bytes, |a| a.mov(r12, qword_ptr(rax + 0x1E0)))
+        && has_asm64(bytes, |a| a.mov(qword_ptr(rsp), rax))
+        && has_asm64(bytes, |a| a.mov(rdx, rsp));
+    let current_shape = has_asm64(bytes, |a| a.mov(r12, rdx))
+        && has_asm64(bytes, |a| a.mov(rbx, qword_ptr(rax + 0x1E0)))
+        && has_asm64(bytes, |a| a.lea(rdx, qword_ptr(rsp + 0x08)));
+    Some(Evidence::required([
+        (
+            "known SetAchievement adapter layout",
+            old_shape || current_shape,
+        ),
+        (
+            "CGameID forwarding",
+            has_asm64(bytes, |a| a.mov(rax, qword_ptr(rsi))),
+        ),
+    ]))
+}
+
+fn clear_achievement_adapter64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
+    let bytes = bounded_tail(code, offset, 0x180)?;
+    let old_shape = has_asm64(bytes, |a| a.mov(r12, rdx))
+        && has_asm64(bytes, |a| a.mov(r13, qword_ptr(rax + 0x1E8)))
+        && has_asm64(bytes, |a| a.movzx(eax, byte_ptr(rsp + 0x0B)));
+    let current_shape = has_asm64(bytes, |a| a.mov(r13, rdx))
+        && has_asm64(bytes, |a| a.mov(rbx, qword_ptr(rax + 0x1E8)))
+        && has_asm64(bytes, |a| a.movzx(eax, byte_ptr(rsp + 0x13)));
+    Some(Evidence::required([
+        (
+            "known ClearAchievement adapter layout",
+            old_shape || current_shape,
+        ),
+        (
+            "CGameID validation",
+            has_asm64(bytes, |a| a.and(eax, 0x00FF_FFFF)),
+        ),
+    ]))
+}
+
+fn store_stats_adapter64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
+    let bytes = bounded_tail(code, offset, 0x160)?;
+    let old_shape = has_asm64(bytes, |a| a.mov(r12, qword_ptr(rsi)))
+        && has_asm64(bytes, |a| a.test(r12d, 0x00FF_FFFF))
+        && has_asm64(bytes, |a| a.mov(ebp, eax))
+        && has_asm64(bytes, |a| a.mov(eax, ebp));
+    let current_shape = has_asm64(bytes, |a| a.mov(rbp, qword_ptr(rsi)))
+        && has_asm64(bytes, |a| a.test(ebp, 0x00FF_FFFF))
+        && has_asm64(bytes, |a| a.mov(r12d, eax))
+        && has_asm64(bytes, |a| a.mov(eax, r12d));
+    Some(Evidence::required([
+        (
+            "known StoreStats adapter layout",
+            old_shape || current_shape,
+        ),
+        (
+            "CGameID account type validation",
+            has_asm64(bytes, |a| a.shr(rax, 0x18))
+                && has_asm64(bytes, |a| a.cmp(al, 1))
+                && has_asm64(bytes, |a| a.cmp(al, 2)),
+        ),
+    ]))
+}
+
+fn achievement_progress_adapter32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
+    let bytes = bounded_tail(code, offset, 0x180)?;
+    let old_shape = has_asm32(bytes, |a| a.mov(eax, dword_ptr(esp + 0x40)))
+        && has_asm32(bytes, |a| a.mov(esi, dword_ptr(esp + 0x44)))
+        && has_asm32(bytes, |a| a.mov(ecx, dword_ptr(esp + 0x48)))
+        && has_asm32(bytes, |a| a.mov(edi, dword_ptr(esp + 0x4C)))
+        && has_asm32(bytes, |a| a.mov(ebp, dword_ptr(esp + 0x50)));
+    let current_shape = has_seq(
+        bytes,
+        &[
+            0x81, 0xec, 0x0c, 0x01, 0x00, 0x00, 0x8b, 0x8c, 0x24, 0x24, 0x01, 0x00, 0x00,
+        ],
+    ) && has_seq(bytes, &[0x39, 0xbc, 0x24, 0x2c, 0x01, 0x00, 0x00]);
+    Some(Evidence::required([
+        ("known cdecl progress layout", old_shape || current_shape),
+        (
+            "CGameID validation",
+            (has_asm32(bytes, |a| a.movzx(eax, byte_ptr(esi + 3)))
+                && has_asm32(bytes, |a| a.and(eax, 0x00FF_FFFF)))
+                || (has_asm32(bytes, |a| a.movzx(eax, byte_ptr(ecx + 3)))
+                    && has_asm32(bytes, |a| a.cmp(al, 1))
+                    && has_asm32(bytes, |a| a.cmp(al, 2))),
+        ),
+        (
+            "progress argument repack",
+            (has_asm32(bytes, |a| a.mov(dword_ptr(esp + 0x40), edi))
+                && has_asm32(bytes, |a| a.mov(dword_ptr(esp + 0x44), ebp)))
+                || current_shape,
+        ),
+        (
+            "register-ABI tail adapter",
+            (has_asm32(bytes, |a| a.mov(edx, esi))
+                && has_seq(bytes, &[0x83, 0xC4, 0x2C, 0x5B, 0x5E, 0x5F, 0x5D, 0xE9]))
+                || current_shape,
+        ),
+    ]))
+}
+
+fn achievement_progress_adapter64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
+    let bytes = bounded_tail(code, offset, 0x120)?;
+    let old_shape = has_asm64(bytes, |a| a.mov(r15, rdx))
+        && has_asm64(bytes, |a| a.mov(r14d, ecx))
+        && has_asm64(bytes, |a| a.mov(r12, rsi))
+        && has_asm64(bytes, |a| a.mov(ebx, r8d))
+        && has_asm64(bytes, |a| a.movd(xmm2, ebx))
+        && has_asm64(bytes, |a| a.movd(xmm1, r14d))
+        && has_asm64(bytes, |a| a.punpckldq(xmm1, xmm2));
+    let current_shape = has_asm64(bytes, |a| a.mov(r13, rdi))
+        && has_asm64(bytes, |a| a.mov(r12d, ecx))
+        && has_asm64(bytes, |a| a.mov(qword_ptr(rsp + 0x10), rdx))
+        && has_asm64(bytes, |a| a.mov(dword_ptr(rsp + 0x1C), r8d))
+        && has_asm64(bytes, |a| a.and(eax, 0x00FF_FFFF))
+        && has_asm64(bytes, |a| a.mov(qword_ptr(rsi), rax))
+        && has_seq(
+            bytes,
+            &[0x48, 0x83, 0xC4, 0x38, 0x44, 0x89, 0xE1, 0x4C, 0x89, 0xEF],
+        )
+        && has_seq(bytes, &[0x41, 0x5C, 0x41, 0x5D, 0xE9]);
+    Some(Evidence::required([
+        (
+            "known achievement progress adapter layout",
+            old_shape || current_shape,
+        ),
+        (
+            "CGameID account type validation",
+            has_asm64(bytes, |a| a.movzx(eax, byte_ptr(rsi + 3)))
+                && has_asm64(bytes, |a| a.cmp(al, 1))
+                && has_asm64(bytes, |a| a.cmp(al, 2)),
+        ),
+    ]))
 }

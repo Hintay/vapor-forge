@@ -6,6 +6,20 @@ use crate::registry::{parse_toml_patterns, EMBEDDED_X86, EMBEDDED_X86_64};
 use crate::scan::{resolve_entry_group_with, CodeArch, CodeView, PatternRef};
 use crate::validators::{has_live_validator, validate_live_pattern};
 
+fn validate(
+    module: &str,
+    arch: SemanticArch,
+    name: &str,
+    code: &[u8],
+    offset: usize,
+) -> Option<&'static str> {
+    checks(module, arch)
+        .iter()
+        .find(|check| check.name == name)
+        .expect("validator is registered")
+        .validate(code, offset)
+}
+
 #[test]
 fn spawn_environment_validator_checks_frameless_output_arguments() {
     for output_offset in [0x3230, 0x3228] {
@@ -22,7 +36,14 @@ fn spawn_environment_validator_checks_frameless_output_arguments() {
             a.call(0x1000u64)
         });
         assert_eq!(
-            validate_build_spawn_env_block64(&code, 0).is_some(),
+            validate(
+                "steamclient",
+                SemanticArch::X86_64,
+                "CUser::BuildSpawnEnvBlock",
+                &code,
+                0
+            )
+            .is_some(),
             output_offset == 0x3230
         );
     }
@@ -449,7 +470,13 @@ fn validates_mark_license_changed64_added_state_shape() {
     });
 
     assert_eq!(
-        validate_mark_license_changed64(&code, start),
+        validate(
+            "steamclient",
+            SemanticArch::X86_64,
+            "CUser::MarkLicenseAsChanged",
+            &code,
+            start
+        ),
         Some("license change map update")
     );
 }
@@ -467,7 +494,14 @@ fn rejects_cd_key_body_as_mark_license_changed64() {
         a.test(al, al)
     });
 
-    assert!(validate_mark_license_changed64(&code, start).is_none());
+    assert!(validate(
+        "steamclient",
+        SemanticArch::X86_64,
+        "CUser::MarkLicenseAsChanged",
+        &code,
+        start
+    )
+    .is_none());
 }
 
 #[test]
@@ -553,7 +587,13 @@ fn validates_check_app_ownership32_ubuntu12_shape() {
     });
 
     assert_eq!(
-        validate_check_app_ownership32(&code, start),
+        validate(
+            "steamclient",
+            SemanticArch::X86,
+            "CUser::CheckAppOwnership",
+            &code,
+            start
+        ),
         Some("ownership result + license state")
     );
 }
@@ -590,7 +630,13 @@ fn validates_check_app_ownership32_steamrt_shape() {
     });
 
     assert_eq!(
-        validate_check_app_ownership32(&code, start),
+        validate(
+            "steamclient",
+            SemanticArch::X86,
+            "CUser::CheckAppOwnership",
+            &code,
+            start
+        ),
         Some("ownership result + license state")
     );
 }
@@ -633,7 +679,13 @@ fn validates_check_app_ownership64_shape() {
     });
 
     assert_eq!(
-        validate_check_app_ownership64(&code, start),
+        validate(
+            "steamclient",
+            SemanticArch::X86_64,
+            "CUser::CheckAppOwnership",
+            &code,
+            start
+        ),
         Some("ownership result + license state")
     );
 }
@@ -733,10 +785,24 @@ fn overview_change64_accepts_swapped_registers_but_not_unrelated_flags() {
     place_asm64(&mut code, 0x20, |a| a.lea(rdi, qword_ptr(rbp + 0x18)));
     place_asm64(&mut code, 0x30, |a| a.mov(byte_ptr(rbp + 0x40), 1));
     place_asm64(&mut code, 0x40, |a| a.or(dword_ptr(rbp + 0x10), 1));
-    assert!(validate_build_complete_app_overview_change64(&code, 0).is_some());
+    assert!(validate(
+        "steamui",
+        SemanticArch::X86_64,
+        "CSteamUIAppController::BuildCompleteAppOverviewChange",
+        &code,
+        0
+    )
+    .is_some());
 
     place_asm64(&mut code, 0x40, |a| a.or(dword_ptr(rbx + 0x10), 1));
-    assert!(validate_build_complete_app_overview_change64(&code, 0).is_none());
+    assert!(validate(
+        "steamui",
+        SemanticArch::X86_64,
+        "CSteamUIAppController::BuildCompleteAppOverviewChange",
+        &code,
+        0
+    )
+    .is_none());
 }
 
 #[test]

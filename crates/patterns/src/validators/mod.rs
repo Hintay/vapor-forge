@@ -7,16 +7,94 @@
 pub mod arm64;
 pub mod x86;
 
+use std::borrow::Cow;
+
 use crate::scan::CodeArch;
 use x86::SemanticArch;
 
-/// Body validator of one pattern entry: returns evidence on success.
-pub type SemanticValidator = fn(&[u8], usize) -> Option<&'static str>;
-
+/// Body validator of one pattern entry.
 pub struct SemanticCheck {
     pub name: &'static str,
-    pub label: &'static str,
-    pub validate: SemanticValidator,
+    /// Report label; `"{name} body"` when unset.
+    label: Option<&'static str>,
+    evidence: fn(&[u8], usize) -> Option<Evidence>,
+    detail: Detail,
+}
+
+/// What an accepted body is reported as.
+#[derive(Clone, Copy)]
+enum Detail {
+    Fixed(&'static str),
+    /// Read from the accepted body, for validators that accept several shapes.
+    Derived(fn(&[u8], usize) -> Option<&'static str>),
+}
+
+impl SemanticCheck {
+    const fn new(
+        name: &'static str,
+        evidence: fn(&[u8], usize) -> Option<Evidence>,
+        detail: &'static str,
+    ) -> Self {
+        Self {
+            name,
+            label: None,
+            evidence,
+            detail: Detail::Fixed(detail),
+        }
+    }
+
+    const fn derived(
+        name: &'static str,
+        evidence: fn(&[u8], usize) -> Option<Evidence>,
+        detail: fn(&[u8], usize) -> Option<&'static str>,
+    ) -> Self {
+        Self {
+            name,
+            label: None,
+            evidence,
+            detail: Detail::Derived(detail),
+        }
+    }
+
+    const fn labelled(self, label: &'static str) -> Self {
+        Self {
+            label: Some(label),
+            ..self
+        }
+    }
+
+    pub fn label(&self) -> Cow<'static, str> {
+        match self.label {
+            Some(label) => Cow::Borrowed(label),
+            None => Cow::Owned(format!("{} body", self.name)),
+        }
+    }
+
+    /// The detail of a body at `offset` that holds every piece of evidence.
+    pub fn validate(&self, code: &[u8], offset: usize) -> Option<&'static str> {
+        if !(self.evidence)(code, offset)?.is_complete() {
+            return None;
+        }
+        self.accepted_detail(code, offset)
+    }
+
+    /// Like [`Self::validate`], naming the missing evidence on failure.
+    fn verify(&self, code: &[u8], offset: usize) -> Result<&'static str, String> {
+        match (self.evidence)(code, offset) {
+            Some(evidence) if evidence.is_complete() => self
+                .accepted_detail(code, offset)
+                .ok_or_else(|| evidence.describe()),
+            Some(evidence) => Err(evidence.describe()),
+            None => Err("semantic validation failed".to_owned()),
+        }
+    }
+
+    fn accepted_detail(&self, code: &[u8], offset: usize) -> Option<&'static str> {
+        match self.detail {
+            Detail::Fixed(detail) => Some(detail),
+            Detail::Derived(detail) => detail(code, offset),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -59,10 +137,6 @@ impl Evidence {
     }
 }
 
-fn evidence_result(evidence: Option<Evidence>, detail: &'static str) -> Option<&'static str> {
-    evidence?.is_complete().then_some(detail)
-}
-
 /// Validators registered for one library and instruction set.
 pub fn checks(module: &str, arch: CodeArch) -> &'static [SemanticCheck] {
     match arch {
@@ -73,11 +147,24 @@ pub fn checks(module: &str, arch: CodeArch) -> &'static [SemanticCheck] {
 }
 
 /// The body validator registered for one pattern entry, if any.
-pub fn validator(module: &str, arch: CodeArch, name: &str) -> Option<SemanticValidator> {
-    checks(module, arch)
+pub fn validator(module: &str, arch: CodeArch, name: &str) -> Option<&'static SemanticCheck> {
+    checks(module, arch).iter().find(|check| check.name == name)
+}
+
+/// Validate `name` against the checks of one table; the error names the
+/// missing evidence.
+fn validate_registered(
+    checks: &[SemanticCheck],
+    name: &str,
+    code: &[u8],
+    offset: usize,
+) -> Result<(), String> {
+    checks
         .iter()
         .find(|check| check.name == name)
-        .map(|check| check.validate)
+        .ok_or_else(|| format!("no live semantic validator is registered for {name:?}"))?
+        .verify(code, offset)
+        .map(drop)
 }
 
 /// Validate a resolved target in live code; the error names the missing
@@ -92,7 +179,7 @@ pub fn validate_live_pattern(
     match arch {
         CodeArch::X86 => x86::validate_live(module, SemanticArch::X86, name, code, offset),
         CodeArch::X86_64 => x86::validate_live(module, SemanticArch::X86_64, name, code, offset),
-        CodeArch::Arm64 => arm64::validate_live(module, name, code, offset),
+        CodeArch::Arm64 => validate_registered(arm64::checks(module), name, code, offset),
     }
 }
 

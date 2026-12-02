@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -294,7 +295,7 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
     // body validator, the rule the runtime and the CDN gate share.
     let accept = |bytes: &[u8], name: &str, offset: usize| {
         validators::validator(module, code.arch, name)
-            .is_some_and(|validate| validate(bytes, offset).is_some())
+            .is_some_and(|check| check.validate(bytes, offset).is_some())
     };
     for group in group_variants(&variants) {
         let entry = group[0];
@@ -428,7 +429,7 @@ fn scan_arm64_module(
         .collect::<Vec<_>>();
     let accept = |bytes: &[u8], name: &str, offset: usize| {
         validators::validator(module, code.arch, name)
-            .is_some_and(|validate| validate(bytes, offset).is_some())
+            .is_some_and(|check| check.validate(bytes, offset).is_some())
     };
     let mut failed = false;
     let mut resolved = Vec::new();
@@ -489,7 +490,7 @@ fn scan_arm64_module(
         let label = validators::checks(module, code.arch)
             .iter()
             .find(|check| check.name == name)
-            .map_or(name, |check| check.label);
+            .map_or(Cow::Borrowed(name), |check| check.label());
         match validators::validate_live_pattern(module, code.arch, name, code.bytes, offset) {
             Ok(()) => println!("  OK   {label}"),
             Err(error) => {

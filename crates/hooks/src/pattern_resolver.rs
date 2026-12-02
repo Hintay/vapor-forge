@@ -190,7 +190,7 @@ pub(crate) fn resolve_pattern_entry(
     };
     let accept = |bytes: &[u8], name: &str, offset: usize| {
         vapor_forge_patterns::validators::validator(module, CodeArch::CURRENT, name)
-            .is_some_and(|validate| validate(bytes, offset).is_some())
+            .is_some_and(|check| check.validate(bytes, offset).is_some())
     };
     match resolve_entry_group_with(&view, &variants, Some(&accept)) {
         Ok(result) => {
@@ -322,7 +322,7 @@ fn resolve_entry_match(
         }
         [offset] => vec![*offset],
         _ => {
-            let validate = vapor_forge_patterns::validators::validator(
+            let check = vapor_forge_patterns::validators::validator(
                 module,
                 vapor_forge_patterns::scan::CodeArch::CURRENT,
                 name,
@@ -330,7 +330,7 @@ fn resolve_entry_match(
             matches
                 .iter()
                 .copied()
-                .filter(|&offset| validate(code.bytes, offset).is_some())
+                .filter(|&offset| check.validate(code.bytes, offset).is_some())
                 .collect()
         }
     };

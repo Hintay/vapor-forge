@@ -5,7 +5,7 @@
 
 use iced_x86::code_asm::*;
 
-use super::{evidence_result, Evidence, SemanticCheck};
+use super::{Evidence, SemanticCheck};
 
 #[cfg(feature = "tools")]
 pub mod report;
@@ -18,345 +18,353 @@ pub enum SemanticArch {
 }
 
 const STEAMCLIENT32_SEMANTIC_CHECKS: &[SemanticCheck] = &[
-    SemanticCheck {
-        name: "CSteamEngine::SetAPICallResult",
-        label: "CSteamEngine::SetAPICallResult body",
-        validate: validate_set_api_call_result32,
-    },
-    SemanticCheck {
-        name: "CSteamEngine::RegisterInternalCallback",
-        label: "CSteamEngine::RegisterInternalCallback wrapper",
-        validate: validate_register_internal_callback32,
-    },
-    SemanticCheck {
-        name: "CUserInterface::Init",
-        label: "CUserInterface::Init owner setup",
-        validate: validate_user_interface_init32,
-    },
-    SemanticCheck {
-        name: "CUserInterface::~CUserInterface",
-        label: "CUserInterface destructor owner cleanup",
-        validate: validate_user_interface_destructor32,
-    },
-    SemanticCheck {
-        name: "CUser::CheckAppOwnership",
-        label: "CUser::CheckAppOwnership body",
-        validate: validate_check_app_ownership32,
-    },
-    SemanticCheck {
-        name: "CUser::GetSubscribedApps",
-        label: "CUser::GetSubscribedApps body",
-        validate: validate_get_subscribed_apps32,
-    },
-    SemanticCheck {
-        name: "LoadDepotDecryptionKey",
-        label: "LoadDepotDecryptionKey body",
-        validate: validate_load_depot_key32,
-    },
-    SemanticCheck {
-        name: "BuildDepotDependency",
-        label: "BuildDepotDependency body",
-        validate: validate_build_depot_dependency32,
-    },
-    SemanticCheck {
-        name: "CShaderCacheManager::GetShaderCacheDepot",
-        label: "CShaderCacheManager::GetShaderCacheDepot accessor",
-        validate: validate_get_shader_cache_depot32,
-    },
-    SemanticCheck {
-        name: "CFamilySharing::GetLockingAccount",
-        label: "CFamilySharing::GetLockingAccount body",
-        validate: validate_get_locking_account32,
-    },
-    SemanticCheck {
-        name: "CWebSocketConnection::BBuildAndAsyncSendFrame",
-        label: "CWebSocketConnection::BBuildAndAsyncSendFrame body",
-        validate: validate_websocket_send_frame32,
-    },
-    SemanticCheck {
-        name: "CCMConnection::RecvPkt",
-        label: "CCMConnection::RecvPkt body",
-        validate: validate_ccm_recv_pkt32,
-    },
-    SemanticCheck {
-        name: "CNetPacket::Alloc",
-        label: "CNetPacket::Alloc body",
-        validate: validate_cnet_packet_alloc32,
-    },
-    SemanticCheck {
-        name: "CNetPacket::Init",
-        label: "CNetPacket::Init body",
-        validate: validate_cnet_packet_init32,
-    },
-    SemanticCheck {
-        name: "CNetPacket::Release",
-        label: "CNetPacket::Release body",
-        validate: validate_cnet_packet_release32,
-    },
-    SemanticCheck {
-        name: "CWorkThreadPool::AddWorkItem",
-        label: "CWorkThreadPool::AddWorkItem body",
-        validate: validate_work_thread_pool_add_work_item32,
-    },
-    SemanticCheck {
-        name: "CWebSocketConnection::PostDelayedCloseWorkItem",
-        label: "CWebSocketConnection::PostDelayedCloseWorkItem body",
-        validate: validate_websocket_delayed_close32,
-    },
-    SemanticCheck {
-        name: "CHTTPRequestJob::Start",
-        label: "CHTTPRequestJob::Start body",
-        validate: validate_http_request_job_start32,
-    },
-    SemanticCheck {
-        name: "CUser::MarkLicenseAsChanged",
-        label: "CUser::MarkLicenseAsChanged body",
-        validate: validate_mark_license_changed32,
-    },
-    SemanticCheck {
-        name: "CUser::RemoveSiteLicenses",
-        label: "CUser::RemoveSiteLicenses body",
-        validate: validate_remove_site_licenses32,
-    },
-    SemanticCheck {
-        name: "CUtlMemory::Grow",
-        label: "CUtlMemory::Grow body",
-        validate: validate_cutl_memory_grow32,
-    },
-    SemanticCheck {
-        name: "CConfigStore::WriteVdfFile",
-        label: "CConfigStore::WriteVdfFile body",
-        validate: validate_write_vdf_file32,
-    },
-    SemanticCheck {
-        name: "CUser::SpawnProcess",
-        label: "CUser::SpawnProcess body",
-        validate: validate_spawn_process32,
-    },
-    SemanticCheck {
-        name: "CUser::BuildSpawnEnvBlock",
-        label: "CUser::BuildSpawnEnvBlock body",
-        validate: validate_build_spawn_env_block32,
-    },
-    SemanticCheck {
-        name: "SetEnvString",
-        label: "SetEnvString body",
-        validate: validate_set_env_string32,
-    },
+    SemanticCheck::new(
+        "CSteamEngine::SetAPICallResult",
+        set_api_call_result32_evidence,
+        "stack args + result map stride=0x30 + 703 gate",
+    ),
+    SemanticCheck::new(
+        "CSteamEngine::RegisterInternalCallback",
+        register_internal_callback32_evidence,
+        "one-argument wrapper + callback fields + global manager assignment",
+    )
+    .labelled("CSteamEngine::RegisterInternalCallback wrapper"),
+    SemanticCheck::new(
+        "CUserInterface::Init",
+        user_interface_init32_evidence,
+        "user/pipe arguments + interface construction + owner stores",
+    )
+    .labelled("CUserInterface::Init owner setup"),
+    SemanticCheck::new(
+        "CUserInterface::~CUserInterface",
+        user_interface_destructor32_evidence,
+        "owner refcount gate + interface release + member clearing",
+    )
+    .labelled("CUserInterface destructor owner cleanup"),
+    SemanticCheck::new(
+        "CUser::CheckAppOwnership",
+        check_app_ownership32_evidence,
+        "ownership result + license state",
+    ),
+    SemanticCheck::new(
+        "CUser::GetSubscribedApps",
+        get_subscribed_apps32_evidence,
+        "args=appid-list flags",
+    ),
+    SemanticCheck::new(
+        "LoadDepotDecryptionKey",
+        load_depot_key32_evidence,
+        "depot key loader",
+    ),
+    SemanticCheck::new(
+        "BuildDepotDependency",
+        build_depot_dependency32_evidence,
+        "args=depot dependency",
+    ),
+    SemanticCheck::new(
+        "CShaderCacheManager::GetShaderCacheDepot",
+        get_shader_cache_depot32_evidence,
+        "local app-info shader depot accessor",
+    )
+    .labelled("CShaderCacheManager::GetShaderCacheDepot accessor"),
+    SemanticCheck::new(
+        "CFamilySharing::GetLockingAccount",
+        |code, offset| get_locking_account_evidence(32, code, offset),
+        "family library lock lookup",
+    ),
+    SemanticCheck::new(
+        "CWebSocketConnection::BBuildAndAsyncSendFrame",
+        websocket_send_frame32_evidence,
+        "websocket frame builder",
+    ),
+    SemanticCheck::new(
+        "CCMConnection::RecvPkt",
+        ccm_recv_pkt32_evidence,
+        "packet wrapper + downstream dispatch",
+    ),
+    SemanticCheck::new(
+        "CNetPacket::Alloc",
+        |code, offset| cnet_packet_alloc_evidence(32, code, offset),
+        "allocator call + constructed packet",
+    ),
+    SemanticCheck::new(
+        "CNetPacket::Init",
+        |code, offset| cnet_packet_init_evidence(32, code, offset),
+        "argument stores into packet fields",
+    ),
+    SemanticCheck::new(
+        "CNetPacket::Release",
+        |code, offset| cnet_packet_release_evidence(32, code, offset),
+        "refcount decrement",
+    ),
+    SemanticCheck::new(
+        "CWorkThreadPool::AddWorkItem",
+        work_thread_pool_add_work_item32_evidence,
+        "pool state + item enqueue",
+    ),
+    SemanticCheck::new(
+        "CWebSocketConnection::PostDelayedCloseWorkItem",
+        websocket_delayed_close32_evidence,
+        "CNet pool global + work item allocation",
+    ),
+    SemanticCheck::new(
+        "CHTTPRequestJob::Start",
+        http_request_job_start32_evidence,
+        "start boundary + download consumer layout",
+    ),
+    SemanticCheck::new(
+        "CUser::MarkLicenseAsChanged",
+        mark_license_changed32_evidence,
+        "license change map update",
+    ),
+    SemanticCheck::new(
+        "CUser::RemoveSiteLicenses",
+        remove_site_licenses32_evidence,
+        "site-license removal",
+    ),
+    SemanticCheck::new(
+        "CUtlMemory::Grow",
+        cutl_memory_grow32_evidence,
+        "cutlmemory<u32> grow",
+    ),
+    SemanticCheck::new(
+        "CConfigStore::WriteVdfFile",
+        write_vdf_file32_evidence,
+        "vdf write path",
+    ),
+    SemanticCheck::new(
+        "CUser::SpawnProcess",
+        spawn_process32_evidence,
+        "spawn process args",
+    ),
+    SemanticCheck::new(
+        "CUser::BuildSpawnEnvBlock",
+        build_spawn_env_block32_evidence,
+        "spawn env builder",
+    ),
+    SemanticCheck::new(
+        "SetEnvString",
+        set_env_string32_evidence,
+        "env map insertion",
+    ),
 ];
 
 const STEAMCLIENT64_SEMANTIC_CHECKS: &[SemanticCheck] = &[
-    SemanticCheck {
-        name: "CSteamEngine::SetAPICallResult",
-        label: "CSteamEngine::SetAPICallResult body",
-        validate: validate_set_api_call_result64,
-    },
-    SemanticCheck {
-        name: "CSteamEngine::RegisterInternalCallback",
-        label: "CSteamEngine::RegisterInternalCallback wrapper",
-        validate: validate_register_internal_callback64,
-    },
-    SemanticCheck {
-        name: "CUserInterface::Init",
-        label: "CUserInterface::Init owner setup",
-        validate: validate_user_interface_init64,
-    },
-    SemanticCheck {
-        name: "CUserInterface::~CUserInterface",
-        label: "CUserInterface destructor owner cleanup",
-        validate: validate_user_interface_destructor64,
-    },
-    SemanticCheck {
-        name: "CUser::CheckAppOwnership",
-        label: "CUser::CheckAppOwnership body",
-        validate: validate_check_app_ownership64,
-    },
-    SemanticCheck {
-        name: "CUser::GetSubscribedApps",
-        label: "CUser::GetSubscribedApps body",
-        validate: validate_get_subscribed_apps64,
-    },
-    SemanticCheck {
-        name: "LoadDepotDecryptionKey",
-        label: "LoadDepotDecryptionKey body",
-        validate: validate_load_depot_key64,
-    },
-    SemanticCheck {
-        name: "BuildDepotDependency",
-        label: "BuildDepotDependency body",
-        validate: validate_build_depot_dependency64,
-    },
-    SemanticCheck {
-        name: "CShaderCacheManager::GetShaderCacheDepot",
-        label: "CShaderCacheManager::GetShaderCacheDepot accessor",
-        validate: validate_get_shader_cache_depot64,
-    },
-    SemanticCheck {
-        name: "CFamilySharing::GetLockingAccount",
-        label: "CFamilySharing::GetLockingAccount body",
-        validate: validate_get_locking_account64,
-    },
-    SemanticCheck {
-        name: "CWebSocketConnection::BBuildAndAsyncSendFrame",
-        label: "CWebSocketConnection::BBuildAndAsyncSendFrame body",
-        validate: validate_websocket_send_frame64,
-    },
-    SemanticCheck {
-        name: "CCMConnection::RecvPkt",
-        label: "CCMConnection::RecvPkt body",
-        validate: validate_ccm_recv_pkt64,
-    },
-    SemanticCheck {
-        name: "CNetPacket::Alloc",
-        label: "CNetPacket::Alloc body",
-        validate: validate_cnet_packet_alloc64,
-    },
-    SemanticCheck {
-        name: "CNetPacket::Init",
-        label: "CNetPacket::Init body",
-        validate: validate_cnet_packet_init64,
-    },
-    SemanticCheck {
-        name: "CNetPacket::Release",
-        label: "CNetPacket::Release body",
-        validate: validate_cnet_packet_release64,
-    },
-    SemanticCheck {
-        name: "CWorkThreadPool::AddWorkItem",
-        label: "CWorkThreadPool::AddWorkItem body",
-        validate: validate_work_thread_pool_add_work_item64,
-    },
-    SemanticCheck {
-        name: "CWebSocketConnection::PostDelayedCloseWorkItem",
-        label: "CWebSocketConnection::PostDelayedCloseWorkItem body",
-        validate: validate_websocket_delayed_close64,
-    },
-    SemanticCheck {
-        name: "CHTTPRequestJob::Start",
-        label: "CHTTPRequestJob::Start body",
-        validate: validate_http_request_job_start64,
-    },
-    SemanticCheck {
-        name: "CUser::MarkLicenseAsChanged",
-        label: "CUser::MarkLicenseAsChanged body",
-        validate: validate_mark_license_changed64,
-    },
-    SemanticCheck {
-        name: "CUser::RemoveSiteLicenses",
-        label: "CUser::RemoveSiteLicenses body",
-        validate: validate_remove_site_licenses64,
-    },
-    SemanticCheck {
-        name: "CUtlMemory::Grow",
-        label: "CUtlMemory::Grow body",
-        validate: validate_cutl_memory_grow64,
-    },
-    SemanticCheck {
-        name: "CConfigStore::WriteVdfFile",
-        label: "CConfigStore::WriteVdfFile body",
-        validate: validate_write_vdf_file64,
-    },
-    SemanticCheck {
-        name: "CUser::SpawnProcess",
-        label: "CUser::SpawnProcess body",
-        validate: validate_spawn_process64,
-    },
-    SemanticCheck {
-        name: "CUser::BuildSpawnEnvBlock",
-        label: "CUser::BuildSpawnEnvBlock body",
-        validate: validate_build_spawn_env_block64,
-    },
-    SemanticCheck {
-        name: "SetEnvString",
-        label: "SetEnvString body",
-        validate: validate_set_env_string64,
-    },
+    SemanticCheck::new(
+        "CSteamEngine::SetAPICallResult",
+        set_api_call_result64_evidence,
+        "SysV args + result map stride=0x38 + 703 gate",
+    ),
+    SemanticCheck::new(
+        "CSteamEngine::RegisterInternalCallback",
+        register_internal_callback64_evidence,
+        "one-argument wrapper + callback fields + global manager assignment",
+    )
+    .labelled("CSteamEngine::RegisterInternalCallback wrapper"),
+    SemanticCheck::new(
+        "CUserInterface::Init",
+        user_interface_init64_evidence,
+        "SysV user/pipe arguments + interface construction + owner stores",
+    )
+    .labelled("CUserInterface::Init owner setup"),
+    SemanticCheck::new(
+        "CUserInterface::~CUserInterface",
+        user_interface_destructor64_evidence,
+        "owner refcount gate + interface release + member clearing",
+    )
+    .labelled("CUserInterface destructor owner cleanup"),
+    SemanticCheck::new(
+        "CUser::CheckAppOwnership",
+        check_app_ownership64_evidence,
+        "ownership result + license state",
+    ),
+    SemanticCheck::new(
+        "CUser::GetSubscribedApps",
+        get_subscribed_apps64_evidence,
+        "args=appid-list flags",
+    ),
+    SemanticCheck::new(
+        "LoadDepotDecryptionKey",
+        load_depot_key64_evidence,
+        "depot key loader",
+    ),
+    SemanticCheck::new(
+        "BuildDepotDependency",
+        build_depot_dependency64_evidence,
+        "args=depot dependency",
+    ),
+    SemanticCheck::new(
+        "CShaderCacheManager::GetShaderCacheDepot",
+        get_shader_cache_depot64_evidence,
+        "local app-info shader depot accessor",
+    )
+    .labelled("CShaderCacheManager::GetShaderCacheDepot accessor"),
+    SemanticCheck::new(
+        "CFamilySharing::GetLockingAccount",
+        |code, offset| get_locking_account_evidence(64, code, offset),
+        "family library lock lookup",
+    ),
+    SemanticCheck::new(
+        "CWebSocketConnection::BBuildAndAsyncSendFrame",
+        websocket_send_frame64_evidence,
+        "websocket frame builder",
+    ),
+    SemanticCheck::new(
+        "CCMConnection::RecvPkt",
+        ccm_recv_pkt64_evidence,
+        "packet wrapper + downstream dispatch",
+    ),
+    SemanticCheck::new(
+        "CNetPacket::Alloc",
+        |code, offset| cnet_packet_alloc_evidence(64, code, offset),
+        "allocator call + constructed packet",
+    ),
+    SemanticCheck::new(
+        "CNetPacket::Init",
+        |code, offset| cnet_packet_init_evidence(64, code, offset),
+        "argument stores into packet fields",
+    ),
+    SemanticCheck::new(
+        "CNetPacket::Release",
+        |code, offset| cnet_packet_release_evidence(64, code, offset),
+        "refcount decrement",
+    ),
+    SemanticCheck::new(
+        "CWorkThreadPool::AddWorkItem",
+        work_thread_pool_add_work_item64_evidence,
+        "pool state + item enqueue",
+    ),
+    SemanticCheck::new(
+        "CWebSocketConnection::PostDelayedCloseWorkItem",
+        websocket_delayed_close64_evidence,
+        "CNet pool global + work item allocation",
+    ),
+    SemanticCheck::new(
+        "CHTTPRequestJob::Start",
+        http_request_job_start64_evidence,
+        "start boundary + download consumer layout",
+    ),
+    SemanticCheck::new(
+        "CUser::MarkLicenseAsChanged",
+        mark_license_changed64_evidence,
+        "license change map update",
+    ),
+    SemanticCheck::new(
+        "CUser::RemoveSiteLicenses",
+        remove_site_licenses64_evidence,
+        "site-license removal",
+    ),
+    SemanticCheck::new(
+        "CUtlMemory::Grow",
+        cutl_memory_grow64_evidence,
+        "cutlmemory grow",
+    ),
+    SemanticCheck::new(
+        "CConfigStore::WriteVdfFile",
+        write_vdf_file64_evidence,
+        "vdf write path",
+    ),
+    SemanticCheck::new(
+        "CUser::SpawnProcess",
+        spawn_process64_evidence,
+        "spawn process args",
+    ),
+    SemanticCheck::new(
+        "CUser::BuildSpawnEnvBlock",
+        build_spawn_env_block64_evidence,
+        "spawn env builder",
+    ),
+    SemanticCheck::new(
+        "SetEnvString",
+        set_env_string64_evidence,
+        "env map insertion",
+    ),
 ];
 
 const STEAMUI32_SEMANTIC_CHECKS: &[SemanticCheck] = &[
-    SemanticCheck {
-        name: "CSteamUIAppController::RunFrame",
-        label: "CSteamUIAppController::RunFrame body",
-        validate: validate_steamui_run_frame32,
-    },
-    SemanticCheck {
-        name: "CSteamUIAppController::FillInAppOverview",
-        label: "CSteamUIAppController::FillInAppOverview body",
-        validate: validate_fill_in_app_overview32,
-    },
-    SemanticCheck {
-        name: "CSteamApp::IsVisibleInGamesList",
-        label: "CSteamApp::IsVisibleInGamesList body",
-        validate: validate_is_visible_in_games_list32,
-    },
-    SemanticCheck {
-        name: "CSteamUIAppController::BuildCompleteAppOverviewChange",
-        label: "CSteamUIAppController::BuildCompleteAppOverviewChange body",
-        validate: validate_build_complete_app_overview_change32,
-    },
-    SemanticCheck {
-        name: "CSteamUIAppController::GetAppByID",
-        label: "CSteamUIAppController::GetAppByID body",
-        validate: validate_get_app_by_id32,
-    },
-    SemanticCheck {
-        name: "CUpdateManager::MarkAppChange",
-        label: "CUpdateManager::MarkAppChange body",
-        validate: validate_mark_app_change32,
-    },
-    SemanticCheck {
-        name: "google::protobuf::RepeatedField<uint32>::Add",
-        label: "google::protobuf::RepeatedField<uint32>::Add body",
-        validate: validate_repeated_field_add32,
-    },
-    SemanticCheck {
-        name: "google::protobuf::RepeatedField<uint32>::Reserve",
-        label: "google::protobuf::RepeatedField<uint32>::Reserve body",
-        validate: validate_repeated_field_reserve32,
-    },
+    SemanticCheck::new(
+        "CSteamUIAppController::RunFrame",
+        steamui_run_frame32_evidence,
+        "ui frame tick",
+    ),
+    SemanticCheck::new(
+        "CSteamUIAppController::FillInAppOverview",
+        fill_in_app_overview32_evidence,
+        "steam app layout fill",
+    ),
+    SemanticCheck::new(
+        "CSteamApp::IsVisibleInGamesList",
+        is_visible_in_games_list32_evidence,
+        "Steam library visibility predicate",
+    ),
+    SemanticCheck::new(
+        "CSteamUIAppController::BuildCompleteAppOverviewChange",
+        build_complete_app_overview_change32_evidence,
+        "overview change layout",
+    ),
+    SemanticCheck::new(
+        "CSteamUIAppController::GetAppByID",
+        get_app_by_id32_evidence,
+        "app lookup",
+    ),
+    SemanticCheck::new(
+        "CUpdateManager::MarkAppChange",
+        mark_app_change32_evidence,
+        "library change mark",
+    ),
+    SemanticCheck::new(
+        "google::protobuf::RepeatedField<uint32>::Add",
+        repeated_field_add32_evidence,
+        "repeated-field add abi",
+    ),
+    SemanticCheck::new(
+        "google::protobuf::RepeatedField<uint32>::Reserve",
+        repeated_field_reserve32_evidence,
+        "repeated-field reserve",
+    ),
 ];
 
 const STEAMUI64_SEMANTIC_CHECKS: &[SemanticCheck] = &[
-    SemanticCheck {
-        name: "CSteamUIAppController::RunFrame",
-        label: "CSteamUIAppController::RunFrame body",
-        validate: validate_steamui_run_frame64,
-    },
-    SemanticCheck {
-        name: "CSteamUIAppController::FillInAppOverview",
-        label: "CSteamUIAppController::FillInAppOverview body",
-        validate: validate_fill_in_app_overview64,
-    },
-    SemanticCheck {
-        name: "CSteamApp::IsVisibleInGamesList",
-        label: "CSteamApp::IsVisibleInGamesList body",
-        validate: validate_is_visible_in_games_list64,
-    },
-    SemanticCheck {
-        name: "CSteamUIAppController::BuildCompleteAppOverviewChange",
-        label: "CSteamUIAppController::BuildCompleteAppOverviewChange body",
-        validate: validate_build_complete_app_overview_change64,
-    },
-    SemanticCheck {
-        name: "CSteamUIAppController::GetAppByID",
-        label: "CSteamUIAppController::GetAppByID body",
-        validate: validate_get_app_by_id64,
-    },
-    SemanticCheck {
-        name: "CUpdateManager::MarkAppChange",
-        label: "CUpdateManager::MarkAppChange body",
-        validate: validate_mark_app_change64,
-    },
-    SemanticCheck {
-        name: "google::protobuf::RepeatedField<uint32>::Add",
-        label: "google::protobuf::RepeatedField<uint32>::Add body",
-        validate: validate_repeated_field_add64,
-    },
-    SemanticCheck {
-        name: "google::protobuf::RepeatedField<uint32>::Reserve",
-        label: "google::protobuf::RepeatedField<uint32>::Reserve body",
-        validate: validate_repeated_field_reserve64,
-    },
+    SemanticCheck::new(
+        "CSteamUIAppController::RunFrame",
+        steamui_run_frame64_evidence,
+        "ui frame tick",
+    ),
+    SemanticCheck::new(
+        "CSteamUIAppController::FillInAppOverview",
+        fill_in_app_overview64_evidence,
+        "steam app layout fill",
+    ),
+    SemanticCheck::new(
+        "CSteamApp::IsVisibleInGamesList",
+        is_visible_in_games_list64_evidence,
+        "Steam library visibility predicate",
+    ),
+    SemanticCheck::new(
+        "CSteamUIAppController::BuildCompleteAppOverviewChange",
+        build_complete_app_overview_change64_evidence,
+        "overview change layout",
+    ),
+    SemanticCheck::new(
+        "CSteamUIAppController::GetAppByID",
+        get_app_by_id64_evidence,
+        "app lookup",
+    ),
+    SemanticCheck::new(
+        "CUpdateManager::MarkAppChange",
+        mark_app_change64_evidence,
+        "library change mark",
+    ),
+    SemanticCheck::new(
+        "google::protobuf::RepeatedField<uint32>::Add",
+        repeated_field_add64_evidence,
+        "repeated-field add abi",
+    ),
+    SemanticCheck::new(
+        "google::protobuf::RepeatedField<uint32>::Reserve",
+        repeated_field_reserve64_evidence,
+        "repeated-field reserve",
+    ),
 ];
 
 pub(super) fn checks(module: &str, arch: SemanticArch) -> &'static [SemanticCheck] {
@@ -836,236 +844,8 @@ fn has_x64_rip_lea(bytes: &[u8], modrm: u8) -> bool {
         .any(|w| w[0] == 0x48 && w[1] == 0x8d && w[2] == modrm)
 }
 
-fn semantic_failure_evidence(
-    arch: SemanticArch,
-    name: &str,
-    code: &[u8],
-    offset: usize,
-) -> Option<Evidence> {
-    match (arch, name) {
-        (SemanticArch::X86, "CSteamEngine::SetAPICallResult") => {
-            set_api_call_result32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CSteamEngine::SetAPICallResult") => {
-            set_api_call_result64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CSteamEngine::RegisterInternalCallback") => {
-            register_internal_callback32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CSteamEngine::RegisterInternalCallback") => {
-            register_internal_callback64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CUserInterface::Init") => user_interface_init32_evidence(code, offset),
-        (SemanticArch::X86_64, "CUserInterface::Init") => {
-            user_interface_init64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CUserInterface::~CUserInterface") => {
-            user_interface_destructor32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CUserInterface::~CUserInterface") => {
-            user_interface_destructor64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CUser::CheckAppOwnership") => {
-            check_app_ownership32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CUser::CheckAppOwnership") => {
-            check_app_ownership64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CUser::GetSubscribedApps") => {
-            get_subscribed_apps32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CUser::GetSubscribedApps") => {
-            get_subscribed_apps64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CUserStats::SetStat(int32)") => {
-            set_stat_adapter32_evidence(code, offset, 0xe4)
-        }
-        (SemanticArch::X86, "CUserStats::SetStat(float)") => {
-            set_stat_adapter32_evidence(code, offset, 0xe8)
-        }
-        (SemanticArch::X86, "CUserStats::SetAchievement") => {
-            named_achievement_adapter32_evidence(code, offset, 0xf0)
-        }
-        (SemanticArch::X86, "CUserStats::ClearAchievement") => {
-            named_achievement_adapter32_evidence(code, offset, 0xf4)
-        }
-        (SemanticArch::X86, "CUserStats::StoreStats") => {
-            store_stats_adapter32_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CUserStats::IndicateAchievementProgress") => {
-            achievement_progress_adapter32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CUserStats::SetStat(int32)") => {
-            set_stat_int_adapter64_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CUserStats::SetStat(float)") => {
-            set_stat_float_adapter64_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CUserStats::SetAchievement") => {
-            set_achievement_adapter64_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CUserStats::ClearAchievement") => {
-            clear_achievement_adapter64_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CUserStats::StoreStats") => {
-            store_stats_adapter64_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CUserStats::IndicateAchievementProgress") => {
-            achievement_progress_adapter64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "LoadDepotDecryptionKey") => load_depot_key32_evidence(code, offset),
-        (SemanticArch::X86_64, "LoadDepotDecryptionKey") => load_depot_key64_evidence(code, offset),
-        (SemanticArch::X86, "BuildDepotDependency") => {
-            build_depot_dependency32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "BuildDepotDependency") => {
-            build_depot_dependency64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CShaderCacheManager::GetShaderCacheDepot") => {
-            get_shader_cache_depot32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CShaderCacheManager::GetShaderCacheDepot") => {
-            get_shader_cache_depot64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CFamilySharing::GetLockingAccount") => {
-            get_locking_account_evidence(32, code, offset)
-        }
-        (SemanticArch::X86_64, "CFamilySharing::GetLockingAccount") => {
-            get_locking_account_evidence(64, code, offset)
-        }
-        (SemanticArch::X86, "CWebSocketConnection::BBuildAndAsyncSendFrame") => {
-            websocket_send_frame32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CWebSocketConnection::BBuildAndAsyncSendFrame") => {
-            websocket_send_frame64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CCMConnection::RecvPkt") => ccm_recv_pkt32_evidence(code, offset),
-        (SemanticArch::X86_64, "CCMConnection::RecvPkt") => ccm_recv_pkt64_evidence(code, offset),
-        (SemanticArch::X86, "CNetPacket::Alloc") => cnet_packet_alloc_evidence(32, code, offset),
-        (SemanticArch::X86_64, "CNetPacket::Alloc") => cnet_packet_alloc_evidence(64, code, offset),
-        (SemanticArch::X86, "CNetPacket::Init") => cnet_packet_init_evidence(32, code, offset),
-        (SemanticArch::X86_64, "CNetPacket::Init") => cnet_packet_init_evidence(64, code, offset),
-        (SemanticArch::X86, "CNetPacket::Release") => {
-            cnet_packet_release_evidence(32, code, offset)
-        }
-        (SemanticArch::X86_64, "CNetPacket::Release") => {
-            cnet_packet_release_evidence(64, code, offset)
-        }
-        (SemanticArch::X86, "CWorkThreadPool::AddWorkItem") => {
-            work_thread_pool_add_work_item32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CWorkThreadPool::AddWorkItem") => {
-            work_thread_pool_add_work_item64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CWebSocketConnection::PostDelayedCloseWorkItem") => {
-            websocket_delayed_close32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CWebSocketConnection::PostDelayedCloseWorkItem") => {
-            websocket_delayed_close64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CHTTPRequestJob::Start") => {
-            http_request_job_start32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CHTTPRequestJob::Start") => {
-            http_request_job_start64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CUser::MarkLicenseAsChanged") => {
-            mark_license_changed32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CUser::MarkLicenseAsChanged") => {
-            mark_license_changed64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CUser::RemoveSiteLicenses") => {
-            remove_site_licenses32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CUser::RemoveSiteLicenses") => {
-            remove_site_licenses64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CUtlMemory::Grow") => cutl_memory_grow32_evidence(code, offset),
-        (SemanticArch::X86_64, "CUtlMemory::Grow") => cutl_memory_grow64_evidence(code, offset),
-        (SemanticArch::X86, "CConfigStore::WriteVdfFile") => {
-            write_vdf_file32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CConfigStore::WriteVdfFile") => {
-            write_vdf_file64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CUser::SpawnProcess") => spawn_process32_evidence(code, offset),
-        (SemanticArch::X86_64, "CUser::SpawnProcess") => spawn_process64_evidence(code, offset),
-        (SemanticArch::X86, "CUser::BuildSpawnEnvBlock") => {
-            build_spawn_env_block32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CUser::BuildSpawnEnvBlock") => {
-            build_spawn_env_block64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "SetEnvString") => set_env_string32_evidence(code, offset),
-        (SemanticArch::X86_64, "SetEnvString") => set_env_string64_evidence(code, offset),
-        (SemanticArch::X86, "CSteamUIAppController::RunFrame") => {
-            steamui_run_frame32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CSteamUIAppController::RunFrame") => {
-            steamui_run_frame64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CSteamUIAppController::FillInAppOverview") => {
-            fill_in_app_overview32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CSteamUIAppController::FillInAppOverview") => {
-            fill_in_app_overview64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CSteamApp::IsVisibleInGamesList") => {
-            is_visible_in_games_list32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CSteamApp::IsVisibleInGamesList") => {
-            is_visible_in_games_list64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CSteamUIAppController::BuildCompleteAppOverviewChange") => {
-            build_complete_app_overview_change32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CSteamUIAppController::BuildCompleteAppOverviewChange") => {
-            build_complete_app_overview_change64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CSteamUIAppController::GetAppByID") => {
-            get_app_by_id32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CSteamUIAppController::GetAppByID") => {
-            get_app_by_id64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "CUpdateManager::MarkAppChange") => {
-            mark_app_change32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "CUpdateManager::MarkAppChange") => {
-            mark_app_change64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "google::protobuf::RepeatedField<uint32>::Add") => {
-            repeated_field_add32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "google::protobuf::RepeatedField<uint32>::Add") => {
-            repeated_field_add64_evidence(code, offset)
-        }
-        (SemanticArch::X86, "google::protobuf::RepeatedField<uint32>::Reserve") => {
-            repeated_field_reserve32_evidence(code, offset)
-        }
-        (SemanticArch::X86_64, "google::protobuf::RepeatedField<uint32>::Reserve") => {
-            repeated_field_reserve64_evidence(code, offset)
-        }
-        _ => None,
-    }
-}
-
-fn validate_check_app_ownership32(code: &[u8], offset: usize) -> Option<&'static str> {
-    check_app_ownership32_evidence(code, offset)?
-        .is_complete()
-        .then_some("ownership result + license state")
-}
-
 /// `CSteamEngine::RegisterInternalCallback`: the one-argument global wrapper.
 /// steamrt adds a stack canary and keeps the handler in a local slot.
-fn validate_register_internal_callback32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        register_internal_callback32_evidence(code, offset),
-        "one-argument wrapper + callback fields + global manager assignment",
-    )
-}
-
 fn register_internal_callback32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x180)?;
     let manager_field_read = has_x86_mov_disp8(bytes, 0x08, 0x8b);
@@ -1096,13 +876,6 @@ fn register_internal_callback32_evidence(code: &[u8], offset: usize) -> Option<E
         ),
         ("global manager written to handler", manager_field_write),
     ]))
-}
-
-fn validate_register_internal_callback64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        register_internal_callback64_evidence(code, offset),
-        "one-argument wrapper + callback fields + global manager assignment",
-    )
 }
 
 fn register_internal_callback64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -1388,13 +1161,6 @@ fn has_x64_nonstack_qword_store_disp8(bytes: &[u8], displacement: u8) -> bool {
 
 /// `CUserInterface::Init`: owns the global-user IClient map wrappers. steamrt
 /// stores its arguments through SSE registers and has its own variant.
-fn validate_user_interface_init32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        user_interface_init32_evidence(code, offset),
-        "user/pipe arguments + interface construction + owner stores",
-    )
-}
-
 fn user_interface_init32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     use iced_x86::Register;
 
@@ -1425,13 +1191,6 @@ fn user_interface_init32_evidence(code: &[u8], offset: usize) -> Option<Evidence
             counts.pointer_stores >= 8,
         ),
     ]))
-}
-
-fn validate_user_interface_init64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        user_interface_init64_evidence(code, offset),
-        "SysV user/pipe arguments + interface construction + owner stores",
-    )
 }
 
 fn user_interface_init64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -1466,13 +1225,6 @@ fn user_interface_init64_evidence(code: &[u8], offset: usize) -> Option<Evidence
 
 /// `CUserInterface::~CUserInterface`: invalidates the owner before its
 /// interface wrappers are released.
-fn validate_user_interface_destructor32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        user_interface_destructor32_evidence(code, offset),
-        "owner refcount gate + interface release + member clearing",
-    )
-}
-
 fn user_interface_destructor32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     use iced_x86::Register;
 
@@ -1491,13 +1243,6 @@ fn user_interface_destructor32_evidence(code: &[u8], offset: usize) -> Option<Ev
         ("multiple interface releases", counts.calls >= 8),
         ("released owner members cleared", counts.zero_stores >= 8),
     ]))
-}
-
-fn validate_user_interface_destructor64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        user_interface_destructor64_evidence(code, offset),
-        "owner refcount gate + interface release + member clearing",
-    )
 }
 
 fn user_interface_destructor64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -1598,13 +1343,6 @@ fn second_operand_is_zero_immediate(instruction: &iced_x86::Instruction) -> bool
 /// `CSteamEngine::SetAPICallResult`: API-call result storage, where registered
 /// vapor handles complete. The result map's offset in the engine differs
 /// between builds and is a wildcard in the pattern.
-fn validate_set_api_call_result32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        set_api_call_result32_evidence(code, offset),
-        "stack args + result map stride=0x30 + 703 gate",
-    )
-}
-
 fn set_api_call_result32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let shared = vapor_forge_patterns::semantic::set_api_call_result_evidence(code, offset, 4)?;
     Some(Evidence::required([
@@ -1616,13 +1354,6 @@ fn set_api_call_result32_evidence(code: &[u8], offset: usize) -> Option<Evidence
         ("result callback argument", shared.result_callback_argument),
         ("SteamAPICallCompleted 703", shared.completion_callback),
     ]))
-}
-
-fn validate_set_api_call_result64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        set_api_call_result64_evidence(code, offset),
-        "SysV args + result map stride=0x38 + 703 gate",
-    )
 }
 
 fn set_api_call_result64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -1670,12 +1401,6 @@ fn check_app_ownership32_evidence(code: &[u8], offset: usize) -> Option<Evidence
     evidence.require("license accumulator fields", has_license_accumulators);
     evidence.require("owned app vector iteration", has_owned_app_iteration);
     Some(evidence)
-}
-
-fn validate_check_app_ownership64(code: &[u8], offset: usize) -> Option<&'static str> {
-    check_app_ownership64_evidence(code, offset)?
-        .is_complete()
-        .then_some("ownership result + license state")
 }
 
 fn check_app_ownership64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -1733,13 +1458,6 @@ fn has_byte_disp8_access(bytes: &[u8], displacement: u8) -> bool {
     })
 }
 
-fn validate_get_subscribed_apps32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        get_subscribed_apps32_evidence(code, offset),
-        "args=appid-list flags",
-    )
-}
-
 fn get_subscribed_apps32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x100)?;
     // A license entry occupies 9 * 8 bytes; the vector base and count are 0xc
@@ -1774,13 +1492,6 @@ fn get_subscribed_apps32_evidence(code: &[u8], offset: usize) -> Option<Evidence
             }) || license_iteration,
         ),
     ]))
-}
-
-fn validate_get_subscribed_apps64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        get_subscribed_apps64_evidence(code, offset),
-        "args=appid-list flags",
-    )
 }
 
 fn get_subscribed_apps64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -1834,278 +1545,13 @@ fn has_x64_add_imm32_field(bytes: &[u8], opcode: &[u8; 3], range: std::ops::Rang
     })
 }
 
-fn set_stat_adapter32_evidence(
-    code: &[u8],
-    offset: usize,
-    implementation_slot: u8,
-) -> Option<Evidence> {
-    let bytes = bounded_tail(code, offset, 0x120)?;
-    let old_shape = has_seq(bytes, &[0x8b, 0x6c, 0x24, 0x4c])
-        && has_seq(bytes, &[0x8b, 0x44, 0x24, 0x50, 0xf3, 0x0f, 0x7e, 0x08])
-        && has_seq(bytes, &[0xff, 0xd0, 0x83, 0xc4, 0x4c]);
-    let current_shape = has_seq(bytes, &[0x83, 0xec, 0x48])
-        && has_seq(bytes, &[0x8b, 0x74, 0x24, 0x5c, 0x8b, 0x06])
-        && has_seq(bytes, &[0x8b, 0x44, 0x24, 0x60, 0xf3, 0x0f, 0x7e, 0x00])
-        && has_seq(bytes, &[0xff, 0xd7, 0x83, 0xc4, 0x20]);
-    Some(Evidence::required([
-        ("known cdecl adapter layout", old_shape || current_shape),
-        (
-            "typed SetStat implementation slot",
-            has_seq(bytes, &[0x8b, 0x80, implementation_slot, 0x00, 0x00, 0x00])
-                || has_seq(bytes, &[0x8b, 0xb8, implementation_slot, 0x00, 0x00, 0x00]),
-        ),
-    ]))
-}
-
-fn named_achievement_adapter32_evidence(
-    code: &[u8],
-    offset: usize,
-    implementation_slot: u8,
-) -> Option<Evidence> {
-    let bytes = bounded_tail(code, offset, 0x120)?;
-    let old_shape = has_seq(bytes, &[0x8b, 0x6c, 0x24, 0x4c])
-        && has_seq(bytes, &[0x8b, 0x44, 0x24, 0x50, 0xf3, 0x0f, 0x7e, 0x08])
-        && has_seq(bytes, &[0xff, 0x74, 0x24, 0x54])
-        && has_seq(bytes, &[0xff, 0xd0, 0x83, 0xc4, 0x4c]);
-    let current_shape = has_seq(bytes, &[0x83, 0xec, 0x48])
-        && has_seq(bytes, &[0x8b, 0x74, 0x24, 0x5c, 0x8b, 0x06])
-        && has_seq(bytes, &[0x8b, 0x44, 0x24, 0x60, 0xf3, 0x0f, 0x7e, 0x00])
-        && has_seq(bytes, &[0xff, 0xd7, 0x83, 0xc4, 0x20]);
-    let current_clear_shape = implementation_slot == 0xf4
-        && has_seq(bytes, &[0x83, 0xec, 0x5c])
-        && has_seq(bytes, &[0x8b, 0x74, 0x24, 0x70])
-        && has_seq(bytes, &[0x8b, 0x06, 0x8b, 0x80, 0xf4, 0x00, 0x00, 0x00])
-        && has_seq(bytes, &[0x8b, 0x44, 0x24, 0x7c, 0xf3, 0x0f, 0x7e, 0x00]);
-    Some(Evidence::required([
-        (
-            "known named adapter layout",
-            old_shape || current_shape || current_clear_shape,
-        ),
-        (
-            "named achievement implementation slot",
-            has_seq(bytes, &[0x8b, 0x80, implementation_slot, 0x00, 0x00, 0x00])
-                || has_seq(bytes, &[0x8b, 0xb8, implementation_slot, 0x00, 0x00, 0x00]),
-        ),
-    ]))
-}
-
-fn store_stats_adapter32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let bytes = bounded_tail(code, offset, 0x180)?;
-    Some(Evidence::required([
-        (
-            "cdecl CGameID argument",
-            has_seq(bytes, &[0x8b, 0x45, 0x0c, 0x8b, 0x30, 0x8b, 0x58, 0x04])
-                || has_seq(bytes, &[0x8b, 0x45, 0x0c, 0x8b, 0x38, 0x8b, 0x40, 0x04]),
-        ),
-        (
-            "CGameID validation",
-            has_seq(bytes, &[0xc1, 0xe8, 0x18])
-                && (has_seq(bytes, &[0xf7, 0xc6, 0xff, 0xff, 0xff, 0x00])
-                    || has_seq(bytes, &[0xf7, 0xc7, 0xff, 0xff, 0xff, 0x00])),
-        ),
-        (
-            "StoreStats result preservation",
-            has_seq(bytes, &[0x89, 0xc7, 0x74]),
-        ),
-    ]))
-}
-
-fn set_stat_int_adapter64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let bytes = bounded_tail(code, offset, 0x80)?;
-    let old_shape = has_asm64(bytes, |a| a.mov(rbp, rdx))
-        && has_asm64(bytes, |a| a.mov(r12d, ecx))
-        && has_asm64(bytes, |a| a.mov(qword_ptr(rsp), rax))
-        && has_asm64(bytes, |a| a.mov(rdx, rsp));
-    let current_shape = has_asm64(bytes, |a| a.mov(r12, rdx))
-        && has_asm64(bytes, |a| a.mov(ebx, ecx))
-        && has_asm64(bytes, |a| a.lea(rdx, qword_ptr(rsp + 0x08)));
-    Some(Evidence::required([
-        ("known integer adapter layout", old_shape || current_shape),
-        (
-            "int32 implementation slot",
-            has_seq(bytes, &[0x4c, 0x8b, 0xa8, 0xc8, 0x01, 0x00, 0x00]),
-        ),
-        (
-            "CGameID forwarding",
-            has_asm64(bytes, |a| a.mov(rax, qword_ptr(rsi))),
-        ),
-    ]))
-}
-
-fn set_stat_float_adapter64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let bytes = bounded_tail(code, offset, 0x80)?;
-    let old_shape = has_asm64(bytes, |a| a.mov(rbp, rdx))
-        && has_asm64(bytes, |a| a.mov(r12, qword_ptr(rax + 0x1D0)))
-        && has_asm64(bytes, |a| a.lea(rdx, qword_ptr(rsp + 0x10)));
-    let current_shape = has_asm64(bytes, |a| a.mov(r12, rdx))
-        && has_asm64(bytes, |a| a.mov(rbx, qword_ptr(rax + 0x1D0)))
-        && has_asm64(bytes, |a| a.lea(rdx, qword_ptr(rsp + 0x18)));
-    Some(Evidence::required([
-        (
-            "float argument preservation",
-            has_seq(bytes, &[0xf3, 0x0f, 0x11, 0x44, 0x24, 0x0c])
-                && has_seq(bytes, &[0xf3, 0x0f, 0x10, 0x44, 0x24, 0x0c]),
-        ),
-        ("known float adapter layout", old_shape || current_shape),
-        (
-            "CGameID forwarding",
-            has_asm64(bytes, |a| a.mov(rax, qword_ptr(rsi))),
-        ),
-    ]))
-}
-
-fn set_achievement_adapter64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let bytes = bounded_tail(code, offset, 0x80)?;
-    let old_shape = has_asm64(bytes, |a| a.mov(rbp, rdx))
-        && has_asm64(bytes, |a| a.mov(r12, qword_ptr(rax + 0x1E0)))
-        && has_asm64(bytes, |a| a.mov(qword_ptr(rsp), rax))
-        && has_asm64(bytes, |a| a.mov(rdx, rsp));
-    let current_shape = has_asm64(bytes, |a| a.mov(r12, rdx))
-        && has_asm64(bytes, |a| a.mov(rbx, qword_ptr(rax + 0x1E0)))
-        && has_asm64(bytes, |a| a.lea(rdx, qword_ptr(rsp + 0x08)));
-    Some(Evidence::required([
-        (
-            "known SetAchievement adapter layout",
-            old_shape || current_shape,
-        ),
-        (
-            "CGameID forwarding",
-            has_asm64(bytes, |a| a.mov(rax, qword_ptr(rsi))),
-        ),
-    ]))
-}
-
-fn clear_achievement_adapter64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let bytes = bounded_tail(code, offset, 0x180)?;
-    let old_shape = has_asm64(bytes, |a| a.mov(r12, rdx))
-        && has_asm64(bytes, |a| a.mov(r13, qword_ptr(rax + 0x1E8)))
-        && has_asm64(bytes, |a| a.movzx(eax, byte_ptr(rsp + 0x0B)));
-    let current_shape = has_asm64(bytes, |a| a.mov(r13, rdx))
-        && has_asm64(bytes, |a| a.mov(rbx, qword_ptr(rax + 0x1E8)))
-        && has_asm64(bytes, |a| a.movzx(eax, byte_ptr(rsp + 0x13)));
-    Some(Evidence::required([
-        (
-            "known ClearAchievement adapter layout",
-            old_shape || current_shape,
-        ),
-        (
-            "CGameID validation",
-            has_asm64(bytes, |a| a.and(eax, 0x00FF_FFFF)),
-        ),
-    ]))
-}
-
-fn store_stats_adapter64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let bytes = bounded_tail(code, offset, 0x160)?;
-    let old_shape = has_asm64(bytes, |a| a.mov(r12, qword_ptr(rsi)))
-        && has_asm64(bytes, |a| a.test(r12d, 0x00FF_FFFF))
-        && has_asm64(bytes, |a| a.mov(ebp, eax))
-        && has_asm64(bytes, |a| a.mov(eax, ebp));
-    let current_shape = has_asm64(bytes, |a| a.mov(rbp, qword_ptr(rsi)))
-        && has_asm64(bytes, |a| a.test(ebp, 0x00FF_FFFF))
-        && has_asm64(bytes, |a| a.mov(r12d, eax))
-        && has_asm64(bytes, |a| a.mov(eax, r12d));
-    Some(Evidence::required([
-        (
-            "known StoreStats adapter layout",
-            old_shape || current_shape,
-        ),
-        (
-            "CGameID account type validation",
-            has_asm64(bytes, |a| a.shr(rax, 0x18))
-                && has_asm64(bytes, |a| a.cmp(al, 1))
-                && has_asm64(bytes, |a| a.cmp(al, 2)),
-        ),
-    ]))
-}
-
-fn achievement_progress_adapter32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let bytes = bounded_tail(code, offset, 0x180)?;
-    let old_shape = has_asm32(bytes, |a| a.mov(eax, dword_ptr(esp + 0x40)))
-        && has_asm32(bytes, |a| a.mov(esi, dword_ptr(esp + 0x44)))
-        && has_asm32(bytes, |a| a.mov(ecx, dword_ptr(esp + 0x48)))
-        && has_asm32(bytes, |a| a.mov(edi, dword_ptr(esp + 0x4C)))
-        && has_asm32(bytes, |a| a.mov(ebp, dword_ptr(esp + 0x50)));
-    let current_shape = has_seq(
-        bytes,
-        &[
-            0x81, 0xec, 0x0c, 0x01, 0x00, 0x00, 0x8b, 0x8c, 0x24, 0x24, 0x01, 0x00, 0x00,
-        ],
-    ) && has_seq(bytes, &[0x39, 0xbc, 0x24, 0x2c, 0x01, 0x00, 0x00]);
-    Some(Evidence::required([
-        ("known cdecl progress layout", old_shape || current_shape),
-        (
-            "CGameID validation",
-            (has_asm32(bytes, |a| a.movzx(eax, byte_ptr(esi + 3)))
-                && has_asm32(bytes, |a| a.and(eax, 0x00FF_FFFF)))
-                || (has_asm32(bytes, |a| a.movzx(eax, byte_ptr(ecx + 3)))
-                    && has_asm32(bytes, |a| a.cmp(al, 1))
-                    && has_asm32(bytes, |a| a.cmp(al, 2))),
-        ),
-        (
-            "progress argument repack",
-            (has_asm32(bytes, |a| a.mov(dword_ptr(esp + 0x40), edi))
-                && has_asm32(bytes, |a| a.mov(dword_ptr(esp + 0x44), ebp)))
-                || current_shape,
-        ),
-        (
-            "register-ABI tail adapter",
-            (has_asm32(bytes, |a| a.mov(edx, esi))
-                && has_seq(bytes, &[0x83, 0xC4, 0x2C, 0x5B, 0x5E, 0x5F, 0x5D, 0xE9]))
-                || current_shape,
-        ),
-    ]))
-}
-
-fn achievement_progress_adapter64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let bytes = bounded_tail(code, offset, 0x120)?;
-    let old_shape = has_asm64(bytes, |a| a.mov(r15, rdx))
-        && has_asm64(bytes, |a| a.mov(r14d, ecx))
-        && has_asm64(bytes, |a| a.mov(r12, rsi))
-        && has_asm64(bytes, |a| a.mov(ebx, r8d))
-        && has_asm64(bytes, |a| a.movd(xmm2, ebx))
-        && has_asm64(bytes, |a| a.movd(xmm1, r14d))
-        && has_asm64(bytes, |a| a.punpckldq(xmm1, xmm2));
-    let current_shape = has_asm64(bytes, |a| a.mov(r13, rdi))
-        && has_asm64(bytes, |a| a.mov(r12d, ecx))
-        && has_asm64(bytes, |a| a.mov(qword_ptr(rsp + 0x10), rdx))
-        && has_asm64(bytes, |a| a.mov(dword_ptr(rsp + 0x1C), r8d))
-        && has_asm64(bytes, |a| a.and(eax, 0x00FF_FFFF))
-        && has_asm64(bytes, |a| a.mov(qword_ptr(rsi), rax))
-        && has_seq(
-            bytes,
-            &[0x48, 0x83, 0xC4, 0x38, 0x44, 0x89, 0xE1, 0x4C, 0x89, 0xEF],
-        )
-        && has_seq(bytes, &[0x41, 0x5C, 0x41, 0x5D, 0xE9]);
-    Some(Evidence::required([
-        (
-            "known achievement progress adapter layout",
-            old_shape || current_shape,
-        ),
-        (
-            "CGameID account type validation",
-            has_asm64(bytes, |a| a.movzx(eax, byte_ptr(rsi + 3)))
-                && has_asm64(bytes, |a| a.cmp(al, 1))
-                && has_asm64(bytes, |a| a.cmp(al, 2)),
-        ),
-    ]))
-}
-
 /// `LoadDepotDecryptionKey`; see `vapor_forge_patterns::depot_key_loader` for
 /// the buffer calls the hook repeats.
-fn validate_load_depot_key32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(load_depot_key32_evidence(code, offset), "depot key loader")
-}
-
 fn load_depot_key32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     Some(Evidence::required([(
         "key buffer reservation, config-store read and put-position calls",
         vapor_forge_patterns::depot_key_loader::decode(32, 0, code, offset).is_ok(),
     )]))
-}
-
-fn validate_load_depot_key64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(load_depot_key64_evidence(code, offset), "depot key loader")
 }
 
 fn load_depot_key64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -2117,13 +1563,6 @@ fn load_depot_key64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 
 /// `CShaderCacheManager::GetShaderCacheDepot`: reads game/shadercachedepot
 /// from the local app-info cache.
-fn validate_get_shader_cache_depot32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        get_shader_cache_depot32_evidence(code, offset),
-        "local app-info shader depot accessor",
-    )
-}
-
 fn get_shader_cache_depot32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x120)?;
     Some(Evidence::required([
@@ -2142,13 +1581,6 @@ fn get_shader_cache_depot32_evidence(code: &[u8], offset: usize) -> Option<Evide
         ),
         ("shader depot lookup", has_seq(bytes, &[0x6A, 0x07])),
     ]))
-}
-
-fn validate_get_shader_cache_depot64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        get_shader_cache_depot64_evidence(code, offset),
-        "local app-info shader depot accessor",
-    )
 }
 
 fn get_shader_cache_depot64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -2176,20 +1608,6 @@ fn get_shader_cache_depot64_evidence(code: &[u8], offset: usize) -> Option<Evide
 /// `CFamilySharing::GetLockingAccount`: the account holding the family library
 /// lock on an app, or 0 when the app is free, a lender is available, or this
 /// account holds the lock.
-fn validate_get_locking_account32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        get_locking_account_evidence(32, code, offset),
-        "family library lock lookup",
-    )
-}
-
-fn validate_get_locking_account64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        get_locking_account_evidence(64, code, offset),
-        "family library lock lookup",
-    )
-}
-
 /// Checks the lock lookup past the tree search the pattern covers: the lender
 /// short circuit, the 16-byte player scan and the self-account comparison.
 fn get_locking_account_evidence(bitness: u32, code: &[u8], offset: usize) -> Option<Evidence> {
@@ -2262,13 +1680,6 @@ fn get_locking_account_evidence(bitness: u32, code: &[u8], offset: usize) -> Opt
 /// offsets, so the patterns pin only the frame size and the spill shape. A
 /// three-argument `CUserAppManager` virtual with a 0x6c frame looks similar on
 /// i686 steamrt but is not this function.
-fn validate_build_depot_dependency32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        build_depot_dependency32_evidence(code, offset),
-        "args=depot dependency",
-    )
-}
-
 fn build_depot_dependency32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x220)?;
     // All builds spill the eight stack arguments under a 0x22C frame; steamrt
@@ -2296,13 +1707,6 @@ fn build_depot_dependency32_evidence(code: &[u8], offset: usize) -> Option<Evide
                 || has_asm32(bytes, |a| a.mov(dword_ptr(ebx + 0x14), eax)),
         ),
     ]))
-}
-
-fn validate_build_depot_dependency64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        build_depot_dependency64_evidence(code, offset),
-        "args=depot dependency",
-    )
 }
 
 fn build_depot_dependency64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -2337,13 +1741,6 @@ fn build_depot_dependency64_evidence(code: &[u8], offset: usize) -> Option<Evide
 /// the prologue and the 0xac frame and differs only in which register takes the
 /// connection. The spill displacements depend on the build's frame and are
 /// wildcards.
-fn validate_websocket_send_frame32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        websocket_send_frame32_evidence(code, offset),
-        "websocket frame builder",
-    )
-}
-
 fn websocket_send_frame32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x190)?;
     Some(Evidence::required([
@@ -2374,13 +1771,6 @@ fn websocket_send_frame32_evidence(code: &[u8], offset: usize) -> Option<Evidenc
                 || has_asm32(bytes, |a| a.mov(dword_ptr(ebp - 0xA0), eax)),
         ),
     ]))
-}
-
-fn validate_websocket_send_frame64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        websocket_send_frame64_evidence(code, offset),
-        "websocket frame builder",
-    )
 }
 
 fn websocket_send_frame64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -2416,13 +1806,6 @@ fn websocket_send_frame64_evidence(code: &[u8], offset: usize) -> Option<Evidenc
     ]))
 }
 
-fn validate_ccm_recv_pkt32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        ccm_recv_pkt32_evidence(code, offset),
-        "packet wrapper + downstream dispatch",
-    )
-}
-
 fn ccm_recv_pkt32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x190)?;
     let packet_arg_direct = has_asm32(bytes, |a| a.push(dword_ptr(ebp + 0x0C)));
@@ -2449,13 +1832,6 @@ fn ccm_recv_pkt32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
                 && has_asm32(bytes, |a| a.call(dword_ptr(edx + 0x0C))),
         ),
     ]))
-}
-
-fn validate_ccm_recv_pkt64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        ccm_recv_pkt64_evidence(code, offset),
-        "packet wrapper + downstream dispatch",
-    )
 }
 
 fn ccm_recv_pkt64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -2489,20 +1865,6 @@ fn ccm_recv_pkt64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 /// x86_64 steamrt builds allocate registers differently in the loop; their
 /// variants follow Alloc from a single-packet receive path with the same call
 /// sequence.
-fn validate_cnet_packet_alloc32(code: &[u8], offset: usize) -> Option<&'static str> {
-    validate_cnet_packet_alloc(32, code, offset)
-}
-
-fn validate_cnet_packet_alloc64(code: &[u8], offset: usize) -> Option<&'static str> {
-    validate_cnet_packet_alloc(64, code, offset)
-}
-
-fn validate_cnet_packet_alloc(bitness: u32, code: &[u8], offset: usize) -> Option<&'static str> {
-    vapor_forge_patterns::cnet_packet::decode_alloc(bitness, code, offset)
-        .ok()
-        .map(|_| "allocator call + constructed packet")
-}
-
 fn cnet_packet_alloc_evidence(bitness: u32, code: &[u8], offset: usize) -> Option<Evidence> {
     Some(decoded_evidence(
         vapor_forge_patterns::cnet_packet::decode_alloc(bitness, code, offset),
@@ -2511,20 +1873,6 @@ fn cnet_packet_alloc_evidence(bitness: u32, code: &[u8], offset: usize) -> Optio
 
 /// `CNetPacket::Init`: the owned-data Init call followed by a fixed-argument
 /// call keeps one shape in every sampled build and family.
-fn validate_cnet_packet_init32(code: &[u8], offset: usize) -> Option<&'static str> {
-    validate_cnet_packet_init(32, code, offset)
-}
-
-fn validate_cnet_packet_init64(code: &[u8], offset: usize) -> Option<&'static str> {
-    validate_cnet_packet_init(64, code, offset)
-}
-
-fn validate_cnet_packet_init(bitness: u32, code: &[u8], offset: usize) -> Option<&'static str> {
-    vapor_forge_patterns::cnet_packet::decode_init(bitness, code, offset)
-        .ok()
-        .map(|_| "argument stores into packet fields")
-}
-
 fn cnet_packet_init_evidence(bitness: u32, code: &[u8], offset: usize) -> Option<Evidence> {
     Some(decoded_evidence(
         vapor_forge_patterns::cnet_packet::decode_init(bitness, code, offset),
@@ -2533,20 +1881,6 @@ fn cnet_packet_init_evidence(bitness: u32, code: &[u8], offset: usize) -> Option
 
 /// `CNetPacket::Release`: the refcount offset differs between builds and is a
 /// wildcard.
-fn validate_cnet_packet_release32(code: &[u8], offset: usize) -> Option<&'static str> {
-    validate_cnet_packet_release(32, code, offset)
-}
-
-fn validate_cnet_packet_release64(code: &[u8], offset: usize) -> Option<&'static str> {
-    validate_cnet_packet_release(64, code, offset)
-}
-
-fn validate_cnet_packet_release(bitness: u32, code: &[u8], offset: usize) -> Option<&'static str> {
-    vapor_forge_patterns::cnet_packet::decode_release(bitness, code, offset)
-        .ok()
-        .map(|_| "refcount decrement")
-}
-
 fn cnet_packet_release_evidence(bitness: u32, code: &[u8], offset: usize) -> Option<Evidence> {
     Some(decoded_evidence(
         vapor_forge_patterns::cnet_packet::decode_release(bitness, code, offset),
@@ -2567,13 +1901,6 @@ fn decoded_evidence<T>(result: Result<T, &'static str>) -> Evidence {
 /// the patterns stop at the pool-state read and wildcard both. The x86_64
 /// pattern starts past the register saves, whose count differs between builds,
 /// and `entry` walks back to the real entry.
-fn validate_work_thread_pool_add_work_item32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        work_thread_pool_add_work_item32_evidence(code, offset),
-        "pool state + item enqueue",
-    )
-}
-
 fn work_thread_pool_add_work_item32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x360)?;
     Some(Evidence::required([
@@ -2605,13 +1932,6 @@ fn work_thread_pool_add_work_item32_evidence(code: &[u8], offset: usize) -> Opti
             count_addressed_fields(32, bytes, iced_x86::Register::ESI) >= 2,
         ),
     ]))
-}
-
-fn validate_work_thread_pool_add_work_item64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        work_thread_pool_add_work_item64_evidence(code, offset),
-        "pool state + item enqueue",
-    )
 }
 
 fn work_thread_pool_add_work_item64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -2649,13 +1969,6 @@ fn work_thread_pool_add_work_item64_evidence(code: &[u8], offset: usize) -> Opti
 
 /// `CWebSocketConnection::PostDelayedCloseWorkItem`: read, not hooked; the
 /// source of the CNet pool global and the work-item timer vtable.
-fn validate_websocket_delayed_close32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        websocket_delayed_close32_evidence(code, offset),
-        "CNet pool global + work item allocation",
-    )
-}
-
 fn websocket_delayed_close32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     // Wide enough to reach the pool global on builds that load it after the
     // allocation rather than before it.
@@ -2675,13 +1988,6 @@ fn websocket_delayed_close32_evidence(code: &[u8], offset: usize) -> Option<Evid
         ),
         ("work item allocation size", has_work_item_size(32, bytes)),
     ]))
-}
-
-fn validate_websocket_delayed_close64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        websocket_delayed_close64_evidence(code, offset),
-        "CNet pool global + work item allocation",
-    )
 }
 
 fn websocket_delayed_close64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -2709,13 +2015,6 @@ fn websocket_delayed_close64_evidence(code: &[u8], offset: usize) -> Option<Evid
 /// hook. On x86_64 the request layout is validated before a transfer is
 /// bypassed; steamrt stores the request arguments after loading the response
 /// vtable, with build-specific frame size and stack slots.
-fn validate_http_request_job_start32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        http_request_job_start32_evidence(code, offset),
-        "start boundary + download consumer layout",
-    )
-}
-
 fn http_request_job_start32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x180)?;
     let classic_args = [0x08, 0x0c, 0x10, 0x14]
@@ -2757,13 +2056,6 @@ fn http_request_job_start32_evidence(code: &[u8], offset: usize) -> Option<Evide
             has_http_download_consumer32(code),
         ),
     ]))
-}
-
-fn validate_http_request_job_start64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        http_request_job_start64_evidence(code, offset),
-        "start boundary + download consumer layout",
-    )
 }
 
 fn http_request_job_start64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -2808,13 +2100,6 @@ fn has_http_download_consumer64(code: &[u8]) -> bool {
     vapor_forge_patterns::http::decode_request64(code).is_ok()
 }
 
-fn validate_mark_license_changed32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        mark_license_changed32_evidence(code, offset),
-        "license change map update",
-    )
-}
-
 fn mark_license_changed32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x220)?;
     // The license state block: base, count 0xc on, and the hash table fields
@@ -2844,13 +2129,6 @@ fn mark_license_changed32_evidence(code: &[u8], offset: usize) -> Option<Evidenc
             has_x86_package_tree_lookup(bytes),
         ),
     ]))
-}
-
-fn validate_mark_license_changed64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        mark_license_changed64_evidence(code, offset),
-        "license change map update",
-    )
 }
 
 fn mark_license_changed64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -2891,13 +2169,6 @@ fn mark_license_changed64_evidence(code: &[u8], offset: usize) -> Option<Evidenc
     ]))
 }
 
-fn validate_remove_site_licenses32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        remove_site_licenses32_evidence(code, offset),
-        "site-license removal",
-    )
-}
-
 fn remove_site_licenses32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x220)?;
     Some(Evidence::required([
@@ -2932,13 +2203,6 @@ fn remove_site_licenses32_evidence(code: &[u8], offset: usize) -> Option<Evidenc
             vapor_forge_patterns::appinfo_cache::decode(32, 0, code, offset).is_ok(),
         ),
     ]))
-}
-
-fn validate_remove_site_licenses64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        remove_site_licenses64_evidence(code, offset),
-        "site-license removal",
-    )
 }
 
 fn remove_site_licenses64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -3056,13 +2320,6 @@ fn has_x64_self_scaled_lea(bytes: &[u8], scale: u32) -> bool {
     })
 }
 
-fn validate_cutl_memory_grow32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        cutl_memory_grow32_evidence(code, offset),
-        "cutlmemory<u32> grow",
-    )
-}
-
 fn cutl_memory_grow32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x160)?;
     Some(Evidence::required([
@@ -3086,10 +2343,6 @@ fn cutl_memory_grow32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
                 || has_asm32(bytes, |a| a.call(dword_ptr(ecx + 0x14))),
         ),
     ]))
-}
-
-fn validate_cutl_memory_grow64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(cutl_memory_grow64_evidence(code, offset), "cutlmemory grow")
 }
 
 fn cutl_memory_grow64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -3124,10 +2377,6 @@ fn cutl_memory_grow64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
             has_asm64(bytes, |a| a.mov(qword_ptr(rbx), rax)),
         ),
     ]))
-}
-
-fn validate_write_vdf_file32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(write_vdf_file32_evidence(code, offset), "vdf write path")
 }
 
 fn write_vdf_file32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -3173,10 +2422,6 @@ fn write_vdf_file32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     ]))
 }
 
-fn validate_write_vdf_file64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(write_vdf_file64_evidence(code, offset), "vdf write path")
-}
-
 fn write_vdf_file64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x180)?;
     let old_shape = has_asm64(bytes, |a| a.mov(rdi, r15))
@@ -3215,10 +2460,6 @@ fn write_vdf_file64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 /// order, so the patterns start at the game-id discriminator check and its
 /// zeroed local and walk up to the frame setup, independent of the argument
 /// spills and SSE register packing.
-fn validate_spawn_process32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(spawn_process32_evidence(code, offset), "spawn process args")
-}
-
 fn spawn_process32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x220)?;
     // Some builds construct additional launch data before calling the builder.
@@ -3229,8 +2470,8 @@ fn spawn_process32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
             iced_x86::Decoder::with_ip(32, window, offset as u64, iced_x86::DecoderOptions::NONE);
         std::iter::from_fn(|| decoder.can_decode().then(|| decoder.decode())).any(|instruction| {
             instruction.flow_control() == iced_x86::FlowControl::Call
-                && validate_build_spawn_env_block32(code, instruction.near_branch_target() as usize)
-                    .is_some()
+                && build_spawn_env_block32_evidence(code, instruction.near_branch_target() as usize)
+                    .is_some_and(|evidence| evidence.is_complete())
         })
     };
     Some(Evidence::required([
@@ -3264,10 +2505,6 @@ fn spawn_process32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
                     && has_asm32_call_after(bytes, |a| a.push(dword_ptr(ebp + 0x24)), 0x80)),
         ),
     ]))
-}
-
-fn validate_spawn_process64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(spawn_process64_evidence(code, offset), "spawn process args")
 }
 
 fn spawn_process64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -3314,13 +2551,6 @@ fn spawn_process64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     ]))
 }
 
-fn validate_build_spawn_env_block32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        build_spawn_env_block32_evidence(code, offset),
-        "spawn env builder",
-    )
-}
-
 fn build_spawn_env_block32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x320)?;
     Some(Evidence::required([
@@ -3360,13 +2590,6 @@ fn build_spawn_env_block32_evidence(code: &[u8], offset: usize) -> Option<Eviden
     ]))
 }
 
-fn validate_build_spawn_env_block64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        build_spawn_env_block64_evidence(code, offset),
-        "spawn env builder",
-    )
-}
-
 fn build_spawn_env_block64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x220)?;
     let old_shape = has_asm64(bytes, |a| a.mov(rax, qword_ptr(rbp + 0x10)))
@@ -3404,10 +2627,6 @@ fn build_spawn_env_block64_evidence(code: &[u8], offset: usize) -> Option<Eviden
 /// that also takes a mode flag and a separator. The calling convention really
 /// changed, so both shapes are kept; `vapor_forge_patterns::env_writer`
 /// tells them apart.
-fn validate_set_env_string32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(set_env_string32_evidence(code, offset), "env map insertion")
-}
-
 /// `mov <r32>, [ebp + disp]`, whichever register the build happened to pick.
 fn has_x86_ebp_arg_load(bytes: &[u8], disp: u8) -> bool {
     bytes
@@ -3437,10 +2656,6 @@ fn set_env_string32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
         ("environment map fields", key_value_map || separator_map),
         ("insert mode", key_value_insert || separator_insert),
     ]))
-}
-
-fn validate_set_env_string64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(set_env_string64_evidence(code, offset), "env map insertion")
 }
 
 fn set_env_string64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -3487,10 +2702,6 @@ fn set_env_string64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 /// `CVGUIApplicationSteamUI::RunFrame` has the same name but another receiver.
 /// The entry compares the frame time with per-task timestamps whose offsets
 /// differ between builds.
-fn validate_steamui_run_frame32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(steamui_run_frame32_evidence(code, offset), "ui frame tick")
-}
-
 fn steamui_run_frame32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x160)?;
     let controller_count = decode_x86(bytes).windows(4).any(|window| {
@@ -3518,10 +2729,6 @@ fn steamui_run_frame32_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
         ("frame time store", has_x86_fstp_esp_disp8(bytes, 0x0C)),
         ("app controller state load", controller_count),
     ]))
-}
-
-fn validate_steamui_run_frame64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(steamui_run_frame64_evidence(code, offset), "ui frame tick")
 }
 
 fn steamui_run_frame64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -3554,13 +2761,6 @@ fn steamui_run_frame64_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
 
 /// `CSteamUIAppController::FillInAppOverview`: the vtable slot, the app map
 /// offset and the overview flag byte differ between builds and are wildcards.
-fn validate_fill_in_app_overview32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        fill_in_app_overview32_evidence(code, offset),
-        "steam app layout fill",
-    )
-}
-
 /// `CSteamUIAppController::FillInAppOverview` on i686: GCC emits a cdecl
 /// copy nothing calls and a regparm(3) copy (controller in `eax`, overview in
 /// `edx`, app in `ecx`, all spilled to the frame first) that Steam calls.
@@ -3585,13 +2785,6 @@ fn fill_in_app_overview32_evidence(code: &[u8], offset: usize) -> Option<Evidenc
         );
     }
     Some(evidence)
-}
-
-fn validate_fill_in_app_overview64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        fill_in_app_overview64_evidence(code, offset),
-        "steam app layout fill",
-    )
 }
 
 /// `CSteamUIAppController::FillInAppOverview` on x86_64: GCC emits two equal
@@ -3625,13 +2818,6 @@ fn has_direct_caller(code: &[u8], offset: usize) -> bool {
     })
 }
 
-fn validate_is_visible_in_games_list32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        is_visible_in_games_list32_evidence(code, offset),
-        "Steam library visibility predicate",
-    )
-}
-
 fn is_visible_in_games_list32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x520)?;
     Some(Evidence::required([
@@ -3657,13 +2843,6 @@ fn is_visible_in_games_list32_evidence(code: &[u8], offset: usize) -> Option<Evi
             has_asm32(bytes, |a| a.call(dword_ptr(eax + 0xE4))),
         ),
     ]))
-}
-
-fn validate_is_visible_in_games_list64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        is_visible_in_games_list64_evidence(code, offset),
-        "Steam library visibility predicate",
-    )
 }
 
 fn is_visible_in_games_list64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -3692,16 +2871,6 @@ fn is_visible_in_games_list64_evidence(code: &[u8], offset: usize) -> Option<Evi
 
 /// `CSteamUIAppController::BuildCompleteAppOverviewChange`: newer steamrt
 /// builds keep the controller and the change in exchanged registers.
-fn validate_build_complete_app_overview_change32(
-    code: &[u8],
-    offset: usize,
-) -> Option<&'static str> {
-    evidence_result(
-        build_complete_app_overview_change32_evidence(code, offset),
-        "overview change layout",
-    )
-}
-
 fn build_complete_app_overview_change32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let layout = discover_app_overview_change32_layout(code, offset);
     let mut evidence = Evidence::default();
@@ -3714,16 +2883,6 @@ fn build_complete_app_overview_change32_evidence(code: &[u8], offset: usize) -> 
         );
     }
     Some(evidence)
-}
-
-fn validate_build_complete_app_overview_change64(
-    code: &[u8],
-    offset: usize,
-) -> Option<&'static str> {
-    evidence_result(
-        build_complete_app_overview_change64_evidence(code, offset),
-        "overview change layout",
-    )
 }
 
 fn build_complete_app_overview_change64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -3742,10 +2901,6 @@ fn build_complete_app_overview_change64_evidence(code: &[u8], offset: usize) -> 
 
 /// `CSteamUIAppController::GetAppByID`: the app map's offset in the controller
 /// differs between builds; it is a wildcard here and in `MarkAppChange`.
-fn validate_get_app_by_id32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(get_app_by_id32_evidence(code, offset), "app lookup")
-}
-
 fn get_app_by_id32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x100)?;
     Some(Evidence::required([
@@ -3764,10 +2919,6 @@ fn get_app_by_id32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     ]))
 }
 
-fn validate_get_app_by_id64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(get_app_by_id64_evidence(code, offset), "app lookup")
-}
-
 fn get_app_by_id64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x100)?;
     Some(Evidence::required([
@@ -3781,13 +2932,6 @@ fn get_app_by_id64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
             }),
         ),
     ]))
-}
-
-fn validate_mark_app_change32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        mark_app_change32_evidence(code, offset),
-        "library change mark",
-    )
 }
 
 fn mark_app_change32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -3804,13 +2948,6 @@ fn mark_app_change32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     ]))
 }
 
-fn validate_mark_app_change64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        mark_app_change64_evidence(code, offset),
-        "library change mark",
-    )
-}
-
 fn mark_app_change64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x160)?;
     Some(Evidence::required([
@@ -3818,13 +2955,6 @@ fn mark_app_change64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
         ("library app map load", has_app_map_load64(bytes)),
         ("app object save", has_asm64(bytes, |a| a.mov(r12, rax))),
     ]))
-}
-
-fn validate_repeated_field_add32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        repeated_field_add32_evidence(code, offset),
-        "repeated-field add abi",
-    )
 }
 
 fn repeated_field_add32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -3843,13 +2973,6 @@ fn repeated_field_add32_evidence(code: &[u8], offset: usize) -> Option<Evidence>
                 || has_asm32(bytes, |a| a.mov(dword_ptr(eax + esi * 4), edx)),
         ),
     ]))
-}
-
-fn validate_repeated_field_add64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        repeated_field_add64_evidence(code, offset),
-        "repeated-field add abi",
-    )
 }
 
 fn repeated_field_add64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -3879,13 +3002,6 @@ fn repeated_field_add64_evidence(code: &[u8], offset: usize) -> Option<Evidence>
 /// `RepeatedField<T>::Reserve(int)` for a 4-byte `T`. The x86_64 Add only
 /// appends into reserved capacity. Every 4-byte instantiation shares this body,
 /// so any candidate that passes is usable.
-fn validate_repeated_field_reserve32(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        repeated_field_reserve32_evidence(code, offset),
-        "repeated-field reserve",
-    )
-}
-
 fn repeated_field_reserve32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let bytes = bounded_tail(code, offset, 0x100)?;
     Some(Evidence::required([
@@ -3901,13 +3017,6 @@ fn repeated_field_reserve32_evidence(code: &[u8], offset: usize) -> Option<Evide
             has_asm32(bytes, |a| a.cmp(eax, 0x3fff_fffe)),
         ),
     ]))
-}
-
-fn validate_repeated_field_reserve64(code: &[u8], offset: usize) -> Option<&'static str> {
-    evidence_result(
-        repeated_field_reserve64_evidence(code, offset),
-        "repeated-field reserve",
-    )
 }
 
 fn repeated_field_reserve64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -4274,17 +3383,7 @@ pub(super) fn validate_live(
             .then_some(())
             .ok_or_else(|| "package-info accessor semantics are incomplete".to_owned());
     }
-    let check = checks(module, arch)
-        .iter()
-        .find(|check| check.name == name)
-        .ok_or_else(|| format!("no live semantic validator is registered for {name:?}"))?;
-    if (check.validate)(code, offset).is_some() {
-        return Ok(());
-    }
-    let detail = semantic_failure_evidence(arch, name, code, offset)
-        .map(|evidence| evidence.describe())
-        .unwrap_or_else(|| "semantic validation failed".to_owned());
-    Err(detail)
+    super::validate_registered(checks(module, arch), name, code, offset)
 }
 
 pub(super) fn has_live(module: &str, arch: SemanticArch, name: &str) -> bool {
