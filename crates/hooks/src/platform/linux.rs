@@ -122,12 +122,18 @@ impl DirWatcher {
         loop {
             match self.inotify.read_events(&mut self.buf[..]) {
                 Ok(events) => {
-                    let before = out.len();
-                    out.extend(events.filter_map(|event| dir_event(&self.ids, event)));
-                    if out.len() == before {
+                    // A batch may hold only records this watcher drops, such
+                    // as IN_IGNORED, while more records wait behind it.
+                    let mut read_any = false;
+                    for event in events {
+                        read_any = true;
+                        out.extend(dir_event(&self.ids, event));
+                    }
+                    if !read_any {
                         return Ok(out);
                     }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(out),
                 Err(error) => return Err(error),
             }

@@ -450,12 +450,22 @@ fn parse_notifications(
     let base = buffer.as_ptr().cast::<u8>();
     let mut events = Vec::new();
     let mut offset = 0usize;
-    while offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() <= bytes {
+    let name_offset = std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+    // The header ends where FileName begins; a record holding a one-character
+    // name is shorter than the struct.
+    while offset + name_offset <= bytes {
         // SAFETY: offset stays inside the filled, DWORD-aligned buffer and the
-        // record header fits before the end checked above.
-        let record = unsafe { &*base.add(offset).cast::<FILE_NOTIFY_INFORMATION>() };
-        let name_len = record.FileNameLength as usize / 2;
-        let name_start = offset + std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+        // header fields before FileName end within it (checked above).
+        let (next, action, name_bytes) = unsafe {
+            let record = base.add(offset).cast::<FILE_NOTIFY_INFORMATION>();
+            (
+                std::ptr::addr_of!((*record).NextEntryOffset).read(),
+                std::ptr::addr_of!((*record).Action).read(),
+                std::ptr::addr_of!((*record).FileNameLength).read(),
+            )
+        };
+        let name_len = name_bytes as usize / 2;
+        let name_start = offset + name_offset;
         if name_start + name_len * 2 > bytes {
             break;
         }
@@ -465,13 +475,12 @@ fn parse_notifications(
         events.push(super::DirEvent::Entry {
             watch,
             name: std::ffi::OsString::from_wide(name),
-            removed: record.Action == FILE_ACTION_REMOVED
-                || record.Action == FILE_ACTION_RENAMED_OLD_NAME,
+            removed: action == FILE_ACTION_REMOVED || action == FILE_ACTION_RENAMED_OLD_NAME,
         });
-        if record.NextEntryOffset == 0 {
+        if next == 0 {
             break;
         }
-        offset += record.NextEntryOffset as usize;
+        offset += next as usize;
     }
     events
 }
@@ -506,5 +515,35 @@ mod tests {
         assert_eq!(super::read_memory(base + PAGE, &mut out), 0);
         // SAFETY: releases the allocation made above.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_final_record_with_a_one_character_name_is_kept() {
+        // Two records: "ab" (16 bytes) and then "c", whose record ends at
+        // byte 30, before a full FILE_NOTIFY_INFORMATION would.
+        let mut buffer = [0u32; 8];
+        buffer[0] = 16;
+        buffer[1] = 1;
+        buffer[2] = 4;
+        buffer[3] = u32::from(b'a') | (u32::from(b'b') << 16);
+        buffer[5] = 2;
+        buffer[6] = 2;
+        buffer[7] = u32::from(b'c');
+        let events = super::parse_notifications(&buffer, 30, 7);
+        let names = events
+            .iter()
+            .map(|event| match event {
+                super::super::DirEvent::Entry {
+                    watch,
+                    name,
+                    removed,
+                } => {
+                    assert_eq!(*watch, 7);
+                    (name.to_string_lossy().into_owned(), *removed)
+                }
+                super::super::DirEvent::Overflow => panic!("unexpected overflow"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, [("ab".to_owned(), false), ("c".to_owned(), true)]);
     }
 }
