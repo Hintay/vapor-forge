@@ -496,11 +496,11 @@ mod tests {
         let base = temp_dir("invalid-config");
         let path = config_path_in(Some(&base)).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "unknown_field = true\n").unwrap();
+        fs::write(&path, "[runtime]\nlog_level = 3\n").unwrap();
 
         let error = load_config_in(Some(&base)).unwrap_err();
 
-        assert!(error.contains("unknown field"));
+        assert!(error.contains("invalid type"), "{error}");
         fs::remove_dir_all(base).unwrap();
     }
 
