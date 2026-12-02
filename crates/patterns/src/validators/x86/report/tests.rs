@@ -144,7 +144,7 @@ fn missing_semantic_validations(toml: &str, arch: SemanticArch) -> Vec<String> {
     entries
         .into_iter()
         .filter_map(|(module, name)| {
-            (!has_semantic_validation(&module, arch, &name)).then(|| format!("{module}::{name}"))
+            (!has_live(&module, arch, &name)).then(|| format!("{module}::{name}"))
         })
         .collect()
 }

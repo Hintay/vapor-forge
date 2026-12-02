@@ -6,39 +6,10 @@ use std::path::Path;
 
 use super::*;
 use crate::elf::{ElfClass, ElfImage};
-use crate::scan::{group_variants, PatternRef};
 use crate::vtable_scan;
 
 #[cfg(test)]
 mod tests;
-
-const STEAMCLIENT_SPECIAL_SEMANTIC_CHECKS: &[&str] = &["CPackageInfo::GetPackageInfo"];
-
-fn has_semantic_validation(module: &str, arch: SemanticArch, name: &str) -> bool {
-    let checks = checks(module, arch);
-
-    checks.iter().any(|check| check.name == name)
-        || (module == "steamclient" && STEAMCLIENT_SPECIAL_SEMANTIC_CHECKS.contains(&name))
-}
-
-pub fn scan_semantic_coverage(
-    module: &str,
-    arch: SemanticArch,
-    variants: &[PatternRef<'_>],
-) -> bool {
-    let mut failed = false;
-    for group in group_variants(variants) {
-        let entry = group[0];
-        if !has_semantic_validation(module, arch, entry.name) {
-            println!(
-                "  FAIL {:<58} required (no semantic validation registered)",
-                entry.name
-            );
-            failed = true;
-        }
-    }
-    failed
-}
 
 fn scan_semantic_checks(
     code: &[u8],

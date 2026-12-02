@@ -9,7 +9,7 @@ pub mod x86;
 
 use std::borrow::Cow;
 
-use crate::scan::CodeArch;
+use crate::scan::{group_variants, CodeArch, PatternRef};
 use x86::SemanticArch;
 
 /// Body validator of one pattern entry.
@@ -189,4 +189,21 @@ pub fn has_live_validator(module: &str, arch: CodeArch, name: &str) -> bool {
         CodeArch::X86_64 => x86::has_live(module, SemanticArch::X86_64, name),
         CodeArch::Arm64 => validator(module, arch, name).is_some(),
     }
+}
+
+/// Report every pattern group of `module` that has no live validator.
+/// Returns true when any is missing.
+pub fn scan_semantic_coverage(module: &str, arch: CodeArch, variants: &[PatternRef<'_>]) -> bool {
+    let mut failed = false;
+    for group in group_variants(variants) {
+        let entry = group[0];
+        if !has_live_validator(module, arch, entry.name) {
+            println!(
+                "  FAIL {:<58} required (no semantic validation registered)",
+                entry.name
+            );
+            failed = true;
+        }
+    }
+    failed
 }

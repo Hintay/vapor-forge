@@ -249,6 +249,10 @@ pub struct PatternScanEntry {
     pub status: PatternScanStatus,
     pub match_count: usize,
     pub target_offset: Option<usize>,
+    /// Index of the resolving variant within its group; 0 when unresolved.
+    pub variant_index: usize,
+    /// Number of variants in the entry's group.
+    pub variant_count: usize,
     pub error: Option<String>,
 }
 
@@ -280,7 +284,17 @@ pub fn scan_module(
     patterns: &[PatternRef<'_>],
     accept: Option<CandidateCheck<'_>>,
 ) -> Result<ModuleScanReport, String> {
-    let code = CodeView::from_file(data)?;
+    scan_code(module, path, &CodeView::from_file(data)?, patterns, accept)
+}
+
+/// [`scan_module`] over code already extracted from the library image.
+pub fn scan_code(
+    module: &str,
+    path: &Path,
+    code: &CodeView<'_>,
+    patterns: &[PatternRef<'_>],
+    accept: Option<CandidateCheck<'_>>,
+) -> Result<ModuleScanReport, String> {
     let variants = patterns
         .iter()
         .copied()
@@ -293,7 +307,7 @@ pub fn scan_module(
     let variants = select_variants_for_library_path(&variants, path);
     let entries = group_variants(&variants)
         .into_iter()
-        .map(|group| scan_entry_group(&code, &group, accept))
+        .map(|group| scan_entry_group(code, &group, accept))
         .collect();
 
     Ok(ModuleScanReport {
@@ -361,6 +375,8 @@ fn scan_entry_group(
             status: PatternScanStatus::Ok,
             match_count: result.match_count,
             target_offset: Some(result.target_offset),
+            variant_index: result.variant_index,
+            variant_count: entries.len(),
             error: None,
         },
         Err(error) => PatternScanEntry {
@@ -368,6 +384,8 @@ fn scan_entry_group(
             status: error.status(),
             match_count: error.match_count(),
             target_offset: None,
+            variant_index: 0,
+            variant_count: entries.len(),
             error: Some(error.to_string()),
         },
     }
@@ -938,6 +956,8 @@ mod tests {
                 status,
                 match_count: 0,
                 target_offset: None,
+                variant_index: 0,
+                variant_count: 1,
                 error: None,
             })
             .collect(),

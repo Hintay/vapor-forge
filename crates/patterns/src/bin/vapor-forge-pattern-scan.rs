@@ -8,16 +8,13 @@ use vapor_forge_patterns::registry::{
     parse_toml_patterns, FollowMode, PatternDef, RuntimePatternEntry, SteamBinaryFamily,
     EMBEDDED_PATTERNS,
 };
-use vapor_forge_patterns::scan::{
-    group_variants, resolve_entry_group_with, select_variants_for_library_path, CodeView,
-    PatternRef,
-};
+use vapor_forge_patterns::scan::{scan_code, CodeView, ModuleScanReport, PatternRef};
 use vapor_forge_patterns::validators::{
-    self,
+    self, scan_semantic_coverage,
     x86::report::{
         scan_config_store_uint64_wrapper_abi, scan_cuser_adapters, scan_cuser_stats_adapters,
-        scan_semantic_coverage, scan_steamclient32_layouts, scan_steamclient64_layouts,
-        scan_steamui32_layouts, scan_steamui64_layouts, scan_user_stats_wrapper_abi,
+        scan_steamclient32_layouts, scan_steamclient64_layouts, scan_steamui32_layouts,
+        scan_steamui64_layouts, scan_user_stats_wrapper_abi,
     },
     x86::SemanticArch,
 };
@@ -196,6 +193,23 @@ impl PatternSet {
         entries.sort_by(|a, b| a.module.cmp(&b.module).then_with(|| a.name.cmp(&b.name)));
         Ok(Self { source, entries })
     }
+
+    /// Every pattern variant of `module`, in file order.
+    fn module_variants(&self, module: &str) -> Result<Vec<PatternRef<'_>>, String> {
+        let variants: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.module == module)
+            .map(PatternRef::from)
+            .collect();
+        if variants.is_empty() {
+            return Err(format!(
+                "no patterns for module {module:?} in {}",
+                self.source
+            ));
+        }
+        Ok(variants)
+    }
 }
 
 struct ScanEntry {
@@ -259,19 +273,8 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
     if is_macho(&data) || ElfImage::parse(&data).is_ok_and(|image| image.is_aarch64()) {
         return scan_arm64_module(module, path, &data, patterns);
     }
-    let is_elf64 = data.get(4) == Some(&2);
     let segment = executable_segment(&data)?;
-    let entries: Vec<_> = patterns
-        .entries
-        .iter()
-        .filter(|entry| entry.module == module)
-        .collect();
-    if entries.is_empty() {
-        return Err(format!(
-            "no patterns for module {module:?} in {}",
-            patterns.source
-        ));
-    }
+    let variants = patterns.module_variants(module)?;
 
     println!(
         "{}: {} source={} text_file_off=0x{:x} text_vaddr=0x{:x} text_size=0x{:x}",
@@ -283,112 +286,96 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
         segment.bytes.len()
     );
 
-    let mut failed = false;
-    let mut resolved = HashMap::new();
-    let all_variants = entries
-        .iter()
-        .map(|entry| PatternRef::from(*entry))
-        .collect::<Vec<_>>();
-    let variants = select_variants_for_library_path(&all_variants, path);
     let code = CodeView::from_file(&data)?;
-    // Several matches of one pattern are settled by the entry's registered
-    // body validator, the rule the runtime and the CDN gate share.
-    let accept = |bytes: &[u8], name: &str, offset: usize| {
-        validators::validator(module, code.arch, name)
-            .is_some_and(|check| check.validate(bytes, offset).is_some())
+    let report = resolve_and_report(module, path, &code, &variants)?;
+    let mut failed = report.failure_count() > 0;
+    let resolved: HashMap<_, _> = resolved_targets(&report).collect();
+    let semantic_arch = match segment.elf_class {
+        ElfClass::Elf64 => SemanticArch::X86_64,
+        ElfClass::Elf32 => SemanticArch::X86,
     };
-    for group in group_variants(&variants) {
-        let entry = group[0];
-        let resolution = resolve_entry_group_with(&code, &group, Some(&accept));
-        match resolution {
-            Ok(result) => {
-                if group.len() == 1 {
-                    println!(
-                        "  OK   {:<58} text+0x{:x} va=0x{:x} hits={}",
-                        entry.name,
-                        result.target_offset,
-                        segment.vaddr + result.target_offset as u64,
-                        result.match_count
-                    );
-                } else {
-                    println!(
-                        "  OK   {:<58} text+0x{:x} va=0x{:x} hits={} variant={}/{}",
-                        entry.name,
-                        result.target_offset,
-                        segment.vaddr + result.target_offset as u64,
-                        result.match_count,
-                        result.variant_index + 1,
-                        group.len()
-                    );
-                }
-                resolved.insert(entry.name, result.target_offset);
-            }
-            Err(error) => {
-                failed = true;
-                println!(
-                    "  {:<4} {:<58} hits={} required ({})",
-                    error.status().label(),
-                    entry.name,
-                    error.match_count(),
-                    error
-                );
-            }
-        }
-    }
 
     if module == "steamclient" {
         failed |= scan_engine_work_item_layout(&data, &segment);
         failed |= scan_public_wrapper_collisions(path, segment.vaddr, &resolved);
-        if is_elf64 {
+        if semantic_arch == SemanticArch::X86_64 {
             failed |= scan_appinfo_lookup(&data, &segment);
         }
-        failed |= if is_elf64 {
-            scan_steamclient64_layouts(segment.bytes, segment.vaddr, &resolved)
-        } else {
-            scan_steamclient32_layouts(segment.bytes, segment.vaddr, &resolved)
+        failed |= match semantic_arch {
+            SemanticArch::X86_64 => {
+                scan_steamclient64_layouts(segment.bytes, segment.vaddr, &resolved)
+            }
+            SemanticArch::X86 => {
+                scan_steamclient32_layouts(segment.bytes, segment.vaddr, &resolved)
+            }
         };
         failed |= scan_config_store_uint64_wrapper_abi(path);
         failed |= scan_user_stats_wrapper_abi(path, &data);
-        failed |= scan_cuser_stats_adapters(
-            path,
-            segment.bytes,
-            segment.vaddr,
-            if is_elf64 {
-                SemanticArch::X86_64
-            } else {
-                SemanticArch::X86
-            },
-        );
-        failed |= scan_cuser_adapters(
-            path,
-            segment.bytes,
-            segment.vaddr,
-            if is_elf64 {
-                SemanticArch::X86_64
-            } else {
-                SemanticArch::X86
-            },
-            &resolved,
-        );
+        failed |= scan_cuser_stats_adapters(path, segment.bytes, segment.vaddr, semantic_arch);
+        failed |= scan_cuser_adapters(path, segment.bytes, segment.vaddr, semantic_arch, &resolved);
     } else if module == "steamui" {
-        failed |= if is_elf64 {
-            scan_steamui64_layouts(segment.bytes, segment.vaddr, &resolved)
-        } else {
-            scan_steamui32_layouts(segment.bytes, segment.vaddr, &resolved)
+        failed |= match semantic_arch {
+            SemanticArch::X86_64 => scan_steamui64_layouts(segment.bytes, segment.vaddr, &resolved),
+            SemanticArch::X86 => scan_steamui32_layouts(segment.bytes, segment.vaddr, &resolved),
         };
     }
-    failed |= scan_semantic_coverage(
-        module,
-        if is_elf64 {
-            SemanticArch::X86_64
-        } else {
-            SemanticArch::X86
-        },
-        &all_variants,
-    );
+    failed |= scan_semantic_coverage(module, code.arch, &variants);
     println!();
 
     Ok(failed)
+}
+
+/// Resolve every pattern group against `code` and print one line per group.
+/// Several matches of one pattern are settled by the entry's registered body
+/// validator, the rule the runtime and the CDN gate share.
+fn resolve_and_report(
+    module: &str,
+    path: &Path,
+    code: &CodeView<'_>,
+    variants: &[PatternRef<'_>],
+) -> Result<ModuleScanReport, String> {
+    let accept = |bytes: &[u8], name: &str, offset: usize| {
+        validators::validator(module, code.arch, name)
+            .is_some_and(|check| check.validate(bytes, offset).is_some())
+    };
+    let report = scan_code(module, path, code, variants, Some(&accept))?;
+    for entry in &report.entries {
+        match entry.target_offset {
+            Some(offset) => {
+                print!(
+                    "  OK   {:<58} text+0x{:x} va=0x{:x} hits={}",
+                    entry.name,
+                    offset,
+                    code.vaddr + offset as u64,
+                    entry.match_count
+                );
+                if entry.variant_count > 1 {
+                    print!(
+                        " variant={}/{}",
+                        entry.variant_index + 1,
+                        entry.variant_count
+                    );
+                }
+                println!();
+            }
+            None => println!(
+                "  {:<4} {:<58} hits={} required ({})",
+                entry.status.label(),
+                entry.name,
+                entry.match_count,
+                entry.error.as_deref().unwrap_or_default()
+            ),
+        }
+    }
+    Ok(report)
+}
+
+/// Resolved entries of a report, in pattern order.
+fn resolved_targets(report: &ModuleScanReport) -> impl Iterator<Item = (&str, usize)> {
+    report
+        .entries
+        .iter()
+        .filter_map(|entry| Some((entry.name.as_str(), entry.target_offset?)))
 }
 
 /// Resolve every pattern against an arm64 library (the arm64 slice of a
@@ -401,17 +388,7 @@ fn scan_arm64_module(
     patterns: &PatternSet,
 ) -> Result<bool, String> {
     let code = CodeView::from_file(data)?;
-    let entries: Vec<_> = patterns
-        .entries
-        .iter()
-        .filter(|entry| entry.module == module)
-        .collect();
-    if entries.is_empty() {
-        return Err(format!(
-            "no patterns for module {module:?} in {}",
-            patterns.source
-        ));
-    }
+    let variants = patterns.module_variants(module)?;
     println!(
         "{}: {} source={} arch={} text_file_off=0x{:x} text_vaddr=0x{:x} text_size=0x{:x} functions={}",
         module,
@@ -423,41 +400,9 @@ fn scan_arm64_module(
         code.bytes.len(),
         code.function_starts.len()
     );
-    let variants = entries
-        .iter()
-        .map(|entry| PatternRef::from(*entry))
-        .collect::<Vec<_>>();
-    let accept = |bytes: &[u8], name: &str, offset: usize| {
-        validators::validator(module, code.arch, name)
-            .is_some_and(|check| check.validate(bytes, offset).is_some())
-    };
-    let mut failed = false;
-    let mut resolved = Vec::new();
-    for group in group_variants(&variants) {
-        let entry = group[0];
-        match resolve_entry_group_with(&code, &group, Some(&accept)) {
-            Ok(result) => {
-                println!(
-                    "  OK   {:<58} text+0x{:x} va=0x{:x} hits={}",
-                    entry.name,
-                    result.target_offset,
-                    code.vaddr + result.target_offset as u64,
-                    result.match_count
-                );
-                resolved.push((entry.name, result.target_offset));
-            }
-            Err(error) => {
-                failed = true;
-                println!(
-                    "  {:<4} {:<58} hits={} required ({})",
-                    error.status().label(),
-                    entry.name,
-                    error.match_count(),
-                    error
-                );
-            }
-        }
-    }
+    let report = resolve_and_report(module, path, &code, &variants)?;
+    let mut failed = report.failure_count() > 0;
+    let resolved: Vec<_> = resolved_targets(&report).collect();
     let target = |name: &str| {
         resolved
             .iter()
@@ -515,15 +460,7 @@ fn scan_arm64_module(
     if module == "steamclient" {
         failed |= scan_arm64_steamclient_layouts(&code, &resolved_at, &got);
     }
-    for group in group_variants(&variants) {
-        if !validators::has_live_validator(module, code.arch, group[0].name) {
-            failed = true;
-            println!(
-                "  FAIL {:<58} required (no semantic validation registered)",
-                group[0].name
-            );
-        }
-    }
+    failed |= scan_semantic_coverage(module, code.arch, &variants);
     println!();
     Ok(failed)
 }
