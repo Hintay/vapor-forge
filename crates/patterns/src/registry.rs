@@ -524,7 +524,9 @@ fn validate_hotfix_entries(
     target: PatternTarget,
     declared_family: Option<SteamBinaryFamily>,
 ) -> Result<(), String> {
-    if overrides.is_empty() {
+    // Windows targets are located without patterns, so an empty Windows
+    // hotfix overrides nothing and withdraws an earlier one.
+    if overrides.is_empty() && target.architecture != PatternArchitecture::Win64 {
         return Err("hotfix contains no pattern entries".to_owned());
     }
     let mut selected_variants = 0usize;
@@ -1211,11 +1213,30 @@ pattern = "AA ? CC"
 
     #[test]
     fn shipped_windows_file_is_a_win64_hotfix() {
-        let parsed = parse_hotfix(include_str!("../../../res/patterns/win64.toml")).unwrap();
+        let text = include_str!("../../../res/patterns/win64.toml");
+        let parsed = parse_hotfix(text).unwrap();
         assert_eq!(parsed.architecture, PatternArchitecture::Win64);
         assert!(parsed.overrides.keys().all(|name| WINDOWS_OVERRIDABLE
             .iter()
             .any(|&(_, target)| target == name)));
+        PatternRegistry::from_hotfix_text(text, WIN64).unwrap();
+    }
+
+    #[test]
+    fn only_windows_hotfixes_may_be_empty() {
+        let empty = |architecture: &str| {
+            format!("[hotfix]\nformat = 1\narchitecture = \"{architecture}\"\n")
+        };
+        let registry = PatternRegistry::from_hotfix_text(&empty("win64"), WIN64).unwrap();
+        assert!(registry.override_names_for_module("steamclient").is_empty());
+        let x86_64 = PatternTarget {
+            architecture: PatternArchitecture::X86_64,
+            binary_family: SteamBinaryFamily::Ordinary,
+        };
+        let error = PatternRegistry::from_hotfix_text(&empty("x86_64"), x86_64)
+            .err()
+            .unwrap();
+        assert!(error.contains("no pattern entries"), "{error}");
     }
 
     #[test]
