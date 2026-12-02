@@ -197,10 +197,11 @@ fn write_stderr(bytes: &[u8]) {
         return;
     }
     let log = LOG.get_or_init(|| {
-        let path = std::env::var_os("VAPOR_FORGE_LOG")
+        let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+        let path = set("VAPOR_FORGE_LOG")
             .map(std::path::PathBuf::from)
             .or_else(|| {
-                std::env::var_os("LOCALAPPDATA").map(|dir| {
+                set("LOCALAPPDATA").map(|dir| {
                     std::path::PathBuf::from(dir)
                         .join("vapor-forge")
                         .join("vapor-forge.log")
