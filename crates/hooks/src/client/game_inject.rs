@@ -364,7 +364,16 @@ impl Process {
                 &mut read,
             )
         };
-        (ok != 0).then_some(read)
+        if ok != 0 {
+            return Some(read);
+        }
+        // A range running into an unreadable page yields the part before it.
+        const PAGE: usize = 0x1000;
+        let to_page_end = PAGE - address % PAGE;
+        if to_page_end < destination.len() {
+            return self.read(address, &mut destination[..to_page_end]);
+        }
+        None
     }
 
     fn read_word(&self, address: usize, width: usize) -> Option<usize> {
@@ -553,7 +562,7 @@ fn remote_export(
                         .base
                         .checked_add(rva as usize)
                         .and_then(|address| process.read(address, destination))
-                        == Some(destination.len())
+                        .unwrap_or(0)
                 };
                 Some((candidate.base, mapped_export(&read, architecture, &symbol)?))
             })?;
@@ -577,35 +586,38 @@ enum Export {
     Forward(String),
 }
 
-/// A named export of a mapped PE image whose bytes `read` copies by RVA.
-/// Images of the other architecture have no exports here.
+/// A named export of a mapped PE image whose bytes `read` copies by RVA,
+/// returning how many it copied. Images of the other architecture have no
+/// exports here.
 fn mapped_export(
-    read: &dyn Fn(u32, &mut [u8]) -> bool,
+    read: &dyn Fn(u32, &mut [u8]) -> usize,
     architecture: Architecture,
     symbol: &str,
 ) -> Option<Export> {
     let u16_at = |rva: u32| {
         let mut bytes = [0u8; 2];
-        read(rva, &mut bytes).then(|| u16::from_le_bytes(bytes))
+        (read(rva, &mut bytes) == bytes.len()).then(|| u16::from_le_bytes(bytes))
     };
     let u32_at = |rva: u32| {
         let mut bytes = [0u8; 4];
-        read(rva, &mut bytes).then(|| u32::from_le_bytes(bytes))
+        (read(rva, &mut bytes) == bytes.len()).then(|| u32::from_le_bytes(bytes))
     };
+    // A name may end close to the end of the image, so a short read counts
+    // as long as the terminator is in it.
     let cstring = |rva: u32| -> Option<Vec<u8>> {
         let mut text = Vec::new();
         let mut chunk = [0u8; 64];
         while text.len() < 512 {
             let at = rva.checked_add(u32::try_from(text.len()).ok()?)?;
-            if !read(at, &mut chunk) {
-                return None;
-            }
+            let copied = read(at, &mut chunk);
+            let chunk = chunk.get(..copied).filter(|chunk| !chunk.is_empty())?;
             match chunk.iter().position(|&byte| byte == 0) {
                 Some(end) => {
                     text.extend_from_slice(&chunk[..end]);
                     return Some(text);
                 }
-                None => text.extend_from_slice(&chunk),
+                None if copied < 64 => return None,
+                None => text.extend_from_slice(chunk),
             }
         }
         None
@@ -629,11 +641,20 @@ fn mapped_export(
     let functions = u32_at(export_rva + 0x1c)?;
     let name_table = u32_at(export_rva + 0x20)?;
     let ordinals = u32_at(export_rva + 0x24)?;
-    let index = (0..names).find(|&index| {
-        u32_at(name_table.wrapping_add(index.wrapping_mul(4)))
-            .and_then(cstring)
-            .is_some_and(|name| name == symbol.as_bytes())
-    })?;
+    // The name table is sorted, which the loader relies on as well.
+    let (mut low, mut high) = (0u32, names);
+    let index = loop {
+        if low >= high {
+            return None;
+        }
+        let middle = low + (high - low) / 2;
+        let name = cstring(u32_at(name_table.checked_add(middle.checked_mul(4)?)?)?)?;
+        match name.as_slice().cmp(symbol.as_bytes()) {
+            std::cmp::Ordering::Equal => break middle,
+            std::cmp::Ordering::Less => low = middle + 1,
+            std::cmp::Ordering::Greater => high = middle,
+        }
+    };
     let ordinal = u32::from(u16_at(ordinals.checked_add(index.checked_mul(2)?)?)?);
     let rva = u32_at(functions.checked_add(ordinal.checked_mul(4)?)?)?;
     if (export_rva..export_rva.saturating_add(export_size)).contains(&rva) {
@@ -797,14 +818,10 @@ mod tests {
         let kernel32 = crate::platform::LoadedModule::open(c"kernel32.dll").unwrap();
         let image = kernel32.image().unwrap();
         let read = |rva: u32, destination: &mut [u8]| {
-            let start = rva as usize;
-            match image.get(start..start + destination.len()) {
-                Some(bytes) => {
-                    destination.copy_from_slice(bytes);
-                    true
-                }
-                None => false,
-            }
+            let bytes = image.get(rva as usize..).unwrap_or_default();
+            let copied = bytes.len().min(destination.len());
+            destination[..copied].copy_from_slice(&bytes[..copied]);
+            copied
         };
         let Some(Export::Rva(rva)) = mapped_export(&read, Architecture::X64, "LoadLibraryW") else {
             panic!("LoadLibraryW is not a direct export");
@@ -815,5 +832,37 @@ mod tests {
         );
         assert!(mapped_export(&read, Architecture::X64, "NoSuchExport").is_none());
         assert!(mapped_export(&read, Architecture::X86, "LoadLibraryW").is_none());
+    }
+
+    #[test]
+    fn an_export_name_may_end_at_the_end_of_the_image() {
+        // A PE32+ header whose only export is named at the image's last bytes.
+        let mut image = vec![0u8; 0x153];
+        let put = |image: &mut Vec<u8>, at: usize, bytes: &[u8]| {
+            image[at..at + bytes.len()].copy_from_slice(bytes);
+        };
+        put(&mut image, 0x3c, &0x40u32.to_le_bytes());
+        put(&mut image, 0x40, b"PE\0\0");
+        put(&mut image, 0x58, &0x20bu16.to_le_bytes());
+        put(&mut image, 0xc8, &0x100u32.to_le_bytes());
+        put(&mut image, 0xcc, &0x40u32.to_le_bytes());
+        put(&mut image, 0x118, &1u32.to_le_bytes());
+        put(&mut image, 0x11c, &0x140u32.to_le_bytes());
+        put(&mut image, 0x120, &0x144u32.to_le_bytes());
+        put(&mut image, 0x124, &0x148u32.to_le_bytes());
+        put(&mut image, 0x140, &0x1234u32.to_le_bytes());
+        put(&mut image, 0x144, &0x150u32.to_le_bytes());
+        put(&mut image, 0x150, b"Fn\0");
+        let read = |rva: u32, destination: &mut [u8]| {
+            let bytes = image.get(rva as usize..).unwrap_or_default();
+            let copied = bytes.len().min(destination.len());
+            destination[..copied].copy_from_slice(&bytes[..copied]);
+            copied
+        };
+        assert!(matches!(
+            mapped_export(&read, Architecture::X64, "Fn"),
+            Some(Export::Rva(0x1234))
+        ));
+        assert!(mapped_export(&read, Architecture::X64, "Fo").is_none());
     }
 }
