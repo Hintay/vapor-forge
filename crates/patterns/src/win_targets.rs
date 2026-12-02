@@ -64,7 +64,10 @@ const SCOPE_NAME_WINDOW: u32 = 0x100;
 const TRACE_WINDOW: usize = 0x400;
 const BODY_WINDOW: usize = 0x800;
 
-pub const RECV_PKT_SCOPE: &str = "CCMInterface::RecvPkt";
+/// The connection's receive: parses the packet, unpacks a multiplexed message
+/// back through itself, and hands the rest to `CCMInterface::RecvPkt`. Linux
+/// and macOS hook the same layer.
+pub const RECV_PKT_SCOPE: &str = "CCMConnection::RecvPkt() multi";
 pub const SEND_FRAME_SCOPE: &str = "CWebSocketConnection::BBuildAndAsyncSendFrame";
 pub const BUILD_DEPOT_DEPENDENCY_SCOPE: &str = "CUserAppManager::BuildDepotDependency";
 const PACKET_DATA_ASSERT: &str = "pubData";

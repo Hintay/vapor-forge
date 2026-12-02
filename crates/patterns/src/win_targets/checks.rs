@@ -416,14 +416,26 @@ impl Analysis<'_> {
             && self.reads_arguments(function, &[1, 2, 3])
     }
 
-    /// Dispatches CM messages by EMsg: heartbeat (703), logon response (751)
-    /// and the multiplexed message (5411) among them.
+    /// The `CCMConnection` virtual that parses the packet (`Parse(packet,
+    /// true)`) and hands it to the interface's own `RecvPkt` (slot 3).
     fn is_recv_pkt(&self, function: u32) -> bool {
-        let body = self.code(function, 0x1000);
-        [0x2bf, 0x2ef, 0x1523]
-            .into_iter()
-            .all(|emsg| Self::compares_with(&body, emsg))
+        let body = self.code(function, 0x100);
+        let parses = body.windows(2).any(|pair| {
+            pair[0].mnemonic() == Mnemonic::Mov
+                && pair[0].op0_register() == Register::DL
+                && has_immediate(&pair[0], 1)
+                && near_call_target(&pair[1]).is_some()
+        });
+        let forwards = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Call
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_base() != Register::RIP
+                && instruction.memory_displacement64() == 0x18
+        });
+        parses
+            && forwards
             && self.reads_arguments(function, &[1])
+            && self.is_virtual_of(".?AVCCMConnection@@", function)
     }
 
     /// Checks the app's ownership twice while building the depot list, whose
