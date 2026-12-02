@@ -567,34 +567,48 @@ fn resolve_entry(
     let follow_error =
         |error: crate::PatternError| ResolveError::Follow(error.to_string(), match_count);
     let arm64 = code.arch == CodeArch::Arm64;
+    let pic_entry = |target: usize| match (entry.pic_entry, code.arch) {
+        (false, _) => Ok(target),
+        (true, CodeArch::X86) => {
+            find_pic_entry(haystack, target).ok_or(ResolveError::PicEntryNotFound)
+        }
+        (true, _) => Err(ResolveError::PicEntryNotFound),
+    };
+    // Follows one match to the function it names.
+    let follow = |offset: usize| -> Result<usize, ResolveError> {
+        let target = match entry.follow {
+            FollowMode::None => offset,
+            FollowMode::Relative if arm64 => {
+                arm64::follow_branch(haystack, offset).map_err(follow_error)?
+            }
+            FollowMode::Relative => {
+                let target = follow_relative_call(haystack, offset).map_err(follow_error)?;
+                if target < 0 || target as usize >= haystack.len() {
+                    return Err(ResolveError::Follow(
+                        "relative target is out of bounds".to_owned(),
+                        match_count,
+                    ));
+                }
+                target as usize
+            }
+            FollowMode::Upward => {
+                let prologue = entry.prologue.ok_or(ResolveError::MissingPrologue)?;
+                if arm64 {
+                    arm64::find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
+                } else {
+                    find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
+                }
+                .map_err(follow_error)?
+            }
+            FollowMode::Entry => find_entry_pushes(haystack, offset, u32::from(code.arch.bits()))
+                .map_err(follow_error)?,
+            FollowMode::Call => resolve_call_target(code, entry, &[offset])?,
+        };
+        pic_entry(target)
+    };
+
     let target_offset = match entry.follow {
-        FollowMode::None => select_match(haystack, entry, &matches, accept)?,
-        FollowMode::Relative if arm64 => {
-            let offset = select_match(haystack, entry, &matches, accept)?;
-            arm64::follow_branch(haystack, offset).map_err(follow_error)?
-        }
-        FollowMode::Relative => {
-            let offset = select_match(haystack, entry, &matches, accept)?;
-            let target = follow_relative_call(haystack, offset).map_err(follow_error)?;
-            if target < 0 || target as usize >= haystack.len() {
-                return Err(ResolveError::Follow(
-                    "relative target is out of bounds".to_owned(),
-                    match_count,
-                ));
-            }
-            target as usize
-        }
-        FollowMode::Upward => {
-            let offset = select_match(haystack, entry, &matches, accept)?;
-            let prologue = entry.prologue.ok_or(ResolveError::MissingPrologue)?;
-            if arm64 {
-                arm64::find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
-            } else {
-                find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
-            }
-            .map_err(follow_error)?
-        }
-        FollowMode::Call => resolve_call_target(code, entry, &matches)?,
+        FollowMode::Call => pic_entry(resolve_call_target(code, entry, &matches)?)?,
         // Several body matches may sit in one function; the candidates are
         // the functions, and a validator judges each one from its entry.
         FollowMode::Entry if arm64 => {
@@ -604,21 +618,23 @@ fn resolve_entry(
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(follow_error)?;
             functions.dedup();
-            select_match(haystack, entry, &functions, accept)?
+            pic_entry(select_match(haystack, entry, &functions, accept)?)?
         }
-        FollowMode::Entry => {
-            let offset = select_match(haystack, entry, &matches, accept)?;
-            find_entry_pushes(haystack, offset, u32::from(code.arch.bits()))
-                .map_err(follow_error)?
-        }
-    };
-
-    let target_offset = match (entry.pic_entry, code.arch) {
-        (false, _) => target_offset,
-        (true, CodeArch::X86) => {
-            find_pic_entry(haystack, target_offset).ok_or(ResolveError::PicEntryNotFound)?
-        }
-        (true, _) => return Err(ResolveError::PicEntryNotFound),
+        _ => match matches.as_slice() {
+            [offset] => follow(*offset)?,
+            // The validator judges functions, so each match is followed to
+            // its function before one is chosen.
+            many => {
+                let mut functions = many
+                    .iter()
+                    .filter_map(|&offset| follow(offset).ok())
+                    .collect::<Vec<_>>();
+                functions.sort_unstable();
+                functions.dedup();
+                select_match(haystack, entry, &functions, accept)
+                    .map_err(|_| ResolveError::Ambiguous(match_count))?
+            }
+        },
     };
 
     Ok(ResolveResult {
@@ -818,6 +834,37 @@ mod tests {
         steamrt_variant: false,
         module: "steamclient",
     };
+
+    static RELATIVE_CALLS: PatternDef = PatternDef {
+        name: "Test::RelativeCalls",
+        pattern: "E8 ? ? ? ? 88 45",
+        follow: FollowMode::Relative,
+        prologue: None,
+        callee_pattern: None,
+        pic_entry: false,
+        steamrt_variant: false,
+        module: "steamclient",
+    };
+
+    #[test]
+    fn candidate_check_judges_followed_functions() {
+        // Call sites at 0 and 10 reach functions at 30 and 40.
+        let mut haystack = [0x90u8; 48];
+        haystack[..7].copy_from_slice(&[0xE8, 25, 0, 0, 0, 0x88, 0x45]);
+        haystack[10..17].copy_from_slice(&[0xE8, 25, 0, 0, 0, 0x88, 0x45]);
+        let entries = [PatternRef::from(&RELATIVE_CALLS)];
+        let code = CodeView::raw(&haystack, CodeArch::X86_64);
+
+        let accept_second = |_: &[u8], _: &str, offset: usize| offset == 40;
+        let result = resolve_entry_group_with(&code, &entries, Some(&accept_second)).unwrap();
+        assert_eq!((result.target_offset, result.match_count), (40, 2));
+
+        let reject_all = |_: &[u8], _: &str, _: usize| false;
+        assert!(matches!(
+            resolve_entry_group_with(&code, &entries, Some(&reject_all)),
+            Err(ResolveError::Ambiguous(2))
+        ));
+    }
 
     #[test]
     fn candidate_check_settles_ambiguous_matches() {
