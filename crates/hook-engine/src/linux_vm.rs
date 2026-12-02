@@ -106,6 +106,10 @@ pub(crate) unsafe fn invalidate_icache(address: u64, len: u64) {
     let dline = 4u64 << ((ctr >> 16) & 0xF);
     let iline = 4u64 << (ctr & 0xF);
     let end = address + len;
+    // Order the stores, which may go through another mapping of the same
+    // memory, before the cleans.
+    // SAFETY: barrier only.
+    unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
     let mut line = address & !(dline - 1);
     while line < end {
         // SAFETY: cache maintenance by VA on a mapped line.
