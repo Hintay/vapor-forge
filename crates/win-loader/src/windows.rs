@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use vapor_forge_diagnostics::log_early;
-use vapor_forge_hooks::{ensure_runtime_initialized, install_hook_batch, HookBatch};
+use vapor_forge_hooks::{
+    ensure_runtime_initialized, install_hook_batch, restore_trampoline_pages_rx, HookBatch,
+};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, TRUE, UNICODE_STRING};
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetModuleHandleA, GetModuleHandleW,
@@ -222,5 +224,8 @@ fn run_pending() {
             wait_until_initialized(batch);
             install_hook_batch(batch);
         }
+        // Trampolines stay executable but stop being writable; the next
+        // detour reopens them before it is built.
+        restore_trampoline_pages_rx();
     }
 }
