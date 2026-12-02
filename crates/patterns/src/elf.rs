@@ -304,7 +304,7 @@ pub struct RelativeRelocations<'a> {
 impl<'a> RelativeRelocations<'a> {
     /// A table of 24-byte `Elf64_Rela` records whose `RELATIVE` type is
     /// `kind`.
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "runtime-semantic", feature = "tools")))]
     pub(crate) fn from_table(table: &'a [u8], kind: u32) -> Self {
         Self { table, kind }
     }
