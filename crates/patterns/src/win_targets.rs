@@ -3,8 +3,7 @@
 //! scope names Steam's functions load at entry, and calls between targets.
 //! Every candidate is then checked against the facts the hooks rely on.
 
-use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
@@ -12,12 +11,9 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKi
 use crate::appinfo_cache::{self, AppInfoLookup};
 use crate::arg_flow::{self, Abi, Value};
 use crate::cnet_packet::{self, PacketApi, PacketFields};
-use crate::code_search::functions_containing;
 use crate::depot_key_loader::KeyBufferCalls;
-use crate::msvc_vtable::{
-    implementation_vtable, interface_layout, rtti_vtables, CodeReferences, FunctionIndex,
-    InterfaceLayout, PeImage, RttiVtable,
-};
+use crate::image::{Image, Interface};
+use crate::msvc_vtable::{PeImage, RttiVtable};
 use crate::registry::PatternRegistry;
 use crate::scan::{self, PatternRef};
 use crate::work_item_site::{self, WorkItemSite};
@@ -113,19 +109,6 @@ impl Text<'_> {
             .into_iter()
             .take_while(|instruction| !instruction.is_invalid())
             .collect()
-    }
-
-    /// Follow a `jmp rel32` thunk to its target.
-    fn through_thunk(&self, rva: u32) -> u32 {
-        match self.decode(rva, 16).first() {
-            Some(first)
-                if first.mnemonic() == Mnemonic::Jmp
-                    && first.op0_kind() == OpKind::NearBranch64 =>
-            {
-                first.near_branch_target() as u32
-            }
-            _ => rva,
-        }
     }
 }
 
@@ -341,39 +324,33 @@ pub struct CurrentApp {
 /// RVAs. Each still has to pass the target's check before it is used.
 pub type Overrides = BTreeMap<String, u32>;
 
-/// What the locators read from one image: `.text`, the `.pdata` function
-/// index and the RTTI vtables, built once. Code references and interface
-/// layouts are built on first use; all of it is freed with the analysis.
+/// What the locators read from one image, through the shared image layer:
+/// `.text`, the `.pdata` function table, RTTI vtables, code references and
+/// interface layouts, each built on first use and freed with the analysis.
 pub struct Analysis<'a> {
-    image: &'a PeImage<'a>,
+    pe: &'a PeImage<'a>,
+    image: Image<'a>,
     text: Text<'a>,
-    functions: FunctionIndex,
-    vtables: Vec<RttiVtable>,
-    references: OnceCell<CodeReferences>,
-    layouts: RefCell<HashMap<String, Option<Rc<InterfaceLayout>>>>,
 }
 
 impl<'a> Analysis<'a> {
-    pub fn new(image: &'a PeImage<'a>) -> Result<Self, String> {
-        let text = image.section(".text").copied().ok_or("no .text section")?;
+    pub fn new(pe: &'a PeImage<'a>) -> Result<Self, String> {
+        let image = Image::pe(pe.clone())?;
+        let code = image.code();
         let text = Text {
-            base: text.rva,
-            bytes: image
-                .slice(text.rva, text.virtual_size as usize)
-                .ok_or(".text is not readable")?,
+            base: code.address as u32,
+            bytes: code.bytes,
         };
-        Ok(Self {
-            image,
-            text,
-            functions: image.function_index(),
-            vtables: rtti_vtables(image),
-            references: OnceCell::new(),
-            layouts: RefCell::default(),
-        })
+        Ok(Self { pe, image, text })
+    }
+
+    /// The image layer the analysis reads through.
+    pub fn image(&self) -> &Image<'a> {
+        &self.image
     }
 
     pub fn vtables(&self) -> &[RttiVtable] {
-        &self.vtables
+        self.image.msvc_vtables()
     }
 
     /// Check that each named RVA is the target it names, by the same
@@ -427,8 +404,9 @@ impl<'a> Analysis<'a> {
     /// specific a check is: each should accept exactly one function.
     pub fn accepted_functions(&self, name: &str) -> Result<Vec<u32>, String> {
         let mut accepted = Vec::new();
-        for function in self.functions.begins() {
-            if self.functions.function_containing(self.image, function) != Some(function) {
+        for function in self.image.function_entries() {
+            let function = function as u32;
+            if self.function_containing(function) != Some(function) {
                 continue;
             }
             match self.check(name, function) {
@@ -684,33 +662,47 @@ impl Analysis<'_> {
         Ok((function, decoded))
     }
 
-    fn references(&self) -> &CodeReferences {
-        self.references.get_or_init(|| self.image.code_references())
-    }
-
     /// Direct call sites of `target` in `.text`.
     fn call_sites(&self, target: u32) -> impl ExactSizeIterator<Item = u32> + '_ {
-        self.references().call_sites(target)
+        self.image
+            .call_sites(u64::from(target))
+            .map(|site| site as u32)
+    }
+
+    /// RIP-relative `lea` sites in `.text` loading a string reading `text`.
+    fn load_sites(&self, text: &str) -> Vec<u32> {
+        self.image
+            .load_sites(&self.image.strings(text))
+            .into_iter()
+            .map(|site| site as u32)
+            .collect()
     }
 
     /// Functions whose code loads one of `targets` with a RIP-relative `lea`.
     fn functions_referencing(&self, targets: &[u32]) -> Vec<u32> {
-        functions_containing(self.references().lea_sites(targets), |reference| {
-            self.functions.function_containing(self.image, reference)
-        })
+        let targets: Vec<u64> = targets.iter().map(|&target| u64::from(target)).collect();
+        self.image
+            .functions_referencing(&targets)
+            .into_iter()
+            .map(|function| function as u32)
+            .collect()
+    }
+
+    /// Entry of the function whose `.pdata` covers `rva`.
+    fn function_containing(&self, rva: u32) -> Option<u32> {
+        self.image
+            .function_containing(u64::from(rva))
+            .map(|function| function as u32)
+    }
+
+    /// The function a vtable slot runs, through a leading `jmp`.
+    fn through_thunk(&self, rva: u32) -> u32 {
+        self.image.thunk_target(u64::from(rva)) as u32
     }
 
     /// The slot layout of `interface`, named from its IPC proxy.
-    fn layout(&self, interface: &str) -> Result<Rc<InterfaceLayout>, String> {
-        let cached = self.layouts.borrow().get(interface).cloned();
-        let layout = cached.unwrap_or_else(|| {
-            let layout = interface_layout(self.image, &self.vtables, interface).map(Rc::new);
-            self.layouts
-                .borrow_mut()
-                .insert(interface.to_owned(), layout.clone());
-            layout
-        });
-        layout.ok_or_else(|| format!("{interface} proxy vtable not found"))
+    fn layout(&self, interface: &str) -> Result<Rc<Interface>, String> {
+        self.image.interface(interface)
     }
 }
 
@@ -807,18 +799,8 @@ impl Analysis<'_> {
         interface: &str,
         method: &str,
     ) -> Result<(u32, u32), String> {
-        let layout = self.layout(interface)?;
-        let slot = single(
-            layout.slots_of(method),
-            &format!("{interface}::{method} slots"),
-        )?;
-        let vtable = implementation_vtable(self.image, &self.vtables, class, interface)
-            .ok_or_else(|| format!("{class} vtable for {interface} not found"))?;
-        let entry = *vtable
-            .slots
-            .get(slot)
-            .ok_or_else(|| format!("{class} vtable has no slot {slot}"))?;
-        Ok((self.text.through_thunk(entry), vtable.subobject_offset))
+        let (function, subobject) = self.image.implementation(class, interface, method)?;
+        Ok((function as u32, subobject as u32))
     }
 
     /// `CUser::GetAppOwnershipInfo` moves `this` back to the `CUser` object and
@@ -868,10 +850,10 @@ impl Analysis<'_> {
 
     /// The one function that loads `scope` once, near its entry.
     fn self_named(&self, scope: &str) -> Result<u32, String> {
-        let references = self.references().lea_sites(&self.image.string_rvas(scope));
+        let references = self.load_sites(scope);
         let mut by_function: Vec<(u32, Vec<u32>)> = Vec::new();
         for reference in references {
-            let Some(function) = self.functions.function_containing(self.image, reference) else {
+            let Some(function) = self.function_containing(reference) else {
                 continue;
             };
             match by_function.iter_mut().find(|(entry, _)| *entry == function) {
@@ -915,7 +897,14 @@ impl Analysis<'_> {
 
     /// Functions whose code loads `literal`.
     fn functions_loading(&self, literal: &str) -> Vec<u32> {
-        self.functions_referencing(&self.image.string_rvas(literal))
+        self.functions_referencing(
+            &self
+                .image
+                .strings(literal)
+                .into_iter()
+                .map(|address| address as u32)
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// `CNetPacket::Init` asserts its data pointer; of the functions carrying
@@ -959,7 +948,7 @@ impl Analysis<'_> {
     /// `CUser::RunFrame` names itself and is a virtual of `CUser`.
     fn user_run_frame(&self) -> Result<u32, String> {
         let function = self.self_named(USER_RUN_FRAME_SCOPE)?;
-        let in_cuser = self.vtables.iter().any(|vtable| {
+        let in_cuser = self.vtables().iter().any(|vtable| {
             vtable.type_name == ".?AVCUser@@"
                 && vtable.subobject_offset == 0
                 && vtable.slots.contains(&function)
@@ -1022,7 +1011,7 @@ impl Analysis<'_> {
     fn remove_site_licenses(&self, mark: u32) -> Result<u32, String> {
         let mut found: Vec<u32> = Vec::new();
         for site in self.call_sites(mark) {
-            let Some(function) = self.functions.function_containing(self.image, site) else {
+            let Some(function) = self.function_containing(site) else {
                 continue;
             };
             if found.contains(&function) {
@@ -1214,14 +1203,16 @@ impl Analysis<'_> {
         let mut functions = Vec::new();
         for (class, interface) in [("CUser", "IClientUser"), ("CUserStats", "IClientUserStats")] {
             let layout = self.layout(interface)?;
-            let vtable = implementation_vtable(self.image, &self.vtables, class, interface)
+            let vtable = self
+                .image
+                .subobject_vtable(class, interface)
                 .ok_or_else(|| format!("{class} vtable for {interface} not found"))?;
             functions.extend(
                 layout
                     .methods
                     .iter()
                     .filter_map(|method| vtable.slots.get(method.slot))
-                    .map(|&entry| self.text.through_thunk(entry)),
+                    .map(|&entry| self.through_thunk(entry as u32)),
             );
         }
         let site = |function: u32| {
@@ -1291,7 +1282,8 @@ impl Analysis<'_> {
     }
 
     fn proxy_vtable(&self, interface: &str) -> Result<u32, String> {
-        self.layout(interface).map(|layout| layout.proxy_vtable_rva)
+        self.layout(interface)
+            .map(|layout| layout.proxy_vtable as u32)
     }
 
     fn proxy_methods(&self) -> Vec<(&'static str, Vec<(String, usize)>)> {
@@ -1338,7 +1330,7 @@ impl Analysis<'_> {
         let callers = |constructor: u32| {
             let mut callers: Vec<u32> = self
                 .call_sites(constructor)
-                .filter_map(|site| self.functions.function_containing(self.image, site))
+                .filter_map(|site| self.function_containing(site))
                 .collect();
             callers.sort_unstable();
             callers.dedup();
@@ -1359,7 +1351,12 @@ impl Analysis<'_> {
     /// The destructor asserts the owner's refcount is zero, in
     /// userinterface.cpp.
     fn user_interface_destructor(&self) -> Result<u32, String> {
-        let source: Vec<u32> = self.image.string_rvas_ending(USER_INTERFACE_SOURCE);
+        let source: Vec<u32> = self
+            .image
+            .strings_ending(USER_INTERFACE_SOURCE)
+            .into_iter()
+            .map(|address| address as u32)
+            .collect();
         let in_source = self.functions_referencing(&source);
         let mut matches: Vec<u32> = self
             .functions_loading(REFCOUNT_ASSERT)
@@ -1399,7 +1396,7 @@ impl Analysis<'_> {
         let engine_member = member.wrapping_add(u64::from(subobject));
         let mut matches: Vec<u32> = self
             .call_sites(lookup)
-            .filter_map(|site| self.functions.function_containing(self.image, site))
+            .filter_map(|site| self.function_containing(site))
             .filter(|&function| function != without_posting)
             .filter(|&function| {
                 let body = self.body(function, 0x800);
@@ -1434,7 +1431,7 @@ impl Analysis<'_> {
         let layout = self.layout(interface)?;
         let wrappers = layout.methods.iter().filter(|entry| entry.name == method);
         single(wrappers, &format!("{interface}::{method} proxy slots"))
-            .map(|entry| entry.wrapper_rva)
+            .map(|entry| entry.wrapper as u32)
     }
 
     /// `GetUint64(store, key, default)` / `SetUint64(store, key, value)`: the
@@ -1453,14 +1450,14 @@ impl Analysis<'_> {
         }
         let trace = self
             .text
-            .trace(entry.wrapper_rva)
+            .trace(entry.wrapper as u32)
             .ok_or_else(|| format!("IClientConfigStore::{method} is outside .text"))?;
         if !(1..=3).all(|argument| trace.arguments_read.contains(&argument)) {
             return Err(format!(
                 "IClientConfigStore::{method} does not take store, key and value"
             ));
         }
-        Ok(entry.wrapper_rva)
+        Ok(entry.wrapper as u32)
     }
 
     /// The proxy wrapper of `interface::method`, required to read `arguments`.
@@ -1627,7 +1624,7 @@ impl Analysis<'_> {
     /// the ownership flags and the purchase time at the offsets the hooks use.
     fn steam_app_layout(&self) -> Result<(), String> {
         let vtable = self
-            .vtables
+            .vtables()
             .iter()
             .find(|vtable| vtable.type_name == STEAM_APP_TYPE && vtable.subobject_offset == 0)
             .ok_or("CSteamApp vtable not found")?;
@@ -1669,14 +1666,14 @@ impl Analysis<'_> {
     /// other primary virtuals never call `GetAppByID` directly.
     fn app_controller_run_frame(&self, get_app_by_id: u32) -> Result<u32, String> {
         let vtable = self
-            .vtables
+            .vtables()
             .iter()
             .find(|vtable| vtable.type_name == APP_CONTROLLER_TYPE && vtable.subobject_offset == 0)
             .ok_or("CSteamUIAppController vtable not found")?;
         let mut matches: Vec<u32> = vtable
             .slots
             .iter()
-            .map(|&slot| self.text.through_thunk(slot))
+            .map(|&slot| self.through_thunk(slot))
             .filter(|&function| {
                 self.body(function, 0x2000).iter().any(|instruction| {
                     near_call_target(instruction) == Some(u64::from(get_app_by_id))
@@ -1693,9 +1690,9 @@ impl Analysis<'_> {
     /// incremented size.
     fn repeated_field_u32(&self) -> Result<RepeatedFieldU32, String> {
         let mut matches: Vec<RepeatedFieldU32> = self
-            .functions
-            .begins()
-            .filter_map(|function| self.repeated_field_add_shape(function))
+            .image
+            .function_entries()
+            .filter_map(|function| self.repeated_field_add_shape(function as u32))
             .collect();
         matches.dedup_by_key(|found| found.add);
         single(matches, "RepeatedField<uint32>::Add candidates")
@@ -1777,7 +1774,7 @@ impl Analysis<'_> {
 
 impl Analysis<'_> {
     fn primary_vtable(&self, type_name: &str) -> Result<&RttiVtable, String> {
-        self.vtables
+        self.vtables()
             .iter()
             .find(|vtable| vtable.type_name == type_name && vtable.subobject_offset == 0)
             .ok_or_else(|| format!("{type_name} vtable not found"))
@@ -1787,7 +1784,7 @@ impl Analysis<'_> {
         self.body(function, BODY_WINDOW).iter().any(|instruction| {
             instruction.mnemonic() == Mnemonic::Lea
                 && instruction.is_ip_rel_memory_operand()
-                && self.vtables.iter().any(|vtable| {
+                && self.vtables().iter().any(|vtable| {
                     vtable.type_name == type_name
                         && u64::from(vtable.vtable_rva) == instruction.ip_rel_memory_address()
                 })
@@ -1801,13 +1798,11 @@ impl Analysis<'_> {
     fn html_window(&self) -> Result<HtmlWindow, String> {
         let window = self.primary_vtable(HTML_WINDOW_TYPE)?;
         let reference = single(
-            self.references()
-                .lea_sites(&self.image.string_rvas(STRING_JS_METHOD)),
+            self.load_sites(STRING_JS_METHOD),
             &format!("{STRING_JS_METHOD} registrations"),
         )?;
         let site = self
-            .functions
-            .function_containing(self.image, reference)
+            .function_containing(reference)
             .ok_or("the registration is outside a function")?;
         let body = self.body(site, 0x400);
         let at = body
@@ -1833,7 +1828,7 @@ impl Analysis<'_> {
             {
                 let target = instruction.ip_rel_memory_address();
                 if let Some(vtable) = self
-                    .vtables
+                    .vtables()
                     .iter()
                     .find(|vtable| u64::from(vtable.vtable_rva) == target)
                 {
@@ -1877,13 +1872,13 @@ impl Analysis<'_> {
         let register_js_method = window
             .slots
             .get(slot)
-            .map(|&entry| self.text.through_thunk(entry))
+            .map(|&entry| self.through_thunk(entry))
             .ok_or_else(|| format!("CHTMLWindow has no slot {slot}"))?;
 
         let execute = window
             .slots
             .iter()
-            .map(|&entry| self.text.through_thunk(entry))
+            .map(|&entry| self.through_thunk(entry))
             .filter(|&function| self.loads_vtable_of(function, EXECUTE_JAVASCRIPT_MESSAGE_TYPE));
         let execute_javascript = single(execute, "CHTMLWindow::ExecuteJavaScript candidates")?;
 
@@ -1940,7 +1935,7 @@ impl Analysis<'_> {
         let mut allocs: Vec<usize> = Vec::new();
         let mut releases: Vec<usize> = Vec::new();
         for site in self.call_sites(init) {
-            let Some(function) = self.functions.function_containing(self.image, site) else {
+            let Some(function) = self.function_containing(site) else {
                 continue;
             };
             let (Some(start), Some(at)) = (self.text.offset(function), self.text.offset(site))
@@ -2026,7 +2021,7 @@ impl Analysis<'_> {
         {
             return Err("the post does not enqueue through AddWorkItem".to_owned());
         }
-        let in_data = self.image.section(".data").is_some_and(|data| {
+        let in_data = self.pe.section(".data").is_some_and(|data| {
             (data.rva as usize..(data.rva + data.virtual_size) as usize)
                 .contains(&decoded.pool_slot)
         });
@@ -2253,7 +2248,7 @@ impl Analysis<'_> {
         let mut builders = constructors.clone();
         for &constructor in &constructors {
             for site in self.call_sites(constructor) {
-                if let Some(wrapper) = self.functions.function_containing(self.image, site) {
+                if let Some(wrapper) = self.function_containing(site) {
                     if self.body(wrapper, 0x20).len() < 12 {
                         builders.push(wrapper);
                     }
@@ -2265,7 +2260,7 @@ impl Analysis<'_> {
         let mut sites: Vec<u32> = builders
             .iter()
             .flat_map(|&builder| self.call_sites(builder))
-            .filter_map(|site| self.functions.function_containing(self.image, site))
+            .filter_map(|site| self.function_containing(site))
             .collect();
         sites.sort_unstable();
         sites.dedup();
@@ -2544,12 +2539,12 @@ impl Analysis<'_> {
         let second = self.functions_loading(IPC_DISPATCH_STRINGS[1]);
         functions.retain(|function| second.contains(function));
         let function = single(functions, "IPC dispatch candidates")?;
-        let virtual_of_server = self.vtables.iter().any(|vtable| {
+        let virtual_of_server = self.vtables().iter().any(|vtable| {
             vtable.type_name == IPC_SERVER_TYPE
                 && vtable
                     .slots
                     .iter()
-                    .any(|&slot| self.text.through_thunk(slot) == function)
+                    .any(|&slot| self.through_thunk(slot) == function)
         });
         if !virtual_of_server {
             return Err("the IPC dispatch is not a CIPCServer virtual".to_owned());

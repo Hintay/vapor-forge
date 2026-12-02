@@ -108,6 +108,16 @@ impl<'a> FunctionStarts<'a> {
         }
     }
 
+    /// Every entry, ascending.
+    pub fn starts(&self) -> Box<dyn Iterator<Item = usize> + '_> {
+        match self {
+            Self::Sorted(starts) => Box::new(starts.iter().copied()),
+            Self::EhFrame { table, .. } => {
+                Box::new((0..table.len()).filter_map(|index| self.offset_of(table.start(index))))
+            }
+        }
+    }
+
     /// Offset into the code of the table address `address`.
     fn offset_of(&self, address: u64) -> Option<usize> {
         let Self::EhFrame {

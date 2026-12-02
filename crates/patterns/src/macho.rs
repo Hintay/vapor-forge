@@ -7,6 +7,8 @@ const MH_MAGIC_64: u32 = 0xFEED_FACF;
 const LC_SEGMENT_64: u32 = 0x19;
 const LC_FUNCTION_STARTS: u32 = 0x26;
 const FAT_ARCH_SIZE: usize = 20;
+const SEGMENT_COMMAND_64_SIZE: usize = 72;
+const SECTION_64_SIZE: usize = 80;
 const MACH_HEADER_64_SIZE: usize = 32;
 const MAX_FAT_ARCHES: usize = 16;
 
@@ -42,11 +44,21 @@ pub struct MachSegment {
     pub initprot: u32,
 }
 
+/// A section of a segment: its name and where its contents lie.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MachSection {
+    pub segment: String,
+    pub name: String,
+    pub addr: u64,
+    pub size: u64,
+}
+
 /// One 64-bit Mach-O image, borrowed from its file or fat slice.
 pub struct MachOImage<'a> {
     pub data: &'a [u8],
     pub cpu: MachCpu,
     pub segments: Vec<MachSegment>,
+    pub sections: Vec<MachSection>,
     function_starts: Option<(usize, usize)>,
 }
 
@@ -79,6 +91,7 @@ impl<'a> MachOImage<'a> {
             .ok_or_else(|| "Mach-O load commands extend past EOF".to_owned())?;
 
         let mut segments = Vec::new();
+        let mut sections = Vec::new();
         let mut function_starts = None;
         let mut offset = MACH_HEADER_64_SIZE;
         for _ in 0..ncmds {
@@ -91,14 +104,30 @@ impl<'a> MachOImage<'a> {
                 return Err("Mach-O load command has an invalid size".to_owned());
             }
             match cmd {
-                LC_SEGMENT_64 => segments.push(MachSegment {
-                    name: fixed_name(data.get(offset + 8..offset + 24).unwrap_or_default()),
-                    vmaddr: read_u64(data, offset + 24)?,
-                    vmsize: read_u64(data, offset + 32)?,
-                    fileoff: read_u64(data, offset + 40)?,
-                    filesize: read_u64(data, offset + 48)?,
-                    initprot: read_u32(data, offset + 60)?,
-                }),
+                LC_SEGMENT_64 => {
+                    let segment = MachSegment {
+                        name: fixed_name(data.get(offset + 8..offset + 24).unwrap_or_default()),
+                        vmaddr: read_u64(data, offset + 24)?,
+                        vmsize: read_u64(data, offset + 32)?,
+                        fileoff: read_u64(data, offset + 40)?,
+                        filesize: read_u64(data, offset + 48)?,
+                        initprot: read_u32(data, offset + 60)?,
+                    };
+                    let count = read_u32(data, offset + 64)? as usize;
+                    for index in 0..count {
+                        let header = offset + SEGMENT_COMMAND_64_SIZE + index * SECTION_64_SIZE;
+                        if header + SECTION_64_SIZE > offset + cmdsize {
+                            return Err("Mach-O section header is truncated".to_owned());
+                        }
+                        sections.push(MachSection {
+                            segment: segment.name.clone(),
+                            name: fixed_name(&data[header..header + 16]),
+                            addr: read_u64(data, header + 32)?,
+                            size: read_u64(data, header + 40)?,
+                        });
+                    }
+                    segments.push(segment);
+                }
                 LC_FUNCTION_STARTS => {
                     function_starts = Some((
                         read_u32(data, offset + 8)? as usize,
@@ -113,12 +142,19 @@ impl<'a> MachOImage<'a> {
             data,
             cpu,
             segments,
+            sections,
             function_starts,
         })
     }
 
     pub fn segment(&self, name: &str) -> Option<&MachSegment> {
         self.segments.iter().find(|segment| segment.name == name)
+    }
+
+    pub fn section(&self, segment: &str, name: &str) -> Option<&MachSection> {
+        self.sections
+            .iter()
+            .find(|section| section.segment == segment && section.name == name)
     }
 
     /// File bytes of a segment.

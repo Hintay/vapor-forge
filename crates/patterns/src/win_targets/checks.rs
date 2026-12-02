@@ -70,7 +70,7 @@ impl Analysis<'_> {
 
     /// `function` is a function entry, as every target is.
     pub(super) fn check_entry(&self, function: u32) -> Result<(), String> {
-        if self.functions.function_containing(self.image, function) == Some(function) {
+        if self.function_containing(function) == Some(function) {
             Ok(())
         } else {
             Err(format!("0x{function:x} is not a function entry"))
@@ -303,9 +303,9 @@ impl Analysis<'_> {
     /// Instructions of `function`, within its `.pdata` extent and `window`.
     pub(super) fn code(&self, function: u32, window: usize) -> Vec<Instruction> {
         let end = self
-            .functions
-            .extent(self.image, function)
-            .unwrap_or(function);
+            .image
+            .function_end(u64::from(function))
+            .map_or(function, |end| end as u32);
         let length = (end.saturating_sub(function) as usize).min(window);
         self.text.decode(function, length)
     }
@@ -357,13 +357,13 @@ impl Analysis<'_> {
 
     /// Whether `function` is a slot of the primary vtable of `type_name`.
     fn is_virtual_of(&self, type_name: &str, function: u32) -> bool {
-        self.vtables.iter().any(|vtable| {
+        self.vtables().iter().any(|vtable| {
             vtable.type_name == type_name
                 && vtable.subobject_offset == 0
                 && vtable
                     .slots
                     .iter()
-                    .any(|&slot| self.text.through_thunk(slot) == function)
+                    .any(|&slot| self.through_thunk(slot) == function)
         })
     }
 

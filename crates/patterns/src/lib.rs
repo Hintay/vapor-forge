@@ -28,6 +28,8 @@ pub mod env_writer;
 pub mod function_starts;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod http;
+#[cfg(any(feature = "runtime-semantic", feature = "tools"))]
+pub mod image;
 pub mod macho;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod msvc_vtable;

@@ -17,6 +17,11 @@ path = "src/bin/vapor-forge-pattern-scan.rs"
 required-features = ["tools"]
 
 [[bin]]
+name = "vapor-forge-image-query"
+path = "src/bin/vapor-forge-image-query.rs"
+required-features = ["tools"]
+
+[[bin]]
 name = "vapor-forge-steam-cdn-fetch"
 path = "src/bin/vapor-forge-steam-cdn-fetch.rs"
 required-features = ["tools"]

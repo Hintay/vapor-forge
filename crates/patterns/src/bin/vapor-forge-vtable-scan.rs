@@ -226,7 +226,7 @@ fn print_pe(
     bytes: &[u8],
     interfaces: Option<&[String]>,
 ) -> Result<(), String> {
-    use vapor_forge_patterns::msvc_vtable::{base_class_offset, interface_layout, PeImage};
+    use vapor_forge_patterns::msvc_vtable::{base_class_offset, PeImage};
     use vapor_forge_patterns::win_targets::Analysis;
 
     let image =
@@ -406,7 +406,7 @@ fn print_pe(
             .collect(),
     };
     for name in names {
-        let Some(layout) = interface_layout(&image, vtables, &name) else {
+        let Ok(layout) = analysis.image().interface(&name) else {
             println!("  {name} not found");
             continue;
         };
@@ -423,7 +423,7 @@ fn print_pe(
         println!(
             "  {} proxy=0x{:x} slots={} named={} implementers={}",
             layout.name,
-            layout.proxy_vtable_rva,
+            layout.proxy_vtable,
             layout.slot_count,
             layout.methods.len(),
             implementers
@@ -439,7 +439,7 @@ fn print_pe(
                 .map_or_else(String::new, |rva| format!(" impl=0x{rva:x}"));
             println!(
                 "    {:3} {:36} wrapper=0x{:x} hash=0x{:08x}{function}",
-                method.slot, method.name, method.wrapper_rva, method.func_hash
+                method.slot, method.name, method.wrapper, method.func_hash
             );
         }
     }
@@ -507,7 +507,7 @@ fn print_text(reports: &[vapor_forge_patterns::vtable_scan::VtableScanReport]) {
         println!(
             "{}: {} candidates={} interfaces={}",
             report.path,
-            report.elf_class.label(),
+            report.format,
             report.candidate_count,
             report.interfaces.len()
         );
@@ -556,7 +556,7 @@ fn print_json(
             let config_store = config_store_summary(report);
             json!({
                 "path": report.path,
-                "elf_class": report.elf_class.label(),
+                "format": report.format,
                 "candidate_count": report.candidate_count,
                 "config_store_uint64_abi": config_store.map(|summary| json!({
                     "get_slot": summary.get_slot,

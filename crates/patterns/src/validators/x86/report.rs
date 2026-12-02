@@ -239,7 +239,7 @@ pub fn scan_cuser_stats_adapters(
     text_vaddr: u64,
     arch: SemanticArch,
 ) -> bool {
-    let wanted = vec!["IClientUserStats".to_owned(), "CUserStats".to_owned()];
+    let wanted = vec!["IClientUserStats".to_owned()];
     let report = match vtable_scan::scan_file(path, Some(&wanted)) {
         Ok(report) => report,
         Err(error) => {
@@ -261,11 +261,12 @@ pub fn scan_cuser_stats_adapters(
         );
         return true;
     };
-    let Some(service) = report
-        .interfaces
-        .iter()
-        .find(|interface| interface.name == "CUserStats")
-    else {
+    let service = std::fs::read(path).ok().and_then(|data| {
+        crate::image::Image::parse(&data)
+            .and_then(|image| image.primary_vtable("CUserStats"))
+            .ok()
+    });
+    let Some(service) = service else {
         println!(
             "  FAIL {:<58} required (CUserStats primary vtable was not found)",
             "CUserStats vtable adapters"
@@ -374,7 +375,7 @@ pub fn scan_cuser_stats_adapters(
 
     let mut failed = false;
     for (name, slot, validate) in specs {
-        let Some(method) = service.methods.get(slot) else {
+        let Some(&func_va) = service.slots.get(slot) else {
             println!(
                 "  FAIL {:<58} slot={} required (slot is outside CUserStats vtable)",
                 format!("CUserStats::{name} adapter"),
@@ -383,8 +384,7 @@ pub fn scan_cuser_stats_adapters(
             failed = true;
             continue;
         };
-        let Some(offset) = method
-            .func_va
+        let Some(offset) = func_va
             .checked_sub(text_vaddr)
             .map(|offset| offset as usize)
         else {
@@ -397,19 +397,19 @@ pub fn scan_cuser_stats_adapters(
                 "  OK   {:<58} slot={} va=0x{:x}",
                 format!("CUserStats::{name} adapter"),
                 slot,
-                method.func_va
+                func_va
             );
         } else {
             print_evidence_failure(
                 &format!("CUserStats::{name} adapter"),
-                method.func_va,
+                func_va,
                 evidence.as_ref(),
                 "semantic validation failed",
             );
             failed = true;
         }
     }
-    failed |= scan_current_app_resolver(code, text_vaddr, service, progress_slot, arch);
+    failed |= scan_current_app_resolver(code, text_vaddr, &service, progress_slot, arch);
     failed
 }
 
@@ -418,7 +418,7 @@ pub fn scan_cuser_stats_adapters(
 fn scan_current_app_resolver(
     code: &[u8],
     text_vaddr: u64,
-    service: &vtable_scan::Interface,
+    service: &crate::image::Vtable,
     progress_slot: usize,
     arch: SemanticArch,
 ) -> bool {
@@ -428,9 +428,9 @@ fn scan_current_app_resolver(
         SemanticArch::X86_64 => 64,
     };
     let site = service
-        .methods
+        .slots
         .get(progress_slot)
-        .and_then(|method| method.func_va.checked_sub(text_vaddr))
+        .and_then(|func_va| func_va.checked_sub(text_vaddr))
         .and_then(|offset| usize::try_from(offset).ok())
         .and_then(|offset| {
             vapor_forge_patterns::current_app::resolve(code, text_vaddr, offset, bitness)
@@ -498,20 +498,28 @@ pub fn scan_cuser_adapters(
         );
         return true;
     };
-    let class_vtables = match vtable_scan::scan_class_vtables(path, "CUser") {
-        Ok(vtables) if !vtables.is_empty() => vtables,
-        Ok(_) => {
-            println!(
-                "  FAIL {:<58} required (CUser vtables were not found)",
-                "CUser vtable adapters"
-            );
-            return true;
-        }
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
         Err(error) => {
             println!("  FAIL {:<58} required ({error})", "CUser vtable adapters");
             return true;
         }
     };
+    let class_vtables =
+        match crate::image::Image::parse(&data).map(|image| image.vtables_of("CUser")) {
+            Ok(vtables) if !vtables.is_empty() => vtables,
+            Ok(_) => {
+                println!(
+                    "  FAIL {:<58} required (CUser vtables were not found)",
+                    "CUser vtable adapters"
+                );
+                return true;
+            }
+            Err(error) => {
+                println!("  FAIL {:<58} required ({error})", "CUser vtable adapters");
+                return true;
+            }
+        };
     let specs = [
         (
             "GetAppOwnershipTicketExtendedData",
@@ -550,13 +558,10 @@ pub fn scan_cuser_adapters(
         let mut matches = class_vtables
             .iter()
             .filter(|vtable| vtable.offset_to_top < 0)
-            .filter(|vtable| vtable.methods.len() == iface_slot_count)
+            .filter(|vtable| vtable.slots.len() == iface_slot_count)
             .flat_map(|vtable| {
-                vtable.methods.iter().filter_map(|method| {
-                    if method.slot != public_slot {
-                        return None;
-                    }
-                    let offset = method.func_va.checked_sub(text_vaddr)? as usize;
+                vtable.slots.get(public_slot).and_then(|&func_va| {
+                    let offset = func_va.checked_sub(text_vaddr)? as usize;
                     let implementation = resolve_cuser_adapter_implementation(
                         code,
                         text_vaddr,
@@ -571,7 +576,7 @@ pub fn scan_cuser_adapters(
                     // has a different ABI from the implementation it calls, so
                     // an unvalidated entry is not a match for either.
                     if implementation.is_none() {
-                        eprintln!("PROBE unvalidated {name} 0x{:x}", method.func_va);
+                        eprintln!("PROBE unvalidated {name} 0x{func_va:x}");
                     }
                     let implementation = match kind {
                         CUserAdapterKind::GetSteamId | CUserAdapterKind::IsSubscribedInTicket => {
@@ -580,9 +585,9 @@ pub fn scan_cuser_adapters(
                         _ => implementation.unwrap_or(offset),
                     };
                     Some((
-                        method.func_va,
+                        func_va,
                         vtable.offset_to_top,
-                        method.slot,
+                        public_slot,
                         offset,
                         implementation,
                     ))

@@ -115,6 +115,12 @@ impl<'a> ElfImage<'a> {
     /// Targets of the 64-bit `RELATIVE` relocations: each pointer slot's
     /// vaddr mapped to the vaddr the loader stores there.
     pub fn relative_relocations(&self) -> Result<std::collections::HashMap<u64, u64>, String> {
+        Ok(self.relative_relocation_table()?.iter().collect())
+    }
+
+    /// The `DT_RELA` table, read in place, filtered to its `RELATIVE`
+    /// entries. An image without one has an empty table.
+    pub fn relative_relocation_table(&self) -> Result<RelativeRelocations<'a>, String> {
         if self.class != ElfClass::Elf64 {
             return Err("RELATIVE relocations are read from 64-bit images only".to_owned());
         }
@@ -132,27 +138,29 @@ impl<'a> ElfImage<'a> {
                 _ => {}
             }
         }
-        let (Some(rela), Some(rela_size)) = (rela, rela_size) else {
-            return Ok(std::collections::HashMap::new());
-        };
-        let start = self
-            .va_to_offset(rela)
-            .ok_or_else(|| "DT_RELA is outside the file".to_owned())?;
         let kind = if self.machine == EM_AARCH64 {
             R_AARCH64_RELATIVE
         } else {
             R_X86_64_RELATIVE
         };
-        let mut targets = std::collections::HashMap::new();
-        for record in (start..start + rela_size as usize).step_by(24) {
-            let slot = read_u64(self.data, record)?;
-            let info = read_u64(self.data, record + 8)?;
-            let addend = read_u64(self.data, record + 16)?;
-            if info as u32 == kind {
-                targets.insert(slot, addend);
-            }
-        }
-        Ok(targets)
+        let (Some(rela), Some(rela_size)) = (rela, rela_size) else {
+            return Ok(RelativeRelocations { table: &[], kind });
+        };
+        let start = self
+            .va_to_offset(rela)
+            .ok_or_else(|| "DT_RELA is outside the file".to_owned())?;
+        let table = usize::try_from(rela_size)
+            .ok()
+            .and_then(|size| self.data.get(start..start.checked_add(size)?))
+            .ok_or_else(|| "DT_RELA extends past EOF".to_owned())?;
+        Ok(RelativeRelocations { table, kind })
+    }
+
+    /// File bytes of a load segment.
+    pub fn load_bytes(&self, load: &LoadSegment) -> Option<&'a [u8]> {
+        let start = usize::try_from(load.offset).ok()?;
+        let end = start.checked_add(usize::try_from(load.filesz).ok()?)?;
+        self.data.get(start..end)
     }
 
     /// Virtual address of `.eh_frame_hdr`, from `PT_GNU_EH_FRAME`.
@@ -166,11 +174,9 @@ impl<'a> ElfImage<'a> {
             .loads
             .iter()
             .filter_map(|load| {
-                let start = usize::try_from(load.offset).ok()?;
-                let end = start.checked_add(usize::try_from(load.filesz).ok()?)?;
                 Some(crate::elf_module::ModuleSegment {
                     vaddr: load.vaddr,
-                    bytes: self.data.get(start..end)?,
+                    bytes: self.load_bytes(load)?,
                     executable: load.is_executable(),
                     writable: load.is_writable(),
                 })
@@ -284,6 +290,30 @@ impl<'a> ElfImage<'a> {
             file_offset: load.offset,
             vaddr: load.vaddr,
             elf_class: self.class,
+        })
+    }
+}
+
+/// The `RELATIVE` entries of an ELF64 `DT_RELA` table, read in place.
+#[derive(Clone, Copy, Debug)]
+pub struct RelativeRelocations<'a> {
+    table: &'a [u8],
+    kind: u32,
+}
+
+impl<'a> RelativeRelocations<'a> {
+    /// A table of 24-byte `Elf64_Rela` records whose `RELATIVE` type is
+    /// `kind`.
+    #[cfg(test)]
+    pub(crate) fn from_table(table: &'a [u8], kind: u32) -> Self {
+        Self { table, kind }
+    }
+
+    /// `(slot, target)` vaddr pairs in table order.
+    pub fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.table.chunks_exact(24).filter_map(|record| {
+            let word = |at: usize| u64::from_le_bytes(record[at..at + 8].try_into().unwrap());
+            (word(8) as u32 == self.kind).then(|| (word(0), word(16)))
         })
     }
 }
