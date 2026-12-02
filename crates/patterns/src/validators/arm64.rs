@@ -1213,24 +1213,28 @@ fn set_api_call_result_evidence(code: &[u8], offset: usize) -> Option<Evidence> 
 /// the engine lock and stores the engine in it. macOS hooks the engine method
 /// `(engine, handler)` because its callers inline the global wrapper; Linux
 /// hooks the one-argument wrapper `(handler)`, which inlines the method and
-/// uses the global engine.
+/// uses the global engine. Each platform accepts only the shape it hooks, told
+/// apart by the image header the code starts with.
 fn validate_register_internal_callback(code: &[u8], offset: usize) -> Option<&'static str> {
-    let method = register_internal_callback_shape(code, offset, InternalCallbackShape::Method);
-    if method.as_ref().is_some_and(Evidence::is_complete) {
-        return Some("two-argument");
-    }
-    evidence_result(
-        register_internal_callback_shape(code, offset, InternalCallbackShape::Wrapper),
-        "one-argument",
-    )
+    let label = match internal_callback_shape(code)? {
+        InternalCallbackShape::Method => "two-argument",
+        InternalCallbackShape::Wrapper => "one-argument",
+    };
+    evidence_result(register_internal_callback_evidence(code, offset), label)
 }
 
 fn register_internal_callback_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let method = register_internal_callback_shape(code, offset, InternalCallbackShape::Method);
-    if method.as_ref().is_some_and(Evidence::is_complete) {
-        return method;
+    register_internal_callback_shape(code, offset, internal_callback_shape(code)?)
+}
+
+/// The shape hooked in the image `code` starts with: the method in Mach-O
+/// images, the wrapper in ELF images.
+fn internal_callback_shape(code: &[u8]) -> Option<InternalCallbackShape> {
+    match code.get(..4)? {
+        [0xCF, 0xFA, 0xED, 0xFE] => Some(InternalCallbackShape::Method),
+        b"\x7fELF" => Some(InternalCallbackShape::Wrapper),
+        _ => None,
     }
-    register_internal_callback_shape(code, offset, InternalCallbackShape::Wrapper)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
