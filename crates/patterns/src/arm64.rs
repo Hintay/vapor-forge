@@ -224,15 +224,29 @@ pub enum Insn {
         size: u8,
         simd: bool,
     },
+    /// LDP, LDNP or LDPSW of general registers. `offset` is the scaled
+    /// immediate; with `writeback`, `rn` moves by it.
     LoadPair {
         rt: u8,
         rt2: u8,
         rn: u8,
+        offset: i64,
         writeback: bool,
     },
+    /// STP or STNP of general registers. `offset` is the scaled immediate;
+    /// with `writeback`, `rn` moves by it.
     StorePair {
         rt: u8,
         rt2: u8,
+        rn: u8,
+        offset: i64,
+        size: u8,
+        writeback: bool,
+    },
+    /// LDP, STP, LDNP or STNP of SIMD and floating-point registers, which
+    /// leaves every general register but a written-back base unchanged.
+    SimdPair {
+        load: bool,
         rn: u8,
         offset: i64,
         size: u8,
@@ -285,7 +299,7 @@ pub enum Insn {
 impl Insn {
     /// Registers the instruction may overwrite. Unknown instructions are
     /// assumed to write bits 4:0, which only ever loses provenance.
-    pub fn written(self) -> [Option<u8>; 2] {
+    pub fn written(self) -> [Option<u8>; 3] {
         match self {
             Self::MovImm { rd, .. }
             | Self::Movk { rd, .. }
@@ -297,25 +311,22 @@ impl Insn {
             | Self::AndImm { rd, .. }
             | Self::OrrImm { rd, .. }
             | Self::Rev { rd, .. }
-            | Self::Adrp { rd, .. } => [Some(rd), None],
+            | Self::Adrp { rd, .. } => [Some(rd), None, None],
             Self::Load {
                 rt, rn: _, simd, ..
-            } => [(!simd).then_some(rt), None],
-            Self::LoadIndexed { rt, .. } => [Some(rt), None],
+            } => [(!simd).then_some(rt), None, None],
+            Self::LoadIndexed { rt, .. } => [Some(rt), None, None],
             Self::LoadPair {
                 rt,
                 rt2,
                 rn,
                 writeback,
-            } => {
-                if writeback {
-                    [Some(rn), Some(rt)]
-                } else {
-                    [Some(rt), Some(rt2)]
-                }
+                ..
+            } => [Some(rt), Some(rt2), writeback.then_some(rn)],
+            Self::StorePair { rn, writeback, .. } | Self::SimdPair { rn, writeback, .. } => {
+                [writeback.then_some(rn), None, None]
             }
-            Self::StorePair { rn, writeback, .. } => [writeback.then_some(rn), None],
-            Self::Lsr { rd, .. } | Self::Lsl { rd, .. } => [Some(rd), None],
+            Self::Lsr { rd, .. } | Self::Lsl { rd, .. } => [Some(rd), None, None],
             Self::CmpImm { .. }
             | Self::CmpReg { .. }
             | Self::TstImm { .. }
@@ -330,15 +341,12 @@ impl Insn {
             | Self::Ret
             | Self::Cbz { .. }
             | Self::Tbz { .. }
-            | Self::BCond { .. } => [None, None],
+            | Self::BCond { .. } => [None, None, None],
             Self::Other(word) => {
                 let branch_or_system = word & 0x1C00_0000 == 0x1400_0000;
                 let store = word & 0x0A00_0000 == 0x0800_0000 && word & 0x0040_0000 == 0;
-                if branch_or_system || store {
-                    [None, None]
-                } else {
-                    [Some((word & 0x1F) as u8), None]
-                }
+                let rt = (!branch_or_system && !store).then_some((word & 0x1F) as u8);
+                [rt, writeback_imm9(word).map(|_| reg(word, 5)), None]
             }
         }
     }
@@ -355,6 +363,22 @@ fn reg(word: u32, shift: u32) -> u8 {
 fn sext(value: u64, bits: u32) -> i64 {
     let shift = 64 - bits;
     ((value << shift) as i64) >> shift
+}
+
+/// The immediate of a single-register load or store with a pre- or
+/// post-indexed base, by which the base moves.
+fn writeback_imm9(word: u32) -> Option<i64> {
+    (word & 0x3B20_0400 == 0x3800_0400).then(|| sext(u64::from((word >> 12) & 0x1FF), 9))
+}
+
+/// Whether a pre-indexed access lands at the moved base rather than the old
+/// one. Bits 24:23 of a register pair and bit 11 of a single register.
+fn pre_indexed(word: u32) -> bool {
+    if word & 0x3A00_0000 == 0x2800_0000 {
+        (word >> 23) & 0x3 == 3
+    } else {
+        word & 0x800 != 0
+    }
 }
 
 /// AArch64 `DecodeBitMasks` for logical immediates.
@@ -658,6 +682,16 @@ pub fn decode(word: u32, pc: i64) -> Insn {
             },
         }
     };
+    // PRFM and PRFUM share the GPR load classes; their Rt is a prefetch
+    // operation, not a destination.
+    let prefetch = size_bits == 3 && !simd && opc == 2;
+    if prefetch
+        && (word & 0x3B00_0000 == 0x3900_0000
+            || word & 0x3B20_0C00 == 0x3800_0000
+            || word & 0x3B20_0C00 == 0x3820_0800)
+    {
+        return Insn::Other(word);
+    }
     if word & 0x3B00_0000 == 0x3900_0000 {
         let scale = u32::from(access_size(opc)).trailing_zeros();
         return classify((i64::from((word >> 10) & 0xFFF)) << scale);
@@ -682,25 +716,55 @@ pub fn decode(word: u32, pc: i64) -> Insn {
             signed: opc & 0x2 != 0,
         };
     }
+    // Register pairs. Bits 24:23 select the addressing: 00 no-allocate and
+    // 10 signed offset leave the base alone, 01 post- and 11 pre-index write
+    // it back.
     if word & 0x3A00_0000 == 0x2800_0000 {
-        let writeback = (word >> 23) & 0x3 != 2;
-        return if word & 0x0040_0000 != 0 {
-            Insn::LoadPair {
-                rt: rd,
-                rt2: reg(word, 10),
+        let writeback = (word >> 23) & 0x1 != 0;
+        let load = word & 0x0040_0000 != 0;
+        let imm7 = sext(u64::from((word >> 15) & 0x7F), 7);
+        let rt2 = reg(word, 10);
+        if simd {
+            let size: u8 = match size_bits {
+                0 => 4,
+                1 => 8,
+                2 => 16,
+                _ => return Insn::Other(word),
+            };
+            return Insn::SimdPair {
+                load,
                 rn,
-                writeback,
-            }
-        } else {
-            let size = if word & 0x8000_0000 != 0 { 8 } else { 4 };
-            Insn::StorePair {
-                rt: rd,
-                rt2: reg(word, 10),
-                rn,
-                offset: sext(u64::from((word >> 15) & 0x7F), 7) * i64::from(size),
+                offset: imm7 * i64::from(size),
                 size,
                 writeback,
+            };
+        }
+        return match (size_bits, load) {
+            // 32-bit, LDPSW and 64-bit pairs.
+            (0, _) | (1, true) | (2, _) => {
+                let size: u8 = if size_bits == 2 { 8 } else { 4 };
+                let offset = imm7 * i64::from(size);
+                if load {
+                    Insn::LoadPair {
+                        rt: rd,
+                        rt2,
+                        rn,
+                        offset,
+                        writeback,
+                    }
+                } else {
+                    Insn::StorePair {
+                        rt: rd,
+                        rt2,
+                        rn,
+                        offset,
+                        size,
+                        writeback,
+                    }
+                }
             }
+            // STGP and reserved encodings.
+            _ => Insn::Other(word),
         };
     }
     Insn::Other(word)
@@ -802,6 +866,75 @@ impl Provenance {
             .find(|&&(slot, _)| slot == offset)
             .map(|&(_, origin)| origin)
     }
+
+    /// The stack pointer moved by `delta`: keep slots and stack addresses
+    /// relative to the new value.
+    fn move_sp(&mut self, delta: i64) {
+        for (slot, _) in &mut self.slots {
+            *slot -= delta;
+        }
+        for register in self.registers.iter_mut() {
+            if let Some(Origin::Stack(offset)) = register {
+                *offset -= delta;
+            }
+        }
+    }
+
+    /// The stack pointer changed by an unknown amount.
+    fn lose_sp(&mut self) {
+        self.slots.clear();
+        for register in self.registers.iter_mut() {
+            if matches!(register, Some(Origin::Stack(_))) {
+                *register = None;
+            }
+        }
+    }
+}
+
+/// How an instruction changes the stack pointer.
+enum SpChange {
+    By(i64),
+    Unknown,
+}
+
+fn sp_change(insn: Insn) -> Option<SpChange> {
+    match insn {
+        Insn::AddImm {
+            rd: ZR_OR_SP,
+            rn: ZR_OR_SP,
+            imm,
+        } => Some(SpChange::By(imm as i64)),
+        Insn::SubImm {
+            rd: ZR_OR_SP,
+            rn: ZR_OR_SP,
+            imm,
+        } => Some(SpChange::By(-(imm as i64))),
+        Insn::LoadPair {
+            rn: ZR_OR_SP,
+            offset,
+            writeback: true,
+            ..
+        }
+        | Insn::StorePair {
+            rn: ZR_OR_SP,
+            offset,
+            writeback: true,
+            ..
+        }
+        | Insn::SimdPair {
+            rn: ZR_OR_SP,
+            offset,
+            writeback: true,
+            ..
+        } => Some(SpChange::By(offset)),
+        Insn::Other(word) if reg(word, 5) == ZR_OR_SP && writeback_imm9(word).is_some() => {
+            writeback_imm9(word).map(SpChange::By)
+        }
+        _ => insn
+            .written()
+            .contains(&Some(ZR_OR_SP))
+            .then_some(SpChange::Unknown),
+    }
 }
 
 /// Decode `len` bytes from a function entry and work out, for every
@@ -815,15 +948,20 @@ impl Provenance {
 pub fn trace(code: &[u8], entry: usize, len: usize) -> Vec<Step> {
     let start = entry - entry % 4;
     let end = start.saturating_add(len).min(code.len());
-    let mut insns = Vec::with_capacity(end.saturating_sub(start) / 4);
+    let mut words = Vec::with_capacity(end.saturating_sub(start) / 4);
     let mut offset = start;
     while offset + 4 <= end {
         let Some(word) = word(code, offset) else {
             break;
         };
-        insns.push(decode(word, offset as i64));
+        words.push(word);
         offset += 4;
     }
+    let insns: Vec<Insn> = words
+        .iter()
+        .enumerate()
+        .map(|(index, &word)| decode(word, (start + index * 4) as i64))
+        .collect();
     let index_of = |target: i64| -> Option<usize> {
         let target = usize::try_from(target).ok()?;
         (target >= start && target < start + insns.len() * 4 && target % 4 == 0)
@@ -845,7 +983,7 @@ pub fn trace(code: &[u8], entry: usize, len: usize) -> Vec<Step> {
             continue;
         };
         let insn = insns[index];
-        let after = transfer(insn, before, start + index * 4);
+        let after = transfer(words[index], insn, before, start + index * 4);
         let mut successors = [None, None];
         match insn {
             // A branch onto another function's frame setup is a tail call.
@@ -910,7 +1048,7 @@ fn offset_from(base: Option<Origin>, value: u64) -> Option<Origin> {
     }
 }
 
-fn transfer(insn: Insn, mut state: Provenance, offset: usize) -> Provenance {
+fn transfer(word: u32, insn: Insn, mut state: Provenance, offset: usize) -> Provenance {
     let registers = state.registers;
     let copied = match insn {
         Insn::MovReg { rd, rm } => Some((
@@ -998,18 +1136,56 @@ fn transfer(insn: Insn, mut state: Provenance, offset: usize) -> Provenance {
             rn: ZR_OR_SP,
             offset,
             size,
-            writeback: false,
+            writeback,
         } => {
             let origin = |register: u8| {
                 (register != ZR_OR_SP)
                     .then(|| registers[usize::from(register)])
                     .flatten()
             };
-            state.spill(offset, size, origin(rt));
-            state.spill(offset + i64::from(size), size, origin(rt2));
+            // A post-indexed store lands at the old stack pointer.
+            let at = if writeback && !pre_indexed(word) {
+                0
+            } else {
+                offset
+            };
+            state.spill(at, size, origin(rt));
+            state.spill(at + i64::from(size), size, origin(rt2));
         }
-        // A pre- or post-indexed pair store moves the stack pointer.
-        Insn::StorePair { rn: ZR_OR_SP, .. } => state.slots.clear(),
+        Insn::SimdPair {
+            load: false,
+            rn: ZR_OR_SP,
+            offset,
+            size,
+            writeback,
+        } => {
+            let at = if writeback && !pre_indexed(word) {
+                0
+            } else {
+                offset
+            };
+            state.forget_slots(at, size.saturating_mul(2));
+        }
+        // Single-register stores to the stack with a written-back base.
+        Insn::Other(word)
+            if reg(word, 5) == ZR_OR_SP
+                && word & 0x0040_0000 == 0
+                && writeback_imm9(word).is_some() =>
+        {
+            let at = if pre_indexed(word) {
+                writeback_imm9(word).unwrap_or(0)
+            } else {
+                0
+            };
+            let rt = reg(word, 0);
+            // STR of a general register (V=0, opc=00); other forms only
+            // overwrite what was there.
+            if word & 0x04C0_0000 == 0 && rt != ZR_OR_SP {
+                state.spill(at, 1 << (word >> 30), registers[usize::from(rt)]);
+            } else {
+                state.forget_slots(at, 16);
+            }
+        }
         _ => {}
     }
     if let Some((rd, origin)) = copied {
@@ -1018,15 +1194,15 @@ fn transfer(insn: Insn, mut state: Provenance, offset: usize) -> Provenance {
         }
     } else {
         for written in insn.written().into_iter().flatten() {
-            if written == ZR_OR_SP {
-                // The stack pointer moved; slot offsets no longer line up.
-                if !matches!(insn, Insn::LoadPair { .. } | Insn::StorePair { .. }) {
-                    state.slots.clear();
-                }
-            } else {
+            if written != ZR_OR_SP {
                 state.registers[usize::from(written)] = None;
             }
         }
+    }
+    match sp_change(insn) {
+        Some(SpChange::By(delta)) => state.move_sp(delta),
+        Some(SpChange::Unknown) => state.lose_sp(),
+        None => {}
     }
     if insn.is_call() {
         for slot in state.registers.iter_mut().take(19) {
@@ -1302,6 +1478,148 @@ mod tests {
         ]);
         assert_eq!(steps[2].origin(8), Some(Origin::Address(0x1040)));
         assert_eq!(steps[3].origin(9), Some(Origin::Field(0, 0xF8)));
+    }
+
+    #[test]
+    fn simd_pairs_leave_general_registers_alone() {
+        // stp d8, d9, [sp, #0x30]
+        assert_eq!(
+            decode_one(0x6D03_27E8),
+            Insn::SimdPair {
+                load: false,
+                rn: ZR_OR_SP,
+                offset: 0x30,
+                size: 8,
+                writeback: false
+            }
+        );
+        // ldp q0, q1, [x1], #0x20
+        assert_eq!(
+            decode_one(0xACC1_0420),
+            Insn::SimdPair {
+                load: true,
+                rn: 1,
+                offset: 0x20,
+                size: 16,
+                writeback: true
+            }
+        );
+        assert_eq!(decode_one(0xACC1_0420).written(), [Some(1), None, None]);
+        let steps = trace_words(&[
+            0xF900_1BE0, // str x0, [sp, #0x30]
+            0xAA01_03E8, // mov x8, x1
+            0x6D03_27E8, // stp d8, d9, [sp, #0x30]
+            0x6D43_27E8, // ldp d8, d9, [sp, #0x30]
+            0xF940_1BEA, // ldr x10, [sp, #0x30]
+            RET,
+        ]);
+        assert_eq!(steps[2].slots, [(0x30, Origin::Argument(0))]);
+        assert!(steps[3].slots.is_empty(), "the pair overwrote the spill");
+        assert_eq!(steps[5].origin(8), Some(Origin::Argument(1)));
+        assert_eq!(steps[5].origin(9), None);
+        assert_eq!(steps[5].origin(10), None);
+    }
+
+    #[test]
+    fn non_temporal_pairs_do_not_write_back() {
+        // ldnp x8, x9, [x0]
+        assert_eq!(
+            decode_one(0xA840_2408),
+            Insn::LoadPair {
+                rt: 8,
+                rt2: 9,
+                rn: 0,
+                offset: 0,
+                writeback: false
+            }
+        );
+        // stnp x0, x1, [sp, #0x10]
+        assert_eq!(
+            decode_one(0xA801_07E0),
+            Insn::StorePair {
+                rt: 0,
+                rt2: 1,
+                rn: ZR_OR_SP,
+                offset: 0x10,
+                size: 8,
+                writeback: false
+            }
+        );
+        let steps = trace_words(&[0xA840_2408, 0xA801_07E0, RET]);
+        assert_eq!(steps[1].origin(0), Some(Origin::Argument(0)));
+        assert_eq!(
+            steps[2].slots,
+            [(0x10, Origin::Argument(0)), (0x18, Origin::Argument(1))]
+        );
+    }
+
+    #[test]
+    fn written_back_pair_loads_write_both_registers_and_the_base() {
+        // ldp x8, x9, [x0], #0x10
+        let insn = decode_one(0xA8C1_2408);
+        assert_eq!(
+            insn,
+            Insn::LoadPair {
+                rt: 8,
+                rt2: 9,
+                rn: 0,
+                offset: 0x10,
+                writeback: true
+            }
+        );
+        assert_eq!(insn.written(), [Some(8), Some(9), Some(0)]);
+        // mov x9, x1 ; ldp x8, x9, [x0], #0x10 ; ret
+        let steps = trace_words(&[0xAA01_03E9, 0xA8C1_2408, RET]);
+        assert_eq!(steps[1].origin(9), Some(Origin::Argument(1)));
+        assert_eq!(steps[2].origin(9), None);
+        assert_eq!(steps[2].origin(0), None);
+        // ldr x8, [x0], #8 writes the base too.
+        assert_eq!(decode_one(0xF840_8408).written(), [Some(8), Some(0), None]);
+    }
+
+    #[test]
+    fn stack_slots_follow_the_stack_pointer() {
+        let steps = trace_words(&[
+            0xF900_0BE0, // str x0, [sp, #0x10]
+            0xD100_83FF, // sub sp, sp, #0x20
+            0xF940_1BE8, // ldr x8, [sp, #0x30]
+            0xA9BF_7BFD, // stp x29, x30, [sp, #-0x10]!
+            0x9100_23E1, // add x1, sp, #8
+            0xF940_23E9, // ldr x9, [sp, #0x40]
+            0xA8C1_7BFD, // ldp x29, x30, [sp], #0x10
+            0x9100_83FF, // add sp, sp, #0x20
+            0xF81F_0FE2, // str x2, [sp, #-0x10]!
+            0xF940_0FEA, // ldr x10, [sp, #0x18]
+            0x9100_03BF, // mov sp, x29
+            RET,
+        ]);
+        assert_eq!(steps[2].slots, [(0x30, Origin::Argument(0))]);
+        assert_eq!(steps[3].origin(8), Some(Origin::Argument(0)));
+        assert_eq!(steps[6].origin(9), Some(Origin::Argument(0)));
+        assert_eq!(steps[6].origin(1), Some(Origin::Stack(8)));
+        assert_eq!(steps[7].origin(1), Some(Origin::Stack(-8)));
+        assert_eq!(steps[8].slots, [(0x10, Origin::Argument(0))]);
+        assert_eq!(
+            steps[9].slots,
+            [(0x20, Origin::Argument(0)), (0, Origin::Argument(2))]
+        );
+        assert_eq!(steps[10].origin(10), None, "slot 0x18 was never spilled");
+        assert!(steps[11].slots.is_empty());
+        assert_eq!(steps[11].origin(1), None);
+    }
+
+    #[test]
+    fn prefetches_write_no_register() {
+        for word in [
+            0xF980_0020, // prfm pldl1keep, [x1]
+            0xF89F_8020, // prfum pldl1keep, [x1, #-8]
+            0xF8A2_6820, // prfm pldl1keep, [x1, x2]
+        ] {
+            assert_eq!(decode_one(word), Insn::Other(word));
+            assert_eq!(decode_one(word).written(), [None, None, None]);
+            let steps = trace_words(&[word, RET]);
+            assert_eq!(steps[1].origin(0), Some(Origin::Argument(0)));
+        }
     }
 
     #[test]
