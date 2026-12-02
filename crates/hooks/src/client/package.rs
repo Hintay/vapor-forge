@@ -661,7 +661,7 @@ fn resolve_appinfo_lookup(code: &CodeRegion) {
 /// scope name in the mapped module.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
-    let module = mapped_module(code)?;
+    let module = crate::pattern_resolver::mapped_module(code)?;
     vapor_forge_patterns::appinfo_cache::locate_by_scopes(&module)
 }
 
@@ -672,7 +672,7 @@ fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
     vapor_forge_patterns::appinfo_cache::arm64::locate_by_scopes(
         code.base,
         code.bytes,
-        crate::pattern_resolver::function_starts_of(code),
+        &crate::pattern_resolver::function_starts_of(code),
         &crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
     )
 }
@@ -686,75 +686,6 @@ fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
         .ok_or("RemoveSiteLicenses is unresolved")?;
     vapor_forge_patterns::appinfo_cache::decode(usize::BITS, code.base, code.bytes, remove as usize)
         .map_err(str::to_owned)
-}
-
-/// The module whose code is `code`, as the loader mapped it, addressed by
-/// absolute address. Only ranges its readable mappings cover are read.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn mapped_module(
-    code: &CodeRegion,
-) -> Result<vapor_forge_patterns::elf_module::ElfModule<'static>, String> {
-    use vapor_forge_patterns::elf::ElfImage;
-    use vapor_forge_patterns::elf_module::{ElfModule, ModuleSegment};
-
-    let entries = vapor_forge_memory::find_proc_self_maps_targets(
-        crate::client::install::MAX_TARGET_MAPPINGS,
-    )
-    .map_err(|error| format!("proc maps: {error}"))?;
-    let path = entries
-        .iter()
-        .find(|entry| entry.range.base.0 <= code.base && code.base < entry.range.end.0)
-        .map(|entry| entry.path.clone())
-        .ok_or("the code mapping is not listed")?;
-    let mut readable: Vec<(usize, usize)> = entries
-        .iter()
-        .filter(|entry| entry.path == path && entry.permissions.starts_with('r'))
-        .map(|entry| (entry.range.base.0, entry.range.end.0))
-        .collect();
-    readable.sort_unstable();
-    let base = entries
-        .iter()
-        .filter(|entry| entry.path == path && entry.file_offset == 0)
-        .map(|entry| entry.range.base.0)
-        .min()
-        .ok_or("the module header is not mapped")?;
-    let bytes = |start: usize, length: usize| -> Option<&'static [u8]> {
-        let end = start.checked_add(length)?;
-        let mut covered = start;
-        for &(low, high) in &readable {
-            if low <= covered && covered < high {
-                covered = high;
-            }
-        }
-        // SAFETY: the readable mappings of the module cover the whole range.
-        (covered >= end).then(|| unsafe { std::slice::from_raw_parts(start as *const u8, length) })
-    };
-    let first_mapping_end = readable
-        .iter()
-        .find(|&&(low, _)| low == base)
-        .map(|&(_, high)| high)
-        .ok_or("the module header mapping is not readable")?;
-    let header = bytes(base, first_mapping_end - base).ok_or("the module header is unreadable")?;
-    let image = ElfImage::parse(header)?;
-    let mut segments = Vec::new();
-    // Writable segments are left out: Steam changes them while they are read.
-    for load in image.loads.iter().filter(|load| !load.is_writable()) {
-        let start = base
-            .checked_add(usize::try_from(load.vaddr).map_err(|_| "segment address overflows")?)
-            .ok_or("segment address overflows")?;
-        let length = usize::try_from(load.filesz).map_err(|_| "segment size overflows")?;
-        let mapped = bytes(start, length).ok_or("a module segment is not mapped readable")?;
-        segments.push(ModuleSegment {
-            vaddr: start as u64,
-            bytes: mapped,
-            executable: load.is_executable(),
-            writable: false,
-        });
-    }
-    Ok(ElfModule::new(
-        segments,
-        image.eh_frame_hdr_vaddr().map(|vaddr| base as u64 + vaddr),
-    ))
 }
 
 fn resolve_engine_work_item_site(code: &CodeRegion) {

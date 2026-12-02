@@ -25,6 +25,7 @@ pub mod elf_module;
 pub mod engine_work_item_site;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod env_writer;
+pub mod function_starts;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod http;
 pub mod macho;
@@ -80,9 +81,9 @@ pub enum PatternError {
     Ambiguous(usize),
     #[error("pattern exceeds the {0}-match scan limit")]
     TooManyMatches(usize),
-    #[error("relative follow target is out of bounds")]
+    #[error("branch target is out of bounds")]
     FollowOutOfBounds,
-    #[error("relative follow requires a call/jmp rel32 opcode at the match offset")]
+    #[error("branch follow requires a direct branch or call at the match offset")]
     FollowUnsupportedOpcode,
     #[error("no call target found before RET")]
     NoCallTarget,
@@ -289,128 +290,6 @@ fn parse_masked_token(text: &str) -> Result<PatternToken, PatternError> {
     })
 }
 
-/// Scan backward from `body_offset` to find a function prologue.
-///
-/// The prologue bytes are stored in reverse order:
-/// "scan order", i.e. `prologue[0]` is the byte **closest** to the body
-/// (highest address), and `prologue[N-1]` is the function entry byte
-/// (lowest address). The returned offset is the function entry point.
-///
-/// This mirrors the C++ logic:
-/// ```text
-/// for i in 0..max_scan:
-///     for j in 0..prologue.len():
-///         check haystack[body_offset - i - j] == prologue[j]
-///     if all match: return body_offset - i - prologue.len() + 1
-/// ```
-/// Bytes scanned back from a body match while looking for the entry's pushes.
-/// A prologue saves at most a handful of registers, so this only has to cover
-/// their encodings.
-const ENTRY_PUSH_SCAN: usize = 0x20;
-
-/// Walk back from `body_offset` over the register saves a function entry begins
-/// with, and return the entry.
-///
-/// `body_offset` must be the first byte after those saves. Unlike
-/// `find_prologue_upwards` this does not pin how many registers are saved, so
-/// one pattern covers builds whose entry saves a different number of them: the
-/// same code then resolves to the real entry instead of two bytes into it.
-///
-/// Only `push r32`/`push r64` encodings are crossed, plus a frame pointer
-/// set up as `push ebp/rbp; mov ebp/rbp, esp/rsp`, which keeps the stop
-/// condition unambiguous: builds that keep or drop the frame pointer resolve
-/// to the same entry. The bytes ahead of a function are padding or a
-/// terminator, neither of which decodes as a push.
-///
-/// `bitness` is 32 or 64. Bytes 0x40..=0x4f are REX prefixes only in 64-bit
-/// code; in 32-bit code they are one-byte `inc`/`dec`, which must stop the walk
-/// rather than be read as part of a push.
-/// Length of a `push ebp/rbp; mov ebp/rbp, esp/rsp` frame setup that ends
-/// `code`, in either `mov` encoding.
-fn frame_setup_len(code: &[u8], bitness: u32) -> Option<usize> {
-    let setups: &[&[u8]] = if bitness == 64 {
-        &[&[0x55, 0x48, 0x89, 0xE5], &[0x55, 0x48, 0x8B, 0xEC]]
-    } else {
-        &[&[0x55, 0x89, 0xE5], &[0x55, 0x8B, 0xEC]]
-    };
-    setups
-        .iter()
-        .find(|setup| code.ends_with(setup))
-        .map(|setup| setup.len())
-}
-
-pub fn find_entry_pushes(
-    haystack: &[u8],
-    body_offset: usize,
-    bitness: u32,
-) -> Result<usize, PatternError> {
-    if body_offset > haystack.len() {
-        return Err(PatternError::NoMatch);
-    }
-    let limit = ENTRY_PUSH_SCAN.min(body_offset);
-    let mut entry = body_offset;
-    loop {
-        let consumed = body_offset - entry;
-        // A REX-prefixed push spans two bytes, so prefer it when the byte ahead
-        // of a bare push is a REX prefix.
-        let two = (bitness == 64 && entry >= 2 && consumed + 2 <= limit)
-            .then(|| &haystack[entry - 2..entry])
-            .filter(|window| (0x40..=0x4f).contains(&window[0]) && is_push_opcode(window[1]));
-        let one = (entry >= 1 && consumed < limit)
-            .then(|| haystack[entry - 1])
-            .filter(|&byte| is_push_opcode(byte));
-        let frame =
-            frame_setup_len(&haystack[..entry], bitness).filter(|&len| consumed + len <= limit);
-        entry -= match (frame, two, one) {
-            (Some(len), _, _) => len,
-            (None, Some(_), _) => 2,
-            (None, None, Some(_)) => 1,
-            (None, None, None) => break,
-        };
-    }
-    if entry == body_offset {
-        return Err(PatternError::NoMatch);
-    }
-    Ok(entry)
-}
-
-fn is_push_opcode(byte: u8) -> bool {
-    (0x50..=0x57).contains(&byte)
-}
-
-pub fn find_prologue_upwards(
-    haystack: &[u8],
-    body_offset: usize,
-    prologue: &[u8],
-    max_scan: usize,
-) -> Result<usize, PatternError> {
-    if prologue.is_empty() {
-        return Err(PatternError::Empty);
-    }
-
-    let limit = max_scan.min(body_offset);
-    for i in 0..=limit {
-        let anchor = body_offset - i;
-        let mut found = true;
-        for (j, &expected) in prologue.iter().enumerate() {
-            if anchor < j {
-                found = false;
-                break;
-            }
-            if haystack[anchor - j] != expected {
-                found = false;
-                break;
-            }
-        }
-        if found {
-            // Function entry is at the lowest-addressed prologue byte.
-            return Ok(anchor - prologue.len() + 1);
-        }
-    }
-
-    Err(PatternError::NoMatch)
-}
-
 /// Follows an `E8` (call) or `E9` (jmp) rel32 at `match_offset` to its target,
 /// returned as a byte offset relative to the start of `haystack`.
 pub fn follow_relative_call(haystack: &[u8], match_offset: usize) -> Result<i64, PatternError> {
@@ -479,8 +358,8 @@ pub mod scan;
 #[cfg(test)]
 mod tests {
     use super::{
-        find_entry_pushes, find_prologue_upwards, follow_last_call_before_ret,
-        follow_relative_call, Pattern, PatternError, PatternToken, MACHINE_CODE_BYTE_RANK,
+        follow_last_call_before_ret, follow_relative_call, Pattern, PatternError, PatternToken,
+        MACHINE_CODE_BYTE_RANK,
     };
 
     #[test]
@@ -553,76 +432,6 @@ mod tests {
         assert_eq!(
             wildcard.find_unique(&haystack),
             Err(PatternError::Ambiguous(2))
-        );
-    }
-
-    /// `push r14; push r13; push r12; push rbp; push rbx`, the five-register
-    /// save, behind int3 padding.
-    const FIVE_SAVES: &[u8] = &[
-        0xcc, 0xcc, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x55, 0x53, 0x48, 0x83, 0xec, 0x20,
-    ];
-    /// The same entry with one register fewer.
-    const FOUR_SAVES: &[u8] = &[
-        0xcc, 0xcc, 0x41, 0x55, 0x41, 0x54, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28,
-    ];
-
-    #[test]
-    fn entry_push_scan_spans_either_register_save_count() {
-        // The body offset is the frame setup in both, and the entry is the
-        // first push, wherever that is.
-        assert_eq!(find_entry_pushes(FIVE_SAVES, 10, 64), Ok(2));
-        assert_eq!(find_entry_pushes(FOUR_SAVES, 8, 64), Ok(2));
-    }
-
-    #[test]
-    fn entry_push_scan_crosses_a_frame_pointer_setup() {
-        // `push rbp; mov rbp, rsp; push r15; push rbx; sub rsp, 0x20`: the
-        // same body as a build without the frame pointer resolves to `push rbp`.
-        let code = [
-            0xcc, 0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20,
-        ];
-        assert_eq!(find_entry_pushes(&code, 8, 64), Ok(1));
-        // `push ebp; mov ebp, esp; push edi; push esi` in 32-bit code.
-        let code = [0xc3, 0x55, 0x89, 0xe5, 0x57, 0x56, 0x83, 0xec, 0x10];
-        assert_eq!(find_entry_pushes(&code, 6, 32), Ok(1));
-        // A `mov` with no `push rbp` ahead of it is not a frame setup.
-        let code = [0xc3, 0x48, 0x89, 0xe5, 0x53, 0x90];
-        assert_eq!(find_entry_pushes(&code, 5, 64), Ok(4));
-    }
-
-    #[test]
-    fn entry_push_scan_prefers_the_rex_prefixed_push() {
-        // Read one byte at a time, `41 55` would look like `push rbp` at the
-        // 0x55 and leave the 0x41 behind, landing two bytes into the function.
-        assert_eq!(find_entry_pushes(&[0xcc, 0x41, 0x55, 0x90], 3, 64), Ok(1));
-    }
-
-    #[test]
-    fn entry_push_scan_reads_rex_bytes_as_instructions_in_32_bit_code() {
-        // `dec ebx; push ebx; push ebp`: in 32-bit code 0x4b is its own
-        // instruction, so the entry is the first push, not the dec.
-        let code = [0xcc, 0x4b, 0x53, 0x55, 0x90];
-        assert_eq!(find_entry_pushes(&code, 4, 32), Ok(2));
-        // The same bytes in 64-bit code are `push r11; push rbp`.
-        assert_eq!(find_entry_pushes(&code, 4, 64), Ok(1));
-    }
-
-    #[test]
-    fn entry_push_scan_stops_at_a_terminator() {
-        // `ret` then two pushes: the scan must not cross the ret.
-        let code = [0xc3, 0x55, 0x53, 0x90];
-        assert_eq!(find_entry_pushes(&code, 3, 64), Ok(1));
-    }
-
-    #[test]
-    fn entry_push_scan_rejects_a_body_with_no_saves() {
-        assert_eq!(
-            find_entry_pushes(&[0xcc, 0xcc, 0x90, 0x90], 3, 64),
-            Err(PatternError::NoMatch)
-        );
-        assert_eq!(
-            find_entry_pushes(&[0x55], 5, 64),
-            Err(PatternError::NoMatch)
         );
     }
 
@@ -724,69 +533,6 @@ mod tests {
             follow_relative_call(&haystack, 0),
             Err(PatternError::FollowOutOfBounds)
         );
-    }
-
-    #[test]
-    fn finds_prologue_upwards_standard() {
-        // Memory layout:
-        //   offset 3: 55 89 E5  (push ebp; mov ebp, esp; function prologue)
-        //   offset 10: 83 EC 24 (sub esp, 0x24; body pattern match)
-        //
-        // Prologue bytes in scan order (closest to body first):
-        //   [0xE5, 0x89, 0x55]
-        // Scanning from body_offset=10 backward:
-        //   anchor=10: haystack[10]=0x83 != 0xE5
-        //   ...
-        //   anchor=5: haystack[5]=0xE5 == [0], haystack[4]=0x89 == [1], haystack[3]=0x55 == [2]
-        //   → function entry = 5 - 3 + 1 = 3
-        let mut buf = [0x90u8; 20];
-        buf[3] = 0x55;
-        buf[4] = 0x89;
-        buf[5] = 0xE5;
-        buf[10] = 0x83;
-        buf[11] = 0xEC;
-        buf[12] = 0x24;
-        let result = find_prologue_upwards(&buf, 10, &[0xE5, 0x89, 0x55], 100);
-        assert_eq!(result, Ok(3));
-    }
-
-    #[test]
-    fn finds_prologue_upwards_four_byte() {
-        // Simulate: prologue "53 56 57 55" (scan order = closest to body first)
-        // In memory (forward): 55 57 56 53 ... body
-        let mut buf = [0x90u8; 30];
-        buf[4] = 0x55;
-        buf[5] = 0x57;
-        buf[6] = 0x56;
-        buf[7] = 0x53;
-        // body at offset 15
-        buf[15] = 0x83;
-        buf[16] = 0xEC;
-        buf[17] = 0x0C;
-        // Scan from 15, prologue [0x53, 0x56, 0x57, 0x55]
-        // anchor=7: buf[7]=0x53, buf[6]=0x56, buf[5]=0x57, buf[4]=0x55 → match
-        // entry = 7 - 4 + 1 = 4
-        let result = find_prologue_upwards(&buf, 15, &[0x53, 0x56, 0x57, 0x55], 100);
-        assert_eq!(result, Ok(4));
-    }
-
-    #[test]
-    fn prologue_not_found_returns_no_match() {
-        let buf = [0x90u8; 20];
-        let result = find_prologue_upwards(&buf, 15, &[0x55, 0x89, 0xE5], 100);
-        assert_eq!(result, Err(PatternError::NoMatch));
-    }
-
-    #[test]
-    fn prologue_respects_max_scan() {
-        // Prologue exists but beyond max_scan distance
-        let mut buf = [0x90u8; 30];
-        buf[3] = 0x55;
-        buf[4] = 0x89;
-        buf[5] = 0xE5;
-        // body at offset 20
-        let result = find_prologue_upwards(&buf, 20, &[0xE5, 0x89, 0x55], 5);
-        assert_eq!(result, Err(PatternError::NoMatch));
     }
 
     #[test]

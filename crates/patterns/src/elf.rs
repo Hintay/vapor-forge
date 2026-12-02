@@ -61,8 +61,8 @@ pub struct ElfImage<'a> {
     pub class: ElfClass,
     pub machine: u16,
     pub loads: Vec<LoadSegment>,
-    /// File offset and vaddr of `PT_GNU_EH_FRAME`, when present.
-    eh_frame_hdr: Option<(u64, u64)>,
+    /// Vaddr of `PT_GNU_EH_FRAME`, when present.
+    eh_frame_hdr: Option<u64>,
     /// File offset and size of `PT_DYNAMIC`, when present.
     dynamic: Option<(u64, u64)>,
 }
@@ -97,7 +97,7 @@ impl<'a> ElfImage<'a> {
         let eh_frame_hdr = headers
             .iter()
             .find(|(kind, _)| *kind == PT_GNU_EH_FRAME)
-            .map(|(_, segment)| (segment.offset, segment.vaddr));
+            .map(|(_, segment)| segment.vaddr);
         let dynamic = headers
             .iter()
             .find(|(kind, _)| *kind == PT_DYNAMIC)
@@ -157,7 +157,7 @@ impl<'a> ElfImage<'a> {
 
     /// Virtual address of `.eh_frame_hdr`, from `PT_GNU_EH_FRAME`.
     pub fn eh_frame_hdr_vaddr(&self) -> Option<u64> {
-        self.eh_frame_hdr.map(|(_, vaddr)| vaddr)
+        self.eh_frame_hdr
     }
 
     /// The image addressed by virtual address, as the loader maps it.
@@ -183,18 +183,23 @@ impl<'a> ElfImage<'a> {
         self.class == ElfClass::Elf64 && self.machine == EM_AARCH64
     }
 
-    /// Function entry addresses from the `.eh_frame_hdr` search table, in
-    /// ascending order. Every function with unwind information has an entry.
-    pub fn eh_frame_function_starts(&self) -> Result<Vec<u64>, String> {
-        let (offset, vaddr) = self
+    /// The `.eh_frame_hdr` search table, read in place from the file: every
+    /// function with unwind information has an entry.
+    pub fn eh_frame_hdr(&self) -> Result<crate::elf_module::EhFrameHdr<'a>, String> {
+        let vaddr = self
             .eh_frame_hdr
             .ok_or_else(|| "ELF file has no PT_GNU_EH_FRAME".to_owned())?;
-        let header = self
-            .data
-            .get(offset as usize..)
-            .ok_or_else(|| ".eh_frame_hdr is truncated".to_owned())?;
-        let table = crate::elf_module::eh_frame_hdr_table(header, vaddr)?;
-        Ok(table.into_iter().map(|(start, _)| start).collect())
+        let load = self
+            .loads
+            .iter()
+            .find(|load| vaddr >= load.vaddr && vaddr - load.vaddr < load.filesz)
+            .ok_or_else(|| ".eh_frame_hdr is outside every PT_LOAD segment".to_owned())?;
+        let segment = usize::try_from(load.offset)
+            .ok()
+            .zip(usize::try_from(load.filesz).ok())
+            .and_then(|(start, size)| self.data.get(start..start.checked_add(size)?))
+            .ok_or_else(|| ".eh_frame_hdr segment extends past EOF".to_owned())?;
+        crate::elf_module::EhFrameHdr::parse(segment, load.vaddr, vaddr)
     }
 
     pub fn word_size(&self) -> usize {
@@ -456,8 +461,11 @@ mod tests {
         let data = aarch64_image();
         let image = ElfImage::parse(&data).unwrap();
         assert!(image.is_aarch64());
+        let table = image.eh_frame_hdr().unwrap();
         assert_eq!(
-            image.eh_frame_function_starts().unwrap(),
+            (0..table.len())
+                .map(|index| table.start(index))
+                .collect::<Vec<_>>(),
             vec![0x100, 0x180]
         );
         let relocations = image.relative_relocations().unwrap();

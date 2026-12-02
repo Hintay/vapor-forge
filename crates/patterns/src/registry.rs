@@ -11,7 +11,6 @@ const HOTFIX_FORMAT: u32 = 1;
 const MAX_SHAPES_PER_FAMILY: usize = 2;
 const MAX_HOTFIX_SELECTED_SHAPES: usize = 64;
 const MAX_HOTFIX_PATTERN_TOKENS: usize = 256;
-const MAX_HOTFIX_PROLOGUE_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PatternArchitecture {
@@ -95,23 +94,37 @@ pub struct PatternTarget {
     pub binary_family: SteamBinaryFamily,
 }
 
-/// Follow mode for pattern resolution.
+/// How a pattern match leads to its target. Each mode means the same on
+/// every architecture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FollowMode {
-    /// Pattern matches the function prologue directly.
+    /// The match is the function entry.
     None,
-    /// Pattern matches a call site; follow E8/E9 rel32 to callee.
-    Relative,
-    /// Pattern matches function body; scan upward for prologue bytes.
-    Upward,
-    /// Pattern identifies a code region; scan forward for the last E8 CALL
-    /// before a RET (C3) and follow it. Used when the target function is
-    /// called from a unique context but its own body is not unique.
+    /// The match is a direct branch or call (x86 `E8`/`E9` rel32, arm64
+    /// `B`/`BL`); the target is its destination.
+    Branch,
+    /// The match lies inside the target; the target is the function that
+    /// contains it, from the image's function-start table (`.eh_frame_hdr`
+    /// in ELF images, `LC_FUNCTION_STARTS` in Mach-O images).
+    Function,
+    /// The match identifies a code region; the target is the last direct
+    /// call before the next return, optionally checked against
+    /// `callee_pattern`. Used when the target is called from a unique
+    /// context but its own body is not unique.
     Call,
-    /// Pattern matches the first byte after the entry's register saves; scan
-    /// back over those pushes for the entry. Use where builds differ in how
-    /// many registers the entry saves.
-    Entry,
+}
+
+impl FollowMode {
+    /// The mode a pattern file names `name`.
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "none" => Ok(Self::None),
+            "branch" => Ok(Self::Branch),
+            "function" => Ok(Self::Function),
+            "call" => Ok(Self::Call),
+            other => Err(format!("unknown follow mode {other:?}")),
+        }
+    }
 }
 
 /// A single pattern definition (compile-time or runtime).
@@ -120,9 +133,8 @@ pub struct PatternDef {
     pub name: &'static str,
     pub pattern: &'static str,
     pub follow: FollowMode,
-    pub prologue: Option<&'static [u8]>,
+    /// Checks the callee a `call` follow reaches.
     pub callee_pattern: Option<&'static str>,
-    pub pic_entry: bool,
     /// The binary family this shape is for; `None` serves every family that
     /// has no shape of its own.
     pub family: Option<SteamBinaryFamily>,
@@ -149,9 +161,7 @@ pub fn embedded_patterns(architecture: PatternArchitecture) -> &'static [Pattern
 pub struct RuntimePatternEntry {
     pub pattern: String,
     pub follow: FollowMode,
-    pub prologue: Option<Vec<u8>>,
     pub callee_pattern: Option<String>,
-    pub pic_entry: bool,
     /// See [`PatternDef::family`].
     pub family: Option<SteamBinaryFamily>,
     pub module: String,
@@ -327,16 +337,8 @@ impl<'a> PatternLookup<'a> {
         self.primary().follow()
     }
 
-    pub fn prologue_bytes(&self) -> Option<&[u8]> {
-        self.primary().prologue_bytes()
-    }
-
     pub fn callee_pattern(&self) -> Option<&str> {
         self.primary().callee_pattern()
-    }
-
-    pub fn pic_entry(&self) -> bool {
-        self.primary().pic_entry()
     }
 
     pub fn module(&self) -> &str {
@@ -366,24 +368,10 @@ impl<'a> PatternVariantLookup<'a> {
         }
     }
 
-    pub fn prologue_bytes(&self) -> Option<&[u8]> {
-        match self {
-            Self::Embedded(p) => p.prologue,
-            Self::Runtime(p) => p.prologue.as_deref(),
-        }
-    }
-
     pub fn callee_pattern(&self) -> Option<&str> {
         match self {
             Self::Embedded(p) => p.callee_pattern,
             Self::Runtime(p) => p.callee_pattern.as_deref(),
-        }
-    }
-
-    pub fn pic_entry(&self) -> bool {
-        match self {
-            Self::Embedded(p) => p.pic_entry,
-            Self::Runtime(p) => p.pic_entry,
         }
     }
 
@@ -638,20 +626,6 @@ fn validate_hotfix_entries(
                     ));
                 }
             }
-            if entry
-                .prologue
-                .as_ref()
-                .is_some_and(|bytes| bytes.len() > MAX_HOTFIX_PROLOGUE_BYTES)
-            {
-                return Err(format!(
-                    "hotfix prologue {name:?} exceeds {MAX_HOTFIX_PROLOGUE_BYTES} bytes"
-                ));
-            }
-            if entry.follow == FollowMode::Upward && entry.prologue.is_none() {
-                return Err(format!(
-                    "hotfix pattern {name:?} uses upward follow without a prologue"
-                ));
-            }
         }
     }
     Ok(())
@@ -773,9 +747,7 @@ fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, 
     let mut current_start_line = 0usize;
     let mut current_pattern: Option<String> = None;
     let mut current_follow: Option<FollowMode> = None;
-    let mut current_prologue: Option<Vec<u8>> = None;
     let mut current_callee_pattern: Option<String> = None;
-    let mut current_pic_entry: Option<bool> = None;
 
     let flush = |result: &mut Vec<(String, RuntimePatternEntry)>,
                  defaults: &mut HashMap<(String, String), RuntimePatternEntry>,
@@ -785,9 +757,7 @@ fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, 
                  start_line: usize,
                  pattern: Option<String>,
                  follow: Option<FollowMode>,
-                 prologue: Option<Vec<u8>>,
                  callee_pattern: Option<String>,
-                 pic_entry: Option<bool>,
                  family: Option<SteamBinaryFamily>|
      -> Result<(), String> {
         let Some(name) = name else {
@@ -810,13 +780,16 @@ fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, 
             pattern,
             follow: follow
                 .unwrap_or_else(|| inherited.map_or(FollowMode::None, |entry| entry.follow)),
-            prologue: prologue.or_else(|| inherited.and_then(|entry| entry.prologue.clone())),
             callee_pattern: callee_pattern
                 .or_else(|| inherited.and_then(|entry| entry.callee_pattern.clone())),
-            pic_entry: pic_entry.unwrap_or_else(|| inherited.is_some_and(|entry| entry.pic_entry)),
             family,
             module: module.clone(),
         };
+        if entry.callee_pattern.is_some() && entry.follow != FollowMode::Call {
+            return Err(format!(
+                "line {start_line}: callee_pattern for {name:?} needs follow = \"call\""
+            ));
+        }
         if !is_variant
             && defaults
                 .insert((module, name.clone()), entry.clone())
@@ -849,15 +822,11 @@ fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, 
                 current_start_line,
                 current_pattern.take(),
                 current_follow,
-                current_prologue.take(),
                 current_callee_pattern.take(),
-                current_pic_entry,
                 current_family,
             )?;
             current_follow = None;
-            current_prologue = None;
             current_callee_pattern = None;
-            current_pic_entry = None;
             current_family = None;
             current_module = Some(module);
             current_name = Some(name);
@@ -872,28 +841,14 @@ fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, 
             match key {
                 "pattern" => current_pattern = Some(parse_quoted_string(value, line_no, key)?),
                 "follow" => {
-                    current_follow =
-                        Some(match parse_quoted_string(value, line_no, key)?.as_str() {
-                            "none" => FollowMode::None,
-                            "relative" => FollowMode::Relative,
-                            "upward" => FollowMode::Upward,
-                            "call" => FollowMode::Call,
-                            "entry" => FollowMode::Entry,
-                            other => {
-                                return Err(format!(
-                                    "line {line_no}: unknown follow mode {other:?}"
-                                ));
-                            }
-                        });
-                }
-                "prologue" => {
-                    let value = parse_quoted_string(value, line_no, key)?;
-                    current_prologue = Some(parse_hex_bytes(&value, line_no, key)?);
+                    current_follow = Some(
+                        FollowMode::parse(&parse_quoted_string(value, line_no, key)?)
+                            .map_err(|error| format!("line {line_no}: {error}"))?,
+                    );
                 }
                 "callee_pattern" => {
                     current_callee_pattern = Some(parse_quoted_string(value, line_no, key)?)
                 }
-                "pic_entry" => current_pic_entry = Some(parse_bool(value, line_no, key)?),
                 "family" if current_is_variant => {
                     let value = parse_quoted_string(value, line_no, key)?;
                     current_family = Some(
@@ -923,9 +878,7 @@ fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, 
         current_start_line,
         current_pattern,
         current_follow,
-        current_prologue,
         current_callee_pattern,
-        current_pic_entry,
         current_family,
     )?;
 
@@ -983,32 +936,6 @@ fn parse_quoted_string(value: &str, line_no: usize, key: &str) -> Result<String,
     Ok(value[1..value.len() - 1].to_owned())
 }
 
-fn parse_hex_bytes(value: &str, line_no: usize, key: &str) -> Result<Vec<u8>, String> {
-    if value.trim().is_empty() {
-        return Err(format!("line {line_no}: {key} must not be empty"));
-    }
-    let mut bytes = Vec::new();
-    for token in value.split_whitespace() {
-        if token.len() != 2 {
-            return Err(format!(
-                "line {line_no}: invalid hex byte {token:?} in {key}"
-            ));
-        }
-        let byte = u8::from_str_radix(token, 16)
-            .map_err(|_| format!("line {line_no}: invalid hex byte {token:?} in {key}"))?;
-        bytes.push(byte);
-    }
-    Ok(bytes)
-}
-
-fn parse_bool(value: &str, line_no: usize, key: &str) -> Result<bool, String> {
-    match value {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(format!("line {line_no}: {key} must be true or false")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,7 +972,7 @@ mod tests {
     #[test]
     fn registry_finds_embedded() {
         for (architecture, follow) in [
-            (PatternArchitecture::X86, FollowMode::Relative),
+            (PatternArchitecture::X86, FollowMode::Branch),
             (PatternArchitecture::X86_64, FollowMode::None),
         ] {
             let reg = PatternRegistry::embedded_for_target(PatternTarget {
@@ -1075,7 +1002,7 @@ mod tests {
     fn runtime_override_wins() {
         let toml = r#"
 [steamclient."CUser::CheckAppOwnership"]
-follow = "none"
+follow = "call"
 pattern = "AA BB CC"
 callee_pattern = "55 89 E5"
 "#;
@@ -1088,7 +1015,7 @@ callee_pattern = "55 89 E5"
         let lookup = reg.get("CUser::CheckAppOwnership").expect("should find");
         assert_eq!(lookup.pattern(), "AA BB CC");
         assert_eq!(lookup.callee_pattern(), Some("55 89 E5"));
-        assert_eq!(lookup.follow(), FollowMode::None);
+        assert_eq!(lookup.follow(), FollowMode::Call);
     }
 
     #[test]
@@ -1103,15 +1030,33 @@ pattern = "AA BB CC"
     }
 
     #[test]
-    fn runtime_override_rejects_invalid_prologue_hex() {
+    fn runtime_override_rejects_retired_follow_vocabulary() {
+        for follow in ["relative", "upward", "entry"] {
+            let toml = format!(
+                "[steamclient.\"CUser::CheckAppOwnership\"]\nfollow = \"{follow}\"\npattern = \"AA\"\n"
+            );
+            let err = parse_toml_overrides(&toml).unwrap_err();
+            assert!(err.contains("unknown follow mode"), "{follow}: {err}");
+        }
+        for key in ["prologue = \"55\"", "pic_entry = true"] {
+            let toml = format!(
+                "[steamclient.\"CUser::CheckAppOwnership\"]\nfollow = \"function\"\n{key}\npattern = \"AA\"\n"
+            );
+            let err = parse_toml_overrides(&toml).unwrap_err();
+            assert!(err.contains("unknown key"), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn runtime_override_rejects_a_callee_pattern_without_a_call() {
         let toml = r#"
 [steamclient."CUser::CheckAppOwnership"]
-follow = "upward"
-prologue = "55 GG"
+follow = "function"
 pattern = "AA BB CC"
+callee_pattern = "55 89 E5"
 "#;
         let err = parse_toml_overrides(toml).unwrap_err();
-        assert!(err.contains("invalid hex byte"));
+        assert!(err.contains("needs follow = \"call\""), "{err}");
     }
 
     #[test]
@@ -1152,7 +1097,7 @@ pattern = "AA BB CC" # bytes
     fn runtime_override_allows_variants() {
         let toml = r#"
 [steamclient."CUser::CheckAppOwnership"]
-follow = "relative"
+follow = "branch"
 pattern = "E8 ? ? ? ?"
 
 [[steamclient."CUser::CheckAppOwnership".variants]]
@@ -1162,7 +1107,7 @@ pattern = "E9 ? ? ? ?"
         let entries = overrides.get("CUser::CheckAppOwnership").unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].pattern, "E9 ? ? ? ?");
-        assert_eq!(entries[1].follow, FollowMode::Relative);
+        assert_eq!(entries[1].follow, FollowMode::Branch);
     }
 
     #[test]
@@ -1176,7 +1121,7 @@ pattern = "DD ? FF"
 
 [[steamclient."SetEnvString".variants]]
 family = "ordinary"
-follow = "entry"
+follow = "function"
 pattern = "11 ? 33"
 "#;
         let entries: Vec<RuntimePatternEntry> = parse_toml_patterns(toml)
@@ -1184,7 +1129,7 @@ pattern = "11 ? 33"
             .into_iter()
             .map(|(_, entry)| entry)
             .collect();
-        assert_eq!(entries[2].follow, FollowMode::Entry);
+        assert_eq!(entries[2].follow, FollowMode::Function);
         assert_eq!(entries[2].family, Some(SteamBinaryFamily::Ordinary));
         let target = |binary_family| {
             Some(PatternTarget {

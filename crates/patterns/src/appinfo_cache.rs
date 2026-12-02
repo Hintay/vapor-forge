@@ -458,7 +458,7 @@ pub fn locate_by_scopes(module: &ElfModule<'_>) -> Result<AppInfoLookup, String>
     let opening = |scope: &str| {
         functions_containing(
             module.rip_lea_references(&module.string_vaddrs(scope)),
-            |reference| functions.containing(module, reference),
+            |reference| functions.function_bounds(reference),
         )
     };
     let (mark, mark_end) = match opening(MARK_UNKNOWN_SCOPE)[..] {
@@ -643,6 +643,7 @@ pub mod arm64 {
     };
     use crate::arm64::{decode_at, trace, GotReader, Insn, Origin, ZR_OR_SP};
     use crate::code_search::{functions_containing, whole_string_offsets};
+    use crate::function_starts::FunctionStarts;
 
     /// An ADRP is followed by the ADD that completes a string address within
     /// this many instructions.
@@ -686,19 +687,14 @@ pub mod arm64 {
         found
     }
 
-    /// Start and end of the function holding `offset`.
-    fn containing(starts: &[usize], end: usize, offset: usize) -> Option<(usize, usize)> {
-        let index = starts
-            .partition_point(|&start| start <= offset)
-            .checked_sub(1)?;
-        Some((starts[index], starts.get(index + 1).copied().unwrap_or(end)))
-    }
-
     /// Functions opening each scope, by the scope name's references.
-    fn opening(code: &[u8], starts: &[usize], scope: &str) -> Vec<(usize, usize)> {
+    fn opening(code: &[u8], starts: &FunctionStarts<'_>, scope: &str) -> Vec<(usize, usize)> {
         functions_containing(
             address_references(code, &whole_string_offsets(code, scope)),
-            |reference| containing(starts, code.len(), reference),
+            |reference| {
+                let (start, end) = starts.bounds(reference)?;
+                Some((start, end.min(code.len())))
+            },
         )
     }
 
@@ -961,19 +957,16 @@ pub mod arm64 {
     }
 
     /// Locate the app-info cache through `MarkUnknownEntries`, as
-    /// [`super::locate_by_scopes`] does on x86-64. `function_starts` are
-    /// offsets into `code`, which starts on a page boundary so ADRP pages
-    /// line up with offsets into it.
+    /// [`super::locate_by_scopes`] does on x86-64. `starts` is the function
+    /// table of `code`, which starts on a page boundary so ADRP pages line up
+    /// with offsets into it.
     pub fn locate_by_scopes(
         code_base: usize,
         code: &[u8],
-        function_starts: &[usize],
+        starts: &FunctionStarts<'_>,
         got: GotReader<'_>,
     ) -> Result<AppInfoLookup, String> {
-        let mut starts = function_starts.to_vec();
-        starts.sort_unstable();
-        starts.dedup();
-        let (mark, mark_end) = match opening(code, &starts, MARK_UNKNOWN_SCOPE)[..] {
+        let (mark, mark_end) = match opening(code, starts, MARK_UNKNOWN_SCOPE)[..] {
             [function] => function,
             ref found => {
                 return Err(format!(
@@ -982,7 +975,7 @@ pub mod arm64 {
                 ))
             }
         };
-        let lookups = opening(code, &starts, GET_OR_ADD_SCOPE);
+        let lookups = opening(code, starts, GET_OR_ADD_SCOPE);
         let mut sites: Vec<((usize, usize), MemberCall, usize)> =
             flagged_member_calls(code, mark, mark_end, got)
                 .into_iter()
@@ -1032,7 +1025,7 @@ pub mod arm64 {
         /// `MarkUnknownEntries` at 0x40 and `GetOrAddAppData` at 0xc0, with
         /// their scope names at 0x1000 and 0x1020. `engine` builds the cache
         /// pointer in x27 + x24 from the engine slot.
-        fn image(engine: &[u32]) -> (Vec<u8>, Vec<usize>) {
+        fn image(engine: &[u32]) -> (Vec<u8>, FunctionStarts<'static>) {
             let mut words = vec![0xD503_201F; 0x10];
             // MarkUnknownEntries.
             words.extend([
@@ -1075,7 +1068,7 @@ pub mod arm64 {
             code.resize(0x1020, 0);
             code.extend(b"GetOrAddAppData\0");
             code.resize(0x2000, 0);
-            (code, vec![0, 0x40, 0xC0, 0x100])
+            (code, vec![0, 0x40, 0xC0, 0x100].into())
         }
 
         const TREE: TreeLayout = TreeLayout {
@@ -1389,26 +1382,13 @@ mod tests {
         }
     }
 
-    /// `.eh_frame_hdr` with its table, followed by one FDE per function.
+    /// `.eh_frame_hdr` with its table, a CIE and one FDE per function.
     fn eh_frame(functions: &[(u64, u64)]) -> Vec<u8> {
-        let fdes = 0x100u64;
-        let mut bytes = vec![1, 0x1b, 0x03, 0x3b];
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&(functions.len() as u32).to_le_bytes());
-        for (index, &(start, _)) in functions.iter().enumerate() {
-            let fde = EH_FRAME_HDR + fdes + index as u64 * 16;
-            bytes.extend_from_slice(&((start as i64 - EH_FRAME_HDR as i64) as i32).to_le_bytes());
-            bytes.extend_from_slice(&((fde - EH_FRAME_HDR) as i32).to_le_bytes());
-        }
-        bytes.resize(fdes as usize, 0);
-        for (index, &(start, end)) in functions.iter().enumerate() {
-            let begin_field = EH_FRAME_HDR + fdes + index as u64 * 16 + 8;
-            bytes.extend_from_slice(&12u32.to_le_bytes());
-            bytes.extend_from_slice(&0u32.to_le_bytes());
-            bytes.extend_from_slice(&((start as i64 - begin_field as i64) as i32).to_le_bytes());
-            bytes.extend_from_slice(&((end - start) as u32).to_le_bytes());
-        }
-        bytes
+        let functions = functions
+            .iter()
+            .map(|&(start, end)| (start, end, false))
+            .collect::<Vec<_>>();
+        crate::elf_module::tests::eh_frame(EH_FRAME_HDR, &functions)
     }
 
     fn module<'a>(assembled: &'a ScopeModule, eh: &'a [u8]) -> ElfModule<'a> {
@@ -1476,12 +1456,12 @@ mod tests {
         let module = module(&assembled, &eh);
         let functions = module.functions().unwrap();
         for &(start, end) in &assembled.functions {
-            assert_eq!(functions.containing(&module, start), Some((start, end)));
-            assert_eq!(functions.containing(&module, end - 1), Some((start, end)));
+            assert_eq!(functions.function_bounds(start), Some((start, end)));
+            assert_eq!(functions.function_bounds(end - 1), Some((start, end)));
         }
         // Padding after the last function lies in no function.
         let (_, last_end) = assembled.functions[2];
-        assert_eq!(functions.containing(&module, last_end), None);
+        assert_eq!(functions.function_bounds(last_end), None);
     }
 
     /// The i686 shape: 24-byte nodes, a byte flag read with `movzx`, and the

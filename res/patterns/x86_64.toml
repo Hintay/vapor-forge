@@ -1,5 +1,15 @@
 # Pattern definitions for the 64-bit Linux client (steamrt64) steamclient.so and steamui.so.
 #
+# follow modes, the same on every architecture:
+#   "none": the match is the function entry
+#   "branch": the match is a direct branch or call (E8/E9 rel32 on x86, B/BL
+#             on arm64); the target is where it goes
+#   "function": the match lies inside the target; the target is the function
+#               containing it, from the image's function-start table
+#               (.eh_frame_hdr in ELF images, LC_FUNCTION_STARTS in Mach-O)
+#   "call": the match identifies a context; the target is the last direct
+#           call before the next return, optionally checked with callee_pattern
+#
 # A [[...variants]] table adds another shape of the same function, only for a
 # calling-convention change between builds; at most two shapes per pattern.
 #
@@ -57,11 +67,11 @@ follow = "none"
 pattern = "41 ? 49 89 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 48 89 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 00 00 ? ? ? ? ? ? ? ? ? ? 8B ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 8B ? 08 83 E8 01 3D FE FF FF 00 ? ? ? ? ?"
 
 [steamclient."CNetPacket::Alloc"]
-follow = "relative"
+follow = "branch"
 pattern = "E8 ? ? ? ? 8B 73 ? 41 B9 01 00 00 00 45 31 C0 44 89 E1 48 89 EA 48 89 C7 49 89 C5 E8 ? ? ? ? 48 8B 7B ? 4C 89 EE 48 8B 07 FF 50 18 4C 89 EF E8"
 
 [steamclient."CNetPacket::Init"]
-follow = "relative"
+follow = "branch"
 pattern = "E8 ? ? ? ? BE 01 00 00 00 4C 89 F7 E8 ? ? ? ? 48 85 C0"
 
 [steamclient."CNetPacket::Release"]
@@ -69,7 +79,7 @@ follow = "none"
 pattern = "83 6F ? 01 74 0A C3 66 0F 1F 84 00 00 00 00 00 41 57 41 56 41 55 41 54 55 53 48 89 FB 48 83 EC 18 44 8B 3D ? ? ? ? 48 8D 05 ? ? ? ? 41 83 FF FF 4C 8B 28 0F 84"
 
 [steamclient."CWorkThreadPool::AddWorkItem"]
-follow = "entry"
+follow = "function"
 pattern = "48 83 EC ? 64 48 8B 2C 25 28 00 00 00 48 89 6C 24 18 48 89 F5 0F B6 87 ? ? 00 00 84 C0 0F 85"
 
 # Read, not hooked.
@@ -90,7 +100,7 @@ follow = "none"
 pattern = "41 54 49 89 FC 55 53 8B 9F ? ? 00 00 83 EB 01 78 ? 48 63 C3 48 8D 2C 80 48 C1 E5 04 EB ? 90 83 EB 01 48 83 ED 50 83 FB FF 74 ? 49 8B 84 24 ? ? 00 00 48 01 E8 83 78 14 50"
 
 [steamclient."CUtlMemory::Grow"]
-follow = "relative"
+follow = "branch"
 pattern = "E8 ? ? ? ? 8B ? 10 8D 70 01 EB ? 66 0F 1F 44 00 00 29 C6 48 89 ? E8 ? ? ? ? 8B ? 10 8D 70 01 E9 ? FF FF FF 0F 1F 00 48 8D 15 ? ?"
 
 [steamclient."CPackageInfo::GetPackageInfo"]
@@ -102,14 +112,13 @@ follow = "none"
 pattern = "41 57 41 56 ? 89 ? 41 55 41 54 ? ? ? ? ? ? 00 00 ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 00 ? ? ? ? ? ? ? 00 ? ? ? 0F 87"
 
 [steamclient."CUser::SpawnProcess"]
-follow = "upward"
-prologue = "E5 89 48 55"
+follow = "function"
 pattern = "41 80 78 03 02 48 C7 85 ? ? FF FF 00 00 00 00 0F 84 ? ? 00 00"
 
-# Matches past the register saves: builds differ in whether the entry sets up
-# a frame pointer.
+# Matches in the body: builds differ in whether the entry sets up a frame
+# pointer.
 [steamclient."CUser::BuildSpawnEnvBlock"]
-follow = "entry"
+follow = "function"
 pattern = "48 81 EC ? 31 00 00 48 8B"
 
 [steamclient."SetEnvString"]
@@ -151,6 +160,5 @@ follow = "none"
 pattern = "41 57 41 56 49 89 FE 41 55 41 54 55 53 48 83 EC ? 89 74 24 ? 89 54 24 ? 64 48 8B 04 25 28 00 00 00 48 89 44 24 ? 48 8B 05 ? ? ? ? 8B 00 85 C0"
 
 [steamui."CUpdateManager::MarkAppChange"]
-follow = "upward"
-prologue = "53 FD 89 48 55 54 41 55 41 56 41 F7 89 41 57 41"
+follow = "function"
 pattern = "48 83 45 68 01 41 83 FF 07 0F 84 ? ? ? ? E8 ? ? ? ? 48 8B B8 ? ? 00 00 31 D2 44 89 FE E8 ? ? ? ? 48 85 C0 49 89 C4 74 ?"

@@ -351,12 +351,12 @@ fn packet_allocator32_matches_both_allocator_lookup_forms() {
     for (from_global, size) in [(false, 0x20), (true, 0x3c)] {
         let mut code = vec![0x90; 0x20];
         code.extend(packet_allocator32(from_global, size));
-        let result = resolve_entry_group_with(
-            &CodeView::raw(&code, vapor_forge_patterns::scan::CodeArch::X86),
-            &[PatternRef::from(entry)],
-            None,
-        )
-        .unwrap();
+        // The allocator is the function starting at 0x20.
+        let view = CodeView {
+            function_starts: vec![0x20].into(),
+            ..CodeView::raw(&code, vapor_forge_patterns::scan::CodeArch::X86)
+        };
+        let result = resolve_entry_group_with(&view, &[PatternRef::from(entry)], None).unwrap();
         assert_eq!(result.target_offset, 0x20);
         assert_eq!(result.match_count, 1);
     }

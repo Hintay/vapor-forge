@@ -216,9 +216,7 @@ struct ScanEntry {
     name: String,
     pattern: String,
     follow: FollowMode,
-    prologue: Option<Vec<u8>>,
     callee_pattern: Option<String>,
-    pic_entry: bool,
     family: Option<SteamBinaryFamily>,
     module: String,
 }
@@ -229,9 +227,7 @@ impl<'a> From<&'a ScanEntry> for PatternRef<'a> {
             name: &entry.name,
             pattern: &entry.pattern,
             follow: entry.follow,
-            prologue: entry.prologue.as_deref(),
             callee_pattern: entry.callee_pattern.as_deref(),
-            pic_entry: entry.pic_entry,
             family: entry.family,
             module: &entry.module,
         }
@@ -244,9 +240,7 @@ impl From<&PatternDef> for ScanEntry {
             name: entry.name.to_owned(),
             pattern: entry.pattern.to_owned(),
             follow: entry.follow,
-            prologue: entry.prologue.map(<[u8]>::to_vec),
             callee_pattern: entry.callee_pattern.map(str::to_owned),
-            pic_entry: entry.pic_entry,
             family: entry.family,
             module: entry.module.to_owned(),
         }
@@ -259,9 +253,7 @@ impl From<(String, RuntimePatternEntry)> for ScanEntry {
             name,
             pattern: entry.pattern,
             follow: entry.follow,
-            prologue: entry.prologue,
             callee_pattern: entry.callee_pattern,
-            pic_entry: entry.pic_entry,
             family: entry.family,
             module: entry.module,
         }

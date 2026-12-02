@@ -1,11 +1,10 @@
 use tracing::{debug, error, warn};
+use vapor_forge_patterns::function_starts::FunctionStarts;
 #[cfg(not(target_arch = "aarch64"))]
 use vapor_forge_patterns::registry::{FollowMode, PatternVariantLookup};
 use vapor_forge_patterns::registry::{PatternArchitecture, PatternLookup};
 #[cfg(not(target_arch = "aarch64"))]
-use vapor_forge_patterns::{
-    find_prologue_upwards, follow_last_call_before_ret, follow_relative_call, Pattern,
-};
+use vapor_forge_patterns::{follow_last_call_before_ret, follow_relative_call, Pattern};
 
 #[cfg(not(target_arch = "aarch64"))]
 const MAX_CALLSITE_MATCHES: usize = 256;
@@ -76,30 +75,22 @@ pub(crate) fn validate_resolved_pattern(
     }
 }
 
-/// Function entries of each code region, by region base. Mach-O images carry
-/// them in `LC_FUNCTION_STARTS`; arm64 `entry` patterns resolve through them.
+/// Function entries of each code region, by region base, decoded from the
+/// image's `LC_FUNCTION_STARTS`. The ULEB128 deltas there cannot be searched
+/// in place, so the decoded list is kept for the life of the process, like
+/// the image it describes.
 #[cfg(target_os = "macos")]
 static FUNCTION_STARTS: std::sync::Mutex<Vec<(usize, &'static [usize])>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(target_os = "macos")]
-pub(crate) fn register_function_starts(base: usize, starts: Vec<usize>) {
+fn register_function_starts(base: usize, starts: Vec<usize>) {
     let mut table = FUNCTION_STARTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if table.iter().all(|(existing, _)| *existing != base) {
         table.push((base, Vec::leak(starts)));
     }
-}
-
-#[cfg(target_os = "macos")]
-fn function_starts(base: usize) -> &'static [usize] {
-    FUNCTION_STARTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .find(|(existing, _)| *existing == base)
-        .map_or(&[], |(_, starts)| starts)
 }
 
 /// The code region of a loaded image, by file name, from dyld.
@@ -125,45 +116,124 @@ pub(crate) fn loaded_image_code(name: &str) -> Option<CodeRegion> {
     })
 }
 
-/// Function entries of `code`, as offsets from its base.
+/// The function-start table of `code`, as offsets from its base.
 #[cfg(target_os = "macos")]
-pub(crate) fn function_starts_of(code: &CodeRegion) -> &'static [usize] {
-    function_starts(code.base)
+pub(crate) fn function_starts_of(code: &CodeRegion) -> FunctionStarts<'static> {
+    FUNCTION_STARTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(existing, _)| *existing == code.base)
+        .map_or_else(FunctionStarts::default, |&(_, starts)| starts.into())
 }
 
-/// Function entries of `code`, as offsets from its base: the image's first
-/// mapping starts with the ELF header (GCC/gold place text and read-only data
-/// in one segment from file offset 0), so the `.eh_frame_hdr` search table is
-/// read from memory.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(crate) fn function_starts_of(code: &CodeRegion) -> &'static [usize] {
-    use std::collections::HashMap;
+/// The function-start table of `code`: the `.eh_frame_hdr` search table of
+/// its module, searched in place in the loader's mapping. Only the table's
+/// location is kept, by region base; a module without a usable table has no
+/// function starts.
+#[cfg(target_os = "linux")]
+pub(crate) fn function_starts_of(code: &CodeRegion) -> FunctionStarts<'static> {
     use std::sync::Mutex;
-    // Kept for the life of the process, like the mapped image it describes.
-    static CACHE: Mutex<Option<HashMap<usize, &'static [usize]>>> = Mutex::new(None);
-    let mut cache = CACHE
+    use vapor_forge_patterns::elf_module::EhFrameHdr;
+
+    static TABLES: Mutex<Vec<(usize, Option<EhFrameHdr<'static>>)>> = Mutex::new(Vec::new());
+    let mut tables = TABLES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let cache = cache.get_or_insert_with(HashMap::new);
-    if let Some(starts) = cache.get(&code.base) {
-        return starts;
-    }
-    let starts = vapor_forge_patterns::elf::ElfImage::parse(code.bytes)
-        .and_then(|image| image.eh_frame_function_starts())
-        .map(|starts| {
-            starts
-                .into_iter()
-                .filter_map(|address| usize::try_from(address).ok())
-                .filter(|&offset| offset < code.bytes.len())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_else(|error| {
-            warn!(%error, "pattern resolver: no function starts in the mapped image");
-            Vec::new()
+    let table = match tables.iter().find(|(base, _)| *base == code.base) {
+        Some(&(_, table)) => table,
+        None => {
+            let table = mapped_module(code)
+                .and_then(|module| module.functions())
+                .inspect_err(|error| {
+                    warn!(%error, "pattern resolver: no function starts in the mapped module");
+                })
+                .ok();
+            tables.push((code.base, table));
+            table
+        }
+    };
+    table.map_or_else(FunctionStarts::default, |table| FunctionStarts::EhFrame {
+        table,
+        code_vaddr: code.base as u64,
+        code_len: code.bytes.len(),
+    })
+}
+
+/// Windows targets are located from `.pdata` by `win_targets`, not through
+/// pattern files, so no table is read here.
+#[cfg(windows)]
+pub(crate) fn function_starts_of(_code: &CodeRegion) -> FunctionStarts<'static> {
+    FunctionStarts::default()
+}
+
+/// The module whose code is `code`, as the loader mapped it, addressed by
+/// absolute address. Only ranges its readable mappings cover are read.
+#[cfg(target_os = "linux")]
+pub(crate) fn mapped_module(
+    code: &CodeRegion,
+) -> Result<vapor_forge_patterns::elf_module::ElfModule<'static>, String> {
+    use vapor_forge_patterns::elf::ElfImage;
+    use vapor_forge_patterns::elf_module::{ElfModule, ModuleSegment};
+
+    let entries = vapor_forge_memory::find_proc_self_maps_targets(
+        crate::client::install::MAX_TARGET_MAPPINGS,
+    )
+    .map_err(|error| format!("proc maps: {error}"))?;
+    let path = entries
+        .iter()
+        .find(|entry| entry.range.base.0 <= code.base && code.base < entry.range.end.0)
+        .map(|entry| entry.path.clone())
+        .ok_or("the code mapping is not listed")?;
+    let mut readable: Vec<(usize, usize)> = entries
+        .iter()
+        .filter(|entry| entry.path == path && entry.permissions.starts_with('r'))
+        .map(|entry| (entry.range.base.0, entry.range.end.0))
+        .collect();
+    readable.sort_unstable();
+    let base = entries
+        .iter()
+        .filter(|entry| entry.path == path && entry.file_offset == 0)
+        .map(|entry| entry.range.base.0)
+        .min()
+        .ok_or("the module header is not mapped")?;
+    let bytes = |start: usize, length: usize| -> Option<&'static [u8]> {
+        let end = start.checked_add(length)?;
+        let mut covered = start;
+        for &(low, high) in &readable {
+            if low <= covered && covered < high {
+                covered = high;
+            }
+        }
+        // SAFETY: the readable mappings of the module cover the whole range.
+        (covered >= end).then(|| unsafe { std::slice::from_raw_parts(start as *const u8, length) })
+    };
+    let first_mapping_end = readable
+        .iter()
+        .find(|&&(low, _)| low == base)
+        .map(|&(_, high)| high)
+        .ok_or("the module header mapping is not readable")?;
+    let header = bytes(base, first_mapping_end - base).ok_or("the module header is unreadable")?;
+    let image = ElfImage::parse(header)?;
+    let mut segments = Vec::new();
+    // Writable segments are left out: Steam changes them while they are read.
+    for load in image.loads.iter().filter(|load| !load.is_writable()) {
+        let start = base
+            .checked_add(usize::try_from(load.vaddr).map_err(|_| "segment address overflows")?)
+            .ok_or("segment address overflows")?;
+        let length = usize::try_from(load.filesz).map_err(|_| "segment size overflows")?;
+        let mapped = bytes(start, length).ok_or("a module segment is not mapped readable")?;
+        segments.push(ModuleSegment {
+            vaddr: start as u64,
+            bytes: mapped,
+            executable: load.is_executable(),
+            writable: false,
         });
-    let starts: &'static [usize] = Vec::leak(starts);
-    cache.insert(code.base, starts);
-    starts
+    }
+    Ok(ElfModule::new(
+        segments,
+        image.eh_frame_hdr_vaddr().map(|vaddr| base as u64 + vaddr),
+    ))
 }
 
 /// Resolve through the shared scan pipeline, which knows arm64 encodings and
@@ -184,9 +254,7 @@ pub(crate) fn resolve_pattern_entry(
             name,
             pattern: variant.pattern(),
             follow: variant.follow(),
-            prologue: variant.prologue_bytes(),
             callee_pattern: variant.callee_pattern(),
-            pic_entry: variant.pic_entry(),
             family: None,
             module: variant.module(),
         })
@@ -195,7 +263,7 @@ pub(crate) fn resolve_pattern_entry(
     let view = CodeView {
         bytes: code.bytes,
         arch: CodeArch::CURRENT,
-        function_starts: function_starts_of(code).into(),
+        function_starts: function_starts_of(code),
         file_offset: 0,
         vaddr: code.base as u64,
     };
@@ -227,90 +295,42 @@ pub(crate) fn resolve_pattern_entry(
     name: &str,
     entry: &PatternLookup<'_>,
 ) -> Option<usize> {
-    for (variant_index, variant) in entry.variants().enumerate() {
-        if let Some(addr) = resolve_pattern_variant(code, name, variant_index, variant) {
-            return Some(addr);
-        }
-    }
-    None
+    entry
+        .variants()
+        .find_map(|variant| resolve_pattern_variant(code, name, variant))
 }
 
 #[cfg(not(target_arch = "aarch64"))]
 fn resolve_pattern_variant(
     code: &CodeRegion,
     name: &str,
-    variant_index: usize,
     entry: PatternVariantLookup<'_>,
 ) -> Option<usize> {
-    let addr = match entry.follow() {
-        FollowMode::None => resolve_entry_match(code, name, entry.module(), entry.pattern())?,
-        FollowMode::Relative => resolve_callee(code, name, entry.pattern())?,
-        FollowMode::Upward => {
-            let prologue = entry.prologue_bytes().or_else(|| {
-                error!(
-                    hook = name,
-                    variant = variant_index,
-                    "upward follow requires prologue bytes"
-                );
-                None
-            })?;
-            resolve_prologue_upwards(code, name, entry.pattern(), prologue)?
+    match entry.follow() {
+        FollowMode::None => resolve_matches(code, name, entry.module(), entry.pattern(), Ok),
+        FollowMode::Branch => resolve_callee(code, name, entry.pattern()),
+        FollowMode::Function => {
+            let starts = function_starts_of(code);
+            resolve_matches(code, name, entry.module(), entry.pattern(), |offset| {
+                starts.function_containing(offset)
+            })
         }
-        FollowMode::Call => resolve_follow_call(code, name, entry)?,
-        FollowMode::Entry => resolve_entry_pushes(code, name, entry.pattern())?,
-    };
-
-    if entry.pic_entry() {
-        find_pic_entry(code, addr)
-    } else {
-        Some(addr)
+        FollowMode::Call => resolve_follow_call(code, name, entry),
     }
 }
 
-/// Resolve a body match, then walk back over the entry's register saves.
+/// Resolve a pattern whose matches lead to functions through `follow`: the
+/// match itself for an entry pattern, the containing function for a body
+/// pattern. Several functions are settled by the entry's registered body
+/// validator, the rule the offline scan and the arm64 resolver apply: GCC can
+/// emit equal copies of one function, of which only one is called.
 #[cfg(not(target_arch = "aarch64"))]
-fn resolve_entry_pushes(code: &CodeRegion, name: &str, pattern_str: &str) -> Option<usize> {
-    let pattern = match Pattern::parse(pattern_str) {
-        Ok(pattern) => pattern,
-        Err(error) => {
-            error!(hook = name, %error, "pattern parse failed");
-            return None;
-        }
-    };
-    let offset = match pattern.find_unique(code.bytes) {
-        Ok(offset) => offset,
-        Err(error) => {
-            warn!(hook = name, %error, "pattern match failed");
-            return None;
-        }
-    };
-    match vapor_forge_patterns::find_entry_pushes(code.bytes, offset, usize::BITS) {
-        Ok(entry) => {
-            let addr = code.base + entry;
-            debug!(
-                hook = name,
-                addr = format_args!("0x{addr:x}"),
-                "entry resolved from register saves"
-            );
-            Some(addr)
-        }
-        Err(error) => {
-            warn!(hook = name, %error, "entry push scan failed");
-            None
-        }
-    }
-}
-
-/// Resolve a pattern that matches the function entry. Several matches are
-/// settled by the entry's registered body validator, the rule the offline
-/// scan and the arm64 resolver apply: GCC can emit equal copies of one
-/// function, of which only one is called.
-#[cfg(not(target_arch = "aarch64"))]
-fn resolve_entry_match(
+fn resolve_matches(
     code: &CodeRegion,
     name: &str,
     module: &str,
     pattern_str: &str,
+    follow: impl Fn(usize) -> Result<usize, String>,
 ) -> Option<usize> {
     let pattern = match Pattern::parse(pattern_str) {
         Ok(pattern) => pattern,
@@ -326,7 +346,21 @@ fn resolve_entry_match(
             return None;
         }
     };
-    let accepted = match matches.as_slice() {
+    let mut functions = Vec::with_capacity(matches.len());
+    for &offset in &matches {
+        match follow(offset) {
+            Ok(function) => functions.push(function),
+            Err(error) => warn!(
+                hook = name,
+                offset = format_args!("0x{offset:x}"),
+                %error,
+                "pattern match leads to no function"
+            ),
+        }
+    }
+    functions.sort_unstable();
+    functions.dedup();
+    let accepted = match functions.as_slice() {
         [] => {
             warn!(hook = name, "pattern match failed: pattern has no match");
             return None;
@@ -334,7 +368,7 @@ fn resolve_entry_match(
         [offset] => vec![*offset],
         _ => {
             let check = vapor_forge_patterns::validators::validator(module, PLATFORM, name)?;
-            matches
+            functions
                 .iter()
                 .copied()
                 .filter(|&offset| check.validate(code.bytes, offset).is_some())
@@ -408,46 +442,6 @@ fn resolve_callee(code: &CodeRegion, name: &str, pattern_str: &str) -> Option<us
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn resolve_prologue_upwards(
-    code: &CodeRegion,
-    name: &str,
-    body_pattern_str: &str,
-    prologue_bytes: &[u8],
-) -> Option<usize> {
-    let body_pattern = match Pattern::parse(body_pattern_str) {
-        Ok(pattern) => pattern,
-        Err(error) => {
-            error!(hook = name, %error, "body pattern parse failed");
-            return None;
-        }
-    };
-    let body_offset = match body_pattern.find_unique(code.bytes) {
-        Ok(offset) => offset,
-        Err(error) => {
-            warn!(hook = name, %error, "body pattern match failed");
-            return None;
-        }
-    };
-
-    match find_prologue_upwards(code.bytes, body_offset, prologue_bytes, 0x10000) {
-        Ok(entry_offset) => {
-            let addr = code.base + entry_offset;
-            debug!(
-                hook = name,
-                body = format_args!("0x{:x}", code.base + body_offset),
-                entry = format_args!("0x{addr:x}"),
-                "prologue resolved"
-            );
-            Some(addr)
-        }
-        Err(error) => {
-            warn!(hook = name, %error, "prologue scan failed");
-            None
-        }
-    }
-}
-
-#[cfg(not(target_arch = "aarch64"))]
 fn resolve_follow_call(
     code: &CodeRegion,
     name: &str,
@@ -510,45 +504,4 @@ fn resolve_follow_call(
         "no matching call target found"
     );
     None
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-fn find_pic_entry(code: &CodeRegion, prologue_addr: usize) -> Option<usize> {
-    if !cfg!(target_pointer_width = "32") {
-        return Some(prologue_addr);
-    }
-    let prologue_offset = prologue_addr.checked_sub(code.base)?;
-    for preamble_len in [10usize, 11] {
-        let Some(candidate_offset) = prologue_offset.checked_sub(preamble_len) else {
-            continue;
-        };
-        if is_pic_preamble(code.bytes, candidate_offset, preamble_len) {
-            return Some(code.base + candidate_offset);
-        }
-    }
-    if code
-        .bytes
-        .get(prologue_offset..prologue_offset + 3)
-        .is_some_and(|bytes| bytes == [0x55, 0x89, 0xe5])
-    {
-        return Some(prologue_addr);
-    }
-    warn!(
-        addr = format_args!("0x{prologue_addr:x}"),
-        "PIC entry preamble not found"
-    );
-    None
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-fn is_pic_preamble(code: &[u8], offset: usize, len: usize) -> bool {
-    let Some(bytes) = code.get(offset..offset + len) else {
-        return false;
-    };
-    bytes[0] == 0xe8
-        && match len {
-            10 => bytes[5] == 0x05,
-            11 => bytes[5] == 0x81 && matches!(bytes[6], 0xc1 | 0xc3 | 0xc5 | 0xc6 | 0xc7),
-            _ => false,
-        }
 }

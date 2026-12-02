@@ -71,48 +71,6 @@ pub fn follow_last_call_before_ret(
     last.ok_or(PatternError::NoCallTarget)
 }
 
-/// Entry of the function containing `offset`: the greatest function start at
-/// or below it. `starts` must be ascending offsets into the same haystack.
-pub fn containing_function(starts: &[usize], offset: usize) -> Result<usize, PatternError> {
-    match starts.binary_search(&offset) {
-        Ok(index) => Ok(starts[index]),
-        Err(0) => Err(PatternError::NoMatch),
-        Err(index) => Ok(starts[index - 1]),
-    }
-}
-
-/// [`crate::find_prologue_upwards`] restricted to instruction boundaries.
-/// `prologue` is in the same reversed scan order.
-pub fn find_prologue_upwards(
-    haystack: &[u8],
-    body_offset: usize,
-    prologue: &[u8],
-    max_scan: usize,
-) -> Result<usize, PatternError> {
-    if prologue.is_empty() || prologue.len() % 4 != 0 {
-        return Err(PatternError::Empty);
-    }
-    let mut entry = body_offset - body_offset % 4;
-    let lowest = body_offset.saturating_sub(max_scan);
-    loop {
-        let end = entry + prologue.len();
-        let matches = haystack.get(entry..end).is_some_and(|window| {
-            window
-                .iter()
-                .rev()
-                .zip(prologue)
-                .all(|(byte, expected)| byte == expected)
-        });
-        if matches {
-            return Ok(entry);
-        }
-        if entry < lowest + 4 || entry < 4 {
-            return Err(PatternError::NoMatch);
-        }
-        entry -= 4;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Instruction decoding for semantic validation
 // ---------------------------------------------------------------------------
@@ -1285,35 +1243,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn finds_the_containing_function() {
-        let starts = [0x10, 0x40, 0x100];
-        assert_eq!(containing_function(&starts, 0x10), Ok(0x10));
-        assert_eq!(containing_function(&starts, 0x3C), Ok(0x10));
-        assert_eq!(containing_function(&starts, 0x200), Ok(0x100));
-        assert_eq!(
-            containing_function(&starts, 0x8),
-            Err(PatternError::NoMatch)
-        );
-    }
-
-    #[test]
-    fn scans_upward_on_instruction_boundaries() {
-        // stp x29, x30, [sp, #-16]! ; mov x29, sp ; nop ; nop
-        let haystack = code(&[
-            0xD503_201F,
-            0xA9BF_7BFD,
-            0x9100_03FD,
-            0xD503_201F,
-            0xD503_201F,
-        ]);
-        let prologue: Vec<u8> = 0xA9BF_7BFDu32.to_le_bytes().into_iter().rev().collect();
-        assert_eq!(find_prologue_upwards(&haystack, 16, &prologue, 64), Ok(4));
-        assert_eq!(
-            find_prologue_upwards(&haystack, 16, &prologue, 8),
-            Err(PatternError::NoMatch)
-        );
-    }
     fn decode_one(word: u32) -> Insn {
         decode(word, 0x1000)
     }

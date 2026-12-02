@@ -2,18 +2,15 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::elf::ElfImage;
+use crate::function_starts::FunctionStarts;
 use crate::macho::{is_macho, MachCpu, MachOImage};
 use crate::registry::{
     select_variants, FollowMode, PatternDef, PatternVariantLookup, RuntimePatternEntry,
     SteamBinaryFamily,
 };
-use crate::{
-    arm64, find_entry_pushes, find_prologue_upwards, follow_last_call_before_ret,
-    follow_relative_call, Pattern,
-};
+use crate::{arm64, follow_last_call_before_ret, follow_relative_call, Pattern};
 
 const FOLLOW_CALL_SCAN_BYTES: usize = 256;
-const UPWARD_SCAN_BYTES: usize = 0x10000;
 
 pub use crate::elf::ElfClass;
 
@@ -61,12 +58,12 @@ impl CodeArch {
 }
 
 /// The code a pattern set is resolved against: an image's executable bytes,
-/// their instruction set, and known function entries as offsets into them.
+/// their instruction set, and its function-start table.
 #[derive(Clone, Debug)]
 pub struct CodeView<'a> {
     pub bytes: &'a [u8],
     pub arch: CodeArch,
-    pub function_starts: std::borrow::Cow<'a, [usize]>,
+    pub function_starts: FunctionStarts<'a>,
     pub file_offset: u64,
     pub vaddr: u64,
 }
@@ -77,39 +74,38 @@ impl<'a> CodeView<'a> {
         Self {
             bytes,
             arch,
-            function_starts: std::borrow::Cow::Borrowed(&[]),
+            function_starts: FunctionStarts::default(),
             file_offset: 0,
             vaddr: 0,
         }
     }
 
     /// The executable code of an ELF file, or the arm64 `__TEXT` segment of
-    /// a Mach-O or universal file.
+    /// a Mach-O or universal file. ELF function starts come from
+    /// `.eh_frame_hdr`, read in place; an image without one has none.
     pub fn from_file(data: &'a [u8]) -> Result<Self, String> {
         if is_macho(data) {
             return Self::from_macho(&MachOImage::parse(data, MachCpu::Arm64)?);
         }
         let image = ElfImage::parse(data)?;
         let segment = image.largest_executable_segment()?;
-        let (arch, function_starts) = if image.is_aarch64() {
-            let starts = image
-                .eh_frame_function_starts()?
-                .into_iter()
-                .filter_map(|address| usize::try_from(address.checked_sub(segment.vaddr)?).ok())
-                .filter(|&offset| offset < segment.bytes.len())
-                .collect::<Vec<_>>();
-            (CodeArch::Arm64, starts)
-        } else {
-            let arch = match segment.elf_class {
-                ElfClass::Elf32 => CodeArch::X86,
-                ElfClass::Elf64 => CodeArch::X86_64,
-            };
-            (arch, Vec::new())
+        let arch = match (image.is_aarch64(), segment.elf_class) {
+            (true, _) => CodeArch::Arm64,
+            (false, ElfClass::Elf32) => CodeArch::X86,
+            (false, ElfClass::Elf64) => CodeArch::X86_64,
+        };
+        let function_starts = match image.eh_frame_hdr_vaddr() {
+            Some(_) => FunctionStarts::EhFrame {
+                table: image.eh_frame_hdr()?,
+                code_vaddr: segment.vaddr,
+                code_len: segment.bytes.len(),
+            },
+            None => FunctionStarts::default(),
         };
         Ok(Self {
             bytes: segment.bytes,
             arch,
-            function_starts: function_starts.into(),
+            function_starts,
             file_offset: segment.file_offset,
             vaddr: segment.vaddr,
         })
@@ -150,9 +146,7 @@ pub struct PatternRef<'a> {
     pub name: &'a str,
     pub pattern: &'a str,
     pub follow: FollowMode,
-    pub prologue: Option<&'a [u8]>,
     pub callee_pattern: Option<&'a str>,
-    pub pic_entry: bool,
     pub family: Option<SteamBinaryFamily>,
     pub module: &'a str,
 }
@@ -163,9 +157,7 @@ impl<'a> From<&'a PatternDef> for PatternRef<'a> {
             name: entry.name,
             pattern: entry.pattern,
             follow: entry.follow,
-            prologue: entry.prologue,
             callee_pattern: entry.callee_pattern,
-            pic_entry: entry.pic_entry,
             family: entry.family,
             module: entry.module,
         }
@@ -181,9 +173,7 @@ impl<'a> PatternRef<'a> {
                 name,
                 pattern: &entry.pattern,
                 follow: entry.follow,
-                prologue: entry.prologue.as_deref(),
                 callee_pattern: entry.callee_pattern.as_deref(),
-                pic_entry: entry.pic_entry,
                 family: entry.family,
                 module: &entry.module,
             },
@@ -197,9 +187,7 @@ impl<'a> From<&'a (String, RuntimePatternEntry)> for PatternRef<'a> {
             name,
             pattern: &entry.pattern,
             follow: entry.follow,
-            prologue: entry.prologue.as_deref(),
             callee_pattern: entry.callee_pattern.as_deref(),
-            pic_entry: entry.pic_entry,
             family: entry.family,
             module: &entry.module,
         }
@@ -500,9 +488,7 @@ pub enum ResolveError {
     Ambiguous(usize),
     VariantConflict(Vec<VariantTarget>),
     Follow(String, usize),
-    MissingPrologue,
     CalleePatternMismatch(usize),
-    PicEntryNotFound,
 }
 
 impl ResolveError {
@@ -546,11 +532,9 @@ impl fmt::Display for ResolveError {
                 Ok(())
             }
             Self::Follow(error, _) => write!(f, "follow failed: {error}"),
-            Self::MissingPrologue => write!(f, "upward follow requires prologue bytes"),
             Self::CalleePatternMismatch(_) => {
                 write!(f, "no call target matched callee_pattern")
             }
-            Self::PicEntryNotFound => write!(f, "PIC entry not found before prologue"),
         }
     }
 }
@@ -576,9 +560,7 @@ fn resolve_entry(
     let match_count = matches.len();
     let target_offset = match (entry.follow, matches.as_slice()) {
         // Every match is a candidate call site; the callee pattern chooses.
-        (FollowMode::Call, _) => {
-            pic_entry(code, entry, resolve_call_target(code, entry, &matches)?)?
-        }
+        (FollowMode::Call, _) => resolve_call_target(code, entry, &matches)?,
         (_, [offset]) => follow_match(code, entry, *offset, match_count)?,
         // The validator judges functions, so each match is followed to its
         // function before one is chosen.
@@ -634,53 +616,25 @@ fn follow_match(
     let haystack = code.bytes;
     let follow_error =
         |error: crate::PatternError| ResolveError::Follow(error.to_string(), match_count);
-    let arm64 = code.arch == CodeArch::Arm64;
-    let target = match entry.follow {
+    Ok(match entry.follow {
         FollowMode::None => offset,
-        FollowMode::Relative if arm64 => {
+        FollowMode::Branch if code.arch == CodeArch::Arm64 => {
             arm64::follow_branch(haystack, offset).map_err(follow_error)?
         }
-        FollowMode::Relative => {
+        FollowMode::Branch => {
             usize::try_from(follow_relative_call(haystack, offset).map_err(follow_error)?)
                 .ok()
                 .filter(|&target| target < haystack.len())
                 .ok_or_else(|| {
-                    ResolveError::Follow("relative target is out of bounds".to_owned(), match_count)
+                    ResolveError::Follow("branch target is out of bounds".to_owned(), match_count)
                 })?
         }
-        FollowMode::Upward => {
-            let prologue = entry.prologue.ok_or(ResolveError::MissingPrologue)?;
-            if arm64 {
-                arm64::find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
-            } else {
-                find_prologue_upwards(haystack, offset, prologue, UPWARD_SCAN_BYTES)
-            }
-            .map_err(follow_error)?
-        }
-        // A body match on arm64 names the function that contains it.
-        FollowMode::Entry if arm64 => {
-            arm64::containing_function(&code.function_starts, offset).map_err(follow_error)?
-        }
-        FollowMode::Entry => find_entry_pushes(haystack, offset, u32::from(code.arch.bits()))
-            .map_err(follow_error)?,
+        FollowMode::Function => code
+            .function_starts
+            .function_containing(offset)
+            .map_err(|error| ResolveError::Follow(error, match_count))?,
         FollowMode::Call => resolve_call_target(code, entry, &[offset])?,
-    };
-    pic_entry(code, entry, target)
-}
-
-/// The PIC entry before `target` for entries that ask for one (x86 only).
-fn pic_entry(
-    code: &CodeView<'_>,
-    entry: &PatternRef<'_>,
-    target: usize,
-) -> Result<usize, ResolveError> {
-    match (entry.pic_entry, code.arch) {
-        (false, _) => Ok(target),
-        (true, CodeArch::X86) => {
-            find_pic_entry(code.bytes, target).ok_or(ResolveError::PicEntryNotFound)
-        }
-        (true, _) => Err(ResolveError::PicEntryNotFound),
-    }
+    })
 }
 
 fn select_match(
@@ -748,33 +702,6 @@ fn resolve_call_target(
     }
 }
 
-fn find_pic_entry(haystack: &[u8], prologue_offset: usize) -> Option<usize> {
-    for offset in [10usize, 11] {
-        let Some(candidate) = prologue_offset.checked_sub(offset) else {
-            continue;
-        };
-        if is_pic_preamble(haystack, candidate, offset) {
-            return Some(candidate);
-        }
-    }
-    haystack
-        .get(prologue_offset..prologue_offset + 3)
-        .is_some_and(|bytes| bytes == [0x55, 0x89, 0xe5])
-        .then_some(prologue_offset)
-}
-
-fn is_pic_preamble(haystack: &[u8], offset: usize, len: usize) -> bool {
-    let Some(bytes) = haystack.get(offset..offset + len) else {
-        return false;
-    };
-    bytes[0] == 0xe8
-        && match len {
-            10 => bytes[5] == 0x05,
-            11 => bytes[5] == 0x81 && matches!(bytes[6], 0xc1 | 0xc3 | 0xc5 | 0xc6 | 0xc7),
-            _ => false,
-        }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,9 +710,7 @@ mod tests {
         name: "Test::VariantConflict",
         pattern: "AA BB",
         follow: FollowMode::None,
-        prologue: None,
         callee_pattern: None,
-        pic_entry: false,
         family: None,
         module: "steamclient",
     };
@@ -794,9 +719,7 @@ mod tests {
         name: "Test::VariantConflict",
         pattern: "CC DD",
         follow: FollowMode::None,
-        prologue: None,
         callee_pattern: None,
-        pic_entry: false,
         family: Some(SteamBinaryFamily::Ordinary),
         module: "steamclient",
     };
@@ -805,9 +728,7 @@ mod tests {
         name: "Test::Ambiguous",
         pattern: "AA BB",
         follow: FollowMode::None,
-        prologue: None,
         callee_pattern: None,
-        pic_entry: false,
         family: None,
         module: "steamclient",
     };
@@ -815,10 +736,8 @@ mod tests {
     static RELATIVE_CALLS: PatternDef = PatternDef {
         name: "Test::RelativeCalls",
         pattern: "E8 ? ? ? ? 88 45",
-        follow: FollowMode::Relative,
-        prologue: None,
+        follow: FollowMode::Branch,
         callee_pattern: None,
-        pic_entry: false,
         family: None,
         module: "steamclient",
     };
@@ -968,14 +887,12 @@ mod tests {
         assert_eq!(report.failures().count(), 3);
     }
 
-    fn arm64_entry(name: &'static str, pattern: &'static str, follow: FollowMode) -> PatternDef {
+    fn pattern_def(name: &'static str, pattern: &'static str, follow: FollowMode) -> PatternDef {
         PatternDef {
             name,
             pattern,
             follow,
-            prologue: None,
             callee_pattern: None,
-            pic_entry: false,
             family: None,
             module: "steamclient",
         }
@@ -997,11 +914,11 @@ mod tests {
         ];
         let image = crate::macho::tests::build_image(&code, &[0x1000, 0x1014]);
         let entries = [
-            arm64_entry("Direct", "FD 7B BF A9 04 00 00 94", FollowMode::None),
+            pattern_def("Direct", "FD 7B BF A9 04 00 00 94", FollowMode::None),
             // `bl` with any immediate, then the mov.
-            arm64_entry("Branch", "? ? ? 94/FC 00 0F 80 52", FollowMode::Relative),
-            arm64_entry("Inside", "20 1E 80 52", FollowMode::Entry),
-            arm64_entry("Called", "FD 7B BF A9 04 00 00 94", FollowMode::Call),
+            pattern_def("Branch", "? ? ? 94/FC 00 0F 80 52", FollowMode::Branch),
+            pattern_def("Inside", "20 1E 80 52", FollowMode::Function),
+            pattern_def("Called", "FD 7B BF A9 04 00 00 94", FollowMode::Call),
         ];
         let refs = entries.iter().map(PatternRef::from).collect::<Vec<_>>();
         let report = scan_module(
@@ -1033,7 +950,7 @@ mod tests {
     fn arm64_matches_must_start_on_instruction_boundaries() {
         // The bytes `0F 80` occur at offset 2 of a word only.
         let haystack = 0x5280_0F00u32.to_le_bytes();
-        let entry = arm64_entry("Unaligned", "0F 80", FollowMode::None);
+        let entry = pattern_def("Unaligned", "0F 80", FollowMode::None);
         let refs = [PatternRef::from(&entry)];
         assert!(matches!(
             resolve_entry_group(&CodeView::raw(&haystack, CodeArch::Arm64), &refs),
@@ -1043,11 +960,31 @@ mod tests {
     }
 
     #[test]
-    fn pic_entry_supports_both_x86_compiler_layouts() {
-        let external_preamble = [0xe8, 0, 0, 0, 0, 0x05, 0, 0, 0, 0, 0x55, 0x89, 0xe5, 0x57];
-        assert_eq!(find_pic_entry(&external_preamble, 10), Some(0));
+    fn x86_function_follow_reads_the_eh_frame_table() {
+        use crate::elf_module::{tests::eh_frame, EhFrameHdr};
 
-        let inline_preamble = [0x55, 0x89, 0xe5, 0x57, 0xe8, 0, 0, 0, 0];
-        assert_eq!(find_pic_entry(&inline_preamble, 0), Some(0));
+        const HDR: u64 = 0x8000;
+        // Code at 0x1000: a function at 0x00, its split-off fragment at 0x40.
+        let mut haystack = [0x90u8; 0x60];
+        haystack[0x10..0x12].copy_from_slice(&[0xAA, 0xBB]);
+        haystack[0x48..0x4a].copy_from_slice(&[0xCC, 0xDD]);
+        let frames = eh_frame(HDR, &[(0x1000, 0x1040, false), (0x1040, 0x1060, true)]);
+        let code = CodeView {
+            function_starts: FunctionStarts::EhFrame {
+                table: EhFrameHdr::parse(&frames, HDR, HDR).unwrap(),
+                code_vaddr: 0x1000,
+                code_len: haystack.len(),
+            },
+            ..CodeView::raw(&haystack, CodeArch::X86)
+        };
+        let body = pattern_def("Body", "AA BB", FollowMode::Function);
+        let result = resolve_entry_group(&code, &[PatternRef::from(&body)]).unwrap();
+        assert_eq!(result.target_offset, 0);
+
+        let cold = pattern_def("Cold", "CC DD", FollowMode::Function);
+        match resolve_entry_group(&code, &[PatternRef::from(&cold)]) {
+            Err(ResolveError::Follow(error, 1)) => assert!(error.contains("split-off"), "{error}"),
+            other => panic!("unexpected result: {other:?}"),
+        }
     }
 }

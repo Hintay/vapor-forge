@@ -110,20 +110,19 @@ fn load_entries(toml_path: &Path, expected_architecture: &str) -> Vec<GeneratedE
 fn generated_entry(entry: &GeneratedEntry) -> String {
     let follow = match entry.follow.as_deref().unwrap_or("none") {
         "none" => "None",
-        "relative" => "Relative",
-        "upward" => "Upward",
+        "branch" => "Branch",
+        "function" => "Function",
         "call" => "Call",
-        "entry" => "Entry",
         other => panic!(
             "unknown follow mode {:?} for pattern {:?}",
             other, entry.name
         ),
     };
-    let prologue = match &entry.prologue {
-        Some(p) => format!("Some(&{:?})", parse_hex_bytes(p)),
-        None => "None".to_owned(),
-    };
     let callee_pattern = match &entry.callee_pattern {
+        Some(_) if follow != "Call" => panic!(
+            "callee_pattern for pattern {:?} needs follow = \"call\"",
+            entry.name
+        ),
         Some(p) => format!("Some({:?})", p),
         None => "None".to_owned(),
     };
@@ -134,8 +133,8 @@ fn generated_entry(entry: &GeneratedEntry) -> String {
         Some(other) => panic!("unknown family {:?} for pattern {:?}", other, entry.name),
     };
     format!(
-        "    crate::registry::PatternDef {{ name: {:?}, pattern: {:?}, follow: crate::registry::FollowMode::{}, prologue: {}, callee_pattern: {}, pic_entry: {}, family: {}, module: {:?} }},\n",
-        entry.name, entry.pattern, follow, prologue, callee_pattern, entry.pic_entry, family, entry.module
+        "    crate::registry::PatternDef {{ name: {:?}, pattern: {:?}, follow: crate::registry::FollowMode::{}, callee_pattern: {}, family: {}, module: {:?} }},\n",
+        entry.name, entry.pattern, follow, callee_pattern, family, entry.module
     )
 }
 
@@ -187,13 +186,6 @@ fn is_commit(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn parse_hex_bytes(hex_str: &str) -> Vec<u8> {
-    hex_str
-        .split_whitespace()
-        .map(|h| u8::from_str_radix(h, 16).unwrap_or_else(|_| panic!("invalid hex: {}", h)))
-        .collect()
-}
-
 // Minimal TOML structures for build.rs (no dependency on the crate's own types)
 #[derive(serde::Deserialize)]
 struct TomlRoot {
@@ -214,9 +206,7 @@ struct TomlHotfix {
 struct TomlEntry {
     pattern: String,
     follow: Option<String>,
-    prologue: Option<String>,
     callee_pattern: Option<String>,
-    pic_entry: Option<bool>,
     variants: Option<Vec<TomlVariant>>,
 }
 
@@ -225,9 +215,7 @@ struct TomlEntry {
 struct TomlVariant {
     pattern: String,
     follow: Option<String>,
-    prologue: Option<String>,
     callee_pattern: Option<String>,
-    pic_entry: Option<bool>,
     /// The family this shape is for; untagged shapes serve every family
     /// without one of its own.
     family: Option<String>,
@@ -239,9 +227,7 @@ struct GeneratedEntry {
     ordinal: usize,
     pattern: String,
     follow: Option<String>,
-    prologue: Option<String>,
     callee_pattern: Option<String>,
-    pic_entry: bool,
     family: Option<String>,
 }
 
@@ -257,9 +243,7 @@ fn push_generated_entries(
         ordinal: 0,
         pattern: entry.pattern.clone(),
         follow: entry.follow.clone(),
-        prologue: entry.prologue.clone(),
         callee_pattern: entry.callee_pattern.clone(),
-        pic_entry: entry.pic_entry.unwrap_or(false),
         family: None,
     });
 
@@ -270,14 +254,10 @@ fn push_generated_entries(
             ordinal: idx + 1,
             pattern: variant.pattern.clone(),
             follow: variant.follow.clone().or_else(|| entry.follow.clone()),
-            prologue: variant.prologue.clone().or_else(|| entry.prologue.clone()),
             callee_pattern: variant
                 .callee_pattern
                 .clone()
                 .or_else(|| entry.callee_pattern.clone()),
-            pic_entry: variant
-                .pic_entry
-                .unwrap_or_else(|| entry.pic_entry.unwrap_or(false)),
             family: variant.family.clone(),
         });
     }

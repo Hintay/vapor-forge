@@ -5,9 +5,15 @@
 # equal VV; AArch64 opcodes rarely fill whole bytes. Matches must start on an
 # instruction boundary.
 #
-# follow modes:
-#   "none": pattern matches the function entry directly
-#   "relative": pattern matches a B/BL; follow it to the target
+# follow modes, the same on every architecture:
+#   "none": the match is the function entry
+#   "branch": the match is a direct branch or call (E8/E9 rel32 on x86, B/BL
+#             on arm64); the target is where it goes
+#   "function": the match lies inside the target; the target is the function
+#               containing it, from the image's function-start table
+#               (.eh_frame_hdr in ELF images, LC_FUNCTION_STARTS in Mach-O)
+#   "call": the match identifies a context; the target is the last direct
+#           call before the next return, optionally checked with callee_pattern
 
 [hotfix]
 format = 1
@@ -138,9 +144,9 @@ follow = "none"
 pattern = "FD 7B B9 A9 03/1F ? ? 90/9F 3F 00 00 71 FD 03 00 91 63 00/03 40/C0 F9 F3 53 01 A9 F4 03 01 2A F5 5B 02 A9"
 
 [steamclient."CUtlMemory::Grow"]
-follow = "relative"
+follow = "branch"
 pattern = "? ? ? 94/FC E0 C3 40 B9 00 04 00 11 ? ? ? 14/FC A0 42 1C 91 01/1F ? ? 90/9F 00 00 01 91 21 00/03 00/C0 91"
 
 [steamui."google::protobuf::RepeatedField<uint32>::Reserve"]
-follow = "relative"
+follow = "branch"
 pattern = "? ? ? 94/FC 20 13 40 F9 E2 37 40 F9 1B 78 22 B8 ? ? ? 14/FC 9F 20 00 71 00/1F ? ? 54 09/1F ? ? 54"

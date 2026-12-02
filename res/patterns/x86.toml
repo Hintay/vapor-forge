@@ -1,14 +1,15 @@
 # Pattern definitions for steamclient.so and steamui.so hook targets.
 # Loaded at runtime. Update this file to adapt to Steam updates.
 #
-# follow modes:
-#   "none": pattern matches the function prologue directly
-#   "relative": pattern matches a call site; follow E8/E9 rel32 to callee
-#   "upward": pattern matches function body; scan upward for prologue bytes
-#   "call": pattern matches a context; scan forward to the last CALL before RET
-#           and optionally validate the callee with callee_pattern
-#   "entry": pattern matches the first byte after the entry's register saves;
-#            scan back over those pushes to the entry
+# follow modes, the same on every architecture:
+#   "none": the match is the function entry
+#   "branch": the match is a direct branch or call (E8/E9 rel32 on x86, B/BL
+#             on arm64); the target is where it goes
+#   "function": the match lies inside the target; the target is the function
+#               containing it, from the image's function-start table
+#               (.eh_frame_hdr in ELF images, LC_FUNCTION_STARTS in Mach-O)
+#   "call": the match identifies a context; the target is the last direct
+#           call before the next return, optionally checked with callee_pattern
 #
 # A [[...variants]] table adds another shape of the same function. Untagged
 # shapes serve steamrt32; `family = "ordinary"` marks an ubuntu12_32 shape, and
@@ -21,7 +22,7 @@ format = 1
 architecture = "x86"
 
 [steamclient."CUser::CheckAppOwnership"]
-follow = "relative"
+follow = "branch"
 pattern = "E8 ? ? ? ? 88 45 ? 83 C4 10 84 C0 0F 84 ? ? ? ? 8B 45 ? 8B 5D ? 80 7D ? 00"
 
 [[steamclient."CUser::CheckAppOwnership".variants]]
@@ -37,12 +38,11 @@ family = "ordinary"
 pattern = "55 89 E5 57 ? ? ? ? ? ? ? ? ? ? ? ? 53 83 C4 80 0F B6 45 14 6A 00 6A 00"
 
 [steamclient."CSteamEngine::SetAPICallResult"]
-follow = "relative"
+follow = "branch"
 pattern = "E8 ? ? ? ? C6 86 ? ? 00 00 01 83 C4 24 5B 5E C3"
 
 [steamclient."CSteamEngine::RegisterInternalCallback"]
-follow = "none"
-pic_entry = true
+follow = "function"
 pattern = "55 89 E5 57 56 E8 ? ? ? ? 81 C6 ? ? ? ? 53 83 EC 2C 8B 45 08 89 45 D4 65 A1 14 00 00 00 89 45 E4 31 C0 0F B6 86 ? ? ? ? 84 C0 0F 84 ? ? ? ?"
 
 [[steamclient."CSteamEngine::RegisterInternalCallback".variants]]
@@ -106,8 +106,7 @@ family = "ordinary"
 pattern = "55 89 E5 57 E8 ? ? ? ? 81 C7 ? ? ? ? 56 53 83 EC 34 6A 01 FF 75 0C 89 FB E8 ? ? ? ?"
 
 [steamclient."CNetPacket::Alloc"]
-follow = "upward"
-prologue = "53 56"
+follow = "function"
 pattern = "8B 10 6A 01 6A 00 68 ? ? ? ? 51 6A ? 50 FF 52 14 83 C4 14 50 89 C6 E8 ? ? ? ? 83 C4 14 89 F0 5B 5E C3"
 
 [steamclient."CNetPacket::Init"]
@@ -132,8 +131,7 @@ follow = "none"
 pattern = "83 7E ? 02 75 ? 80 BE ? ? 00 00 00"
 
 [steamclient."CHTTPRequestJob::Start"]
-follow = "upward"
-prologue = "E5 89 55"
+follow = "function"
 pattern = "F3 0F 7E 47 38 66 0F 6F 8E ? ? ? ? 89 5D ? 8B 57 04 89 45 ? 66 0F D4 C1"
 
 [[steamclient."CHTTPRequestJob::Start".variants]]
@@ -159,7 +157,7 @@ family = "ordinary"
 pattern = "55 E8 ? ? ? ? 81 C5 ? ? ? ? 57 56 53 83 EC 0C 8B 7C 24 20 8B B7 ? 1B 00 00 83 EE 01 79 0F EB 5D"
 
 [steamclient."CUtlMemory::Grow"]
-follow = "relative"
+follow = "branch"
 pattern = "E8 ? ? ? ? 8B 85 ? ? FF FF 83 C4 10 8B 40 ? 89 85 ? ? FF FF 83 C0 01 E9 ? ? ? ? 8D 76 00 83 EC 04 89 F3 FF B5"
 
 [[steamclient."CUtlMemory::Grow".variants]]
@@ -167,8 +165,7 @@ family = "ordinary"
 pattern = "E8 ? ? ? ? 8B 85 04 FF FF FF 83 C4 10 8B 40 54 89 85 FC FE FF FF"
 
 [steamclient."CPackageInfo::GetPackageInfo"]
-follow = "none"
-pic_entry = true
+follow = "function"
 pattern = "55 89 E5 57 56 53 83 EC 3C F3 0F 7E 4D 10 8B 75 0C 89 45 DC 8B 45 08 66 0F 6F C1 66 0F 73 D0 20 66 0F 7E 4D E0 66 0F 7E C7 8B 40 18 83 F8 FF"
 
 [[steamclient."CPackageInfo::GetPackageInfo".variants]]
@@ -176,8 +173,7 @@ family = "ordinary"
 pattern = "55 89 E5 57 56 53 83 EC 3C 8B 55 14 8B 75 0C 89 45 CC 8B 45 10 89 55 DC 89 45 D8 8B 45 08"
 
 [steamclient."CConfigStore::WriteVdfFile"]
-follow = "upward"
-prologue = "53 56 57 55"
+follow = "function"
 pattern = "65 8B 35 14 00 00 00 89 B4 24 DC 00 00 00 8B B4 24 14 01 00 00 8B 94 24 00 01 00 00 8B 84 24 0C 01 00 00"
 
 [[steamclient."CConfigStore::WriteVdfFile".variants]]
@@ -185,14 +181,11 @@ family = "ordinary"
 pattern = "65 8B 0D 14 00 00 00 89 8C 24 DC 00 00 00 31 C9 8B B4 24 14 01 00 00"
 
 [steamclient."CUser::SpawnProcess"]
-follow = "upward"
-prologue = "53 56 57 E5 89 55"
-pic_entry = true
+follow = "function"
 pattern = "80 ? 03 02 C7 85 ? ? FF FF 00 00 00 00 C7 85 ? ? FF FF 00 00 00 00 0F 84"
 
 [steamclient."CUser::BuildSpawnEnvBlock"]
-follow = "none"
-pic_entry = true
+follow = "function"
 pattern = "55 89 E5 57 56 53 81 EC ? 31 00 00 8B ? 20 8B ? 24 89 85 ? ? FF FF 8B 45 0C 8B 7D 08"
 
 [[steamclient."CUser::BuildSpawnEnvBlock".variants]]
@@ -200,14 +193,11 @@ family = "ordinary"
 pattern = "55 89 E5 57 56 53 81 EC ? 31 00 00 8B 4D 24"
 
 [steamclient."SetEnvString"]
-follow = "upward"
-prologue = "53 56 57 E5 89 55"
-pic_entry = true
+follow = "function"
 pattern = "8B 45 D4 8B 40 78 85 C0 0F 84 ? ? ? ? 83 EC 0C FF 75 0C 8B 7D D0 89 FB E8 ? ? ? ? 83 C4 10 6A 01 68 17 04 00 00 50 FF 75 0C E8"
 
 [[steamclient."SetEnvString".variants]]
 follow = "none"
-pic_entry = false
 pattern = "E8 ? ? ? ? 05 ? ? ? ? 55 89 E5 57 56 53 83 EC ? 8B ? 0C 8B ? 08 89 45 ? 8B 45 18"
 
 [[steamclient."SetEnvString".variants]]
@@ -217,7 +207,6 @@ pattern = "8B ? 78 85 ? 0F 84 ? ? ? ? 8B 5D CC 83 EC 0C FF 75 0C E8 ? ? ? ? 83 C
 [[steamclient."SetEnvString".variants]]
 family = "ordinary"
 follow = "none"
-pic_entry = false
 pattern = "E8 ? ? ? ? 05 ? ? ? ? 55 89 E5 57 56 53 83 EC ? 8B 75 0C 8B 7D 08 89 45 ? 8B 45 18 89 45 ? 85 F6 0F 84 ? ? ? ? 83 7D 14 01"
 
 # ---------------------------------------------------------------------------
@@ -231,8 +220,7 @@ pattern = "55 57 56 53 E8 ? ? ? ? 81 C3 ? ? ? ? 83 EC 7C E8 ? ? ? ? 8B 84 24 90 
 # The copy Steam calls takes regparm(3) arguments, spilled first; GCC's
 # cdecl copy is never called.
 [steamui."CSteamUIAppController::FillInAppOverview"]
-follow = "upward"
-prologue = "57 E5 89 55"
+follow = "function"
 pattern = "81 EC AC 00 00 00 89 45 90 89 55 9C 89 4D 98 89 ? 94 65 A1 14 00 00 00 89 45 E4 31 C0 8B ? ? ? 00 00 8B 00 85 C0 0F 85 ? ? ? ? C7 45 B4 00 00 00 00"
 
 [steamui."CSteamApp::IsVisibleInGamesList"]
@@ -257,7 +245,5 @@ follow = "none"
 pattern = "E8 ? ? ? ? 05 ? ? ? ? 55 89 E5 57 56 53 83 EC 4C 8B 5D 10 8B 75 08 89 45 C8 8B 80 ? ? 00 00"
 
 [steamui."CUpdateManager::MarkAppChange"]
-follow = "upward"
-prologue = "E5 89 55"
-pic_entry = true
+follow = "function"
 pattern = "89 45 D4 8B 80 ? ? 00 00 85 ? 0F 94 C1"
