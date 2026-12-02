@@ -1872,9 +1872,10 @@ pattern = "C3 C2 C1 C0"
             ),
             None
         );
+        // arm64 entries are bare thunks, so no hook falls back there.
         assert_eq!(
             adapter_target_or_fallback(crate::client::ticket::TICKET_EXT_DATA_NAME, 0x1000, None),
-            Some(0x1000)
+            (!cfg!(target_arch = "aarch64")).then_some(0x1000)
         );
     }
 }
