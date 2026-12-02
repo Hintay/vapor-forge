@@ -67,6 +67,20 @@ pub(crate) fn latest_release(owner: &str, repo: &str) -> Result<Option<Release>,
         .map_err(|error| format!("GitHub release query failed: {error}"))
 }
 
+/// Download a file of at most `limit` bytes.
+pub(crate) fn download(url: &str, limit: u64) -> Result<Vec<u8>, String> {
+    agent()
+        .get(url)
+        .header("User-Agent", "vapor-forge")
+        .call()
+        .map_err(|error| error.to_string())?
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|error| format!("read failed: {error}"))
+}
+
 /// GET a JSON document; a 404 is `None`.
 fn get_json<T: serde::de::DeserializeOwned>(url: &str, limit: u64) -> Result<Option<T>, String> {
     let response = agent()

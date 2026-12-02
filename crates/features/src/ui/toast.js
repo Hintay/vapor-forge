@@ -529,6 +529,27 @@
           state.pendingDeckyRoute = { target: target, notification: notification };
           return 'pending';
         }
+        if (action.kind === 'vf-update' || action.kind === 'steam-restart') {
+          try {
+            var steam = window.SteamClient;
+            if (action.kind === 'vf-update') {
+              if (!/^[0-9a-f]{64}$/.test(target) || !steam || !steam.Apps ||
+                  typeof steam.Apps.VaporForgeUpdate !== 'function') {
+                return 'rejected';
+              }
+              steam.Apps.VaporForgeUpdate(target);
+            } else {
+              if (!steam || !steam.User || typeof steam.User.StartRestart !== 'function') {
+                return 'rejected';
+              }
+              steam.User.StartRestart(false);
+            }
+            return 'complete';
+          } catch (error) {
+            bridge.log('notification action error: ' + error);
+            return 'rejected';
+          }
+        }
         if (action.kind !== 'steam-url') return 'rejected';
         if (target.indexOf('steam://') !== 0) return 'rejected';
         try {

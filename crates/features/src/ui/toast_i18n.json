@@ -6,7 +6,19 @@
     },
     "update_available": {
       "title": "Vapor Forge",
-      "body": "Version {version} is available"
+      "body": "Version {version} is available. Click to update."
+    },
+    "update_installed": {
+      "title": "Vapor Forge",
+      "body": "Version {version} is installed. Click to restart Steam."
+    },
+    "update_manual": {
+      "title": "Vapor Forge",
+      "body": "Version {version} needs the installer. Click to open the release page."
+    },
+    "update_failed": {
+      "title": "Vapor Forge",
+      "body": "Updating to {version} failed. Click to retry."
     }
   },
   "schinese": {
@@ -16,7 +28,19 @@
     },
     "update_available": {
       "title": "Vapor Forge",
-      "body": "新版本 {version} 已发布"
+      "body": "新版本 {version} 已发布，点击更新"
+    },
+    "update_installed": {
+      "title": "Vapor Forge",
+      "body": "{version} 已安装，点击重启 Steam 生效"
+    },
+    "update_manual": {
+      "title": "Vapor Forge",
+      "body": "{version} 需要用安装程序更新，点击打开发布页面"
+    },
+    "update_failed": {
+      "title": "Vapor Forge",
+      "body": "更新到 {version} 失败，点击重试"
     }
   },
   "tchinese": {
@@ -26,7 +50,19 @@
     },
     "update_available": {
       "title": "Vapor Forge",
-      "body": "新版本 {version} 已發布"
+      "body": "新版本 {version} 已發布，點擊更新"
+    },
+    "update_installed": {
+      "title": "Vapor Forge",
+      "body": "{version} 已安裝，點擊重新啟動 Steam 生效"
+    },
+    "update_manual": {
+      "title": "Vapor Forge",
+      "body": "{version} 需要使用安裝程式更新，點擊開啟發佈頁面"
+    },
+    "update_failed": {
+      "title": "Vapor Forge",
+      "body": "更新到 {version} 失敗，點擊重試"
     }
   },
   "japanese": {
@@ -36,7 +72,19 @@
     },
     "update_available": {
       "title": "Vapor Forge",
-      "body": "新しいバージョン {version} が公開されました"
+      "body": "新しいバージョン {version} が公開されました。クリックして更新"
+    },
+    "update_installed": {
+      "title": "Vapor Forge",
+      "body": "{version} をインストールしました。クリックして Steam を再起動"
+    },
+    "update_manual": {
+      "title": "Vapor Forge",
+      "body": "{version} はインストーラーでの更新が必要です。クリックしてリリースページを開く"
+    },
+    "update_failed": {
+      "title": "Vapor Forge",
+      "body": "{version} への更新に失敗しました。クリックして再試行"
     }
   }
 }

@@ -64,7 +64,7 @@ The installer only writes to your home directory, so it needs no root access and
 - if `~/.env.steam` exists (for example from the Decky Env Editor plugin), adds the libraries to its `LD_AUDIT` line, because that file overrides the drop-in. Other entries on the line are kept.
 - writes `~/.local/share/applications/steam.desktop`, a copy of the system Steam launcher with `LD_AUDIT` added, so Steam started from the application menu loads Vapor Forge too. If you already have this file, the installer leaves it unchanged.
 
-To update, run the install command again, or `./install.sh` from a newer release. `@ uninstall` or `./install.sh uninstall` removes the libraries, the drop-ins, and the launcher, and keeps your configuration in `~/.config/vapor-forge/`. The installer covers the native Steam client; Flatpak Steam is not supported.
+When a newer release is published, Vapor Forge announces it with a Steam notification at startup; clicking it downloads the release, checks it against the signed release manifest, and replaces the installed libraries, which take effect after a Steam restart (`[toast] update = false` turns this off). You can also update by running the install command again, or `./install.sh` from a newer release. `@ uninstall` or `./install.sh uninstall` removes the libraries, the drop-ins, and the launcher, and keeps your configuration in `~/.config/vapor-forge/`. The installer covers the native Steam client; Flatpak Steam is not supported.
 
 ### Manual setup
 

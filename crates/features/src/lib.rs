@@ -20,4 +20,5 @@ pub mod rich_presence;
 pub mod ticket;
 pub mod toast;
 pub mod update_check;
+pub mod updater;
 pub mod valve_filter;

@@ -73,6 +73,7 @@ object = { version = "0.39.1", default-features = false, features = ["read", "st
 once_cell = "1"
 prost = "0.14"
 retour = "0.4.0-alpha.4"
+ring = "0.17"
 structsy = { version = "0.5", features = ["derive"] }
 sha1 = "0.10"
 sha2 = "0.10"

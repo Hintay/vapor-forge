@@ -1,0 +1,471 @@
+//! In-client update from a signed release manifest.
+//!
+//! A release publishes every installed file as its own asset next to
+//! `vapor-forge-manifest.toml`, which lists each file's install path, size and
+//! SHA-256, and an Ed25519 signature over that manifest. The manifest is taken
+//! only when the signature verifies against the key compiled into this build
+//! and it names the release being installed. Files are downloaded beside their
+//! targets and checked before anything is replaced; the running process keeps
+//! its mapping, so the update takes effect when Steam next starts.
+
+use std::path::{Component, Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::github;
+
+/// The install layout this build can update in place. A release with another
+/// layout needs the installer.
+pub const LAYOUT: u32 = 1;
+const MANIFEST: &str = "vapor-forge-manifest.toml";
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_SIGNATURE_BYTES: u64 = 1024;
+const STAGED_SUFFIX: &str = ".vf-new";
+const REPLACED_SUFFIX: &str = ".vf-old";
+const PUBLIC_KEY_HEX: &str = include_str!("../../../res/release-signing.pub");
+
+/// The manifest key for the files this build installs.
+#[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
+const PLATFORM: &str = "linux";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const PLATFORM: &str = "linux-arm64";
+#[cfg(target_os = "macos")]
+const PLATFORM: &str = "macos-arm64";
+#[cfg(windows)]
+const PLATFORM: &str = "windows-x86_64";
+
+#[derive(Debug, serde::Deserialize)]
+struct Manifest {
+    format: u32,
+    version: String,
+    layout: u32,
+    #[serde(default)]
+    files: Vec<ManifestFile>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ManifestFile {
+    platform: String,
+    path: String,
+    asset: String,
+    size: u64,
+    sha256: String,
+}
+
+/// What a release offers this installation.
+#[derive(Debug)]
+pub enum Prepared {
+    /// Every file is downloaded and checked beside its target.
+    Staged(Staged),
+    /// The release cannot be applied in place; the reason says why.
+    NeedsInstaller(String),
+}
+
+/// Downloaded files waiting to replace their targets.
+#[derive(Debug)]
+pub struct Staged {
+    version: String,
+    root: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+impl Staged {
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        for target in &self.files {
+            let _ = std::fs::remove_file(with_suffix(target, STAGED_SUFFIX));
+        }
+    }
+}
+
+/// Download and check release `tag` for the installation whose library lives
+/// in `library_dir`.
+pub fn prepare(tag: &str, library_dir: &Path) -> Result<Prepared, String> {
+    prepare_with(tag, library_dir, &public_key()?, download)
+}
+
+/// Replace the installed files with the staged ones.
+pub fn apply(mut staged: Staged) -> Result<(), String> {
+    let files = std::mem::take(&mut staged.files);
+    for (index, target) in files.iter().enumerate() {
+        if let Err(error) = replace(target) {
+            // Leave the files not yet replaced staged for removal.
+            staged.files = files[index..].to_vec();
+            return Err(format!("{}: {error}", target.display()));
+        }
+    }
+    seal(&staged.root)
+}
+
+/// Remove files a previous update left behind.
+pub fn clean_leftovers(library_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(library_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(STAGED_SUFFIX) || name.ends_with(REPLACED_SUFFIX) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn prepare_with(
+    tag: &str,
+    library_dir: &Path,
+    key: &[u8; 32],
+    fetch: impl Fn(&str, u64) -> Result<Vec<u8>, String>,
+) -> Result<Prepared, String> {
+    let manifest = fetch(MANIFEST, MAX_MANIFEST_BYTES)?;
+    let signature = fetch(&format!("{MANIFEST}.sig"), MAX_SIGNATURE_BYTES)?;
+    verify(key, &manifest, &signature)?;
+    let manifest: Manifest = std::str::from_utf8(&manifest)
+        .map_err(|_| "the manifest is not UTF-8".to_owned())
+        .and_then(|text| toml::from_str(text).map_err(|error| error.to_string()))?;
+    if manifest.format != 1 {
+        return Err(format!(
+            "manifest format {} is unsupported",
+            manifest.format
+        ));
+    }
+    if manifest.version != tag {
+        return Err(format!(
+            "the manifest is for {}, not {tag}",
+            manifest.version
+        ));
+    }
+    if manifest.layout != LAYOUT {
+        return Ok(Prepared::NeedsInstaller(format!(
+            "{tag} uses install layout {}, this installation has {LAYOUT}",
+            manifest.layout
+        )));
+    }
+    let files: Vec<&ManifestFile> = manifest
+        .files
+        .iter()
+        .filter(|file| file.platform == PLATFORM)
+        .collect();
+    if files.is_empty() {
+        return Ok(Prepared::NeedsInstaller(format!(
+            "{tag} has no files for {PLATFORM}"
+        )));
+    }
+    let Some(root) = install_root(library_dir) else {
+        return Ok(Prepared::NeedsInstaller(format!(
+            "{} is not a release installation",
+            library_dir.display()
+        )));
+    };
+
+    let mut staged = Staged {
+        version: tag.to_owned(),
+        root: root.clone(),
+        files: Vec::with_capacity(files.len()),
+    };
+    for file in files {
+        let target = root.join(relative_path(&file.path)?);
+        if !target.is_file() {
+            return Ok(Prepared::NeedsInstaller(format!(
+                "{} is not installed",
+                target.display()
+            )));
+        }
+        let data = fetch(&file.asset, file.size)?;
+        if data.len() as u64 != file.size || hex(&Sha256::digest(&data)) != file.sha256 {
+            return Err(format!("{} does not match the manifest", file.asset));
+        }
+        let path = with_suffix(&target, STAGED_SUFFIX);
+        staged.files.push(target.clone());
+        write_executable(&path, &data).map_err(|error| format!("{}: {error}", path.display()))?;
+    }
+    Ok(Prepared::Staged(staged))
+}
+
+fn verify(key: &[u8; 32], message: &[u8], signature: &[u8]) -> Result<(), String> {
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+        .verify(message, signature)
+        .map_err(|_| "the manifest signature does not verify".to_owned())
+}
+
+fn public_key() -> Result<[u8; 32], String> {
+    parse_key(PUBLIC_KEY_HEX).ok_or_else(|| "the release signing key is malformed".to_owned())
+}
+
+fn parse_key(text: &str) -> Option<[u8; 32]> {
+    let text = text.trim();
+    if text.len() != 64 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (index, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
+    }
+    Some(key)
+}
+
+fn download(asset: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let url = format!(
+        "https://github.com/{}/{}/releases/download/{}",
+        github::OWNER,
+        github::REPO,
+        asset
+    );
+    github::download(&url, limit).map_err(|error| format!("{asset}: {error}"))
+}
+
+/// The directory the manifest's paths are relative to.
+fn install_root(library_dir: &Path) -> Option<PathBuf> {
+    if cfg!(windows) {
+        return Some(library_dir.to_path_buf());
+    }
+    if cfg!(target_os = "macos") {
+        // Vapor Forge Steam.app/Contents/Resources
+        let contents = library_dir.parent()?;
+        return (library_dir.file_name()? == "Resources" && contents.file_name()? == "Contents")
+            .then(|| contents.parent().map(Path::to_path_buf))
+            .flatten();
+    }
+    // vapor-forge/{i686,x86_64}
+    let arch = library_dir.file_name()?.to_str()?;
+    matches!(arch, "i686" | "x86_64" | "aarch64")
+        .then(|| library_dir.parent().map(Path::to_path_buf))
+        .flatten()
+}
+
+/// A manifest path made only of plain components.
+fn relative_path(path: &str) -> Result<&Path, String> {
+    let relative = Path::new(path);
+    let plain = !path.is_empty()
+        && relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)));
+    plain
+        .then_some(relative)
+        .ok_or_else(|| format!("manifest path {path:?} is not a plain relative path"))
+}
+
+fn replace(target: &Path) -> std::io::Result<()> {
+    let staged = with_suffix(target, STAGED_SUFFIX);
+    if cfg!(windows) {
+        // A loaded DLL cannot be overwritten but can be renamed.
+        let replaced = with_suffix(target, REPLACED_SUFFIX);
+        let _ = std::fs::remove_file(&replaced);
+        std::fs::rename(target, &replaced)?;
+        if let Err(error) = std::fs::rename(&staged, target) {
+            let _ = std::fs::rename(&replaced, target);
+            return Err(error);
+        }
+        Ok(())
+    } else {
+        std::fs::rename(&staged, target)
+    }
+}
+
+/// Re-seal the app bundle after its library changed.
+fn seal(root: &Path) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let status = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--sign", "-"])
+        .arg(root)
+        .status()
+        .map_err(|error| format!("codesign could not run: {error}"))?;
+    status
+        .success()
+        .then_some(())
+        .ok_or_else(|| format!("codesign failed: {status}"))
+}
+
+fn write_executable(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::collections::HashMap;
+
+    struct Release {
+        key: [u8; 32],
+        assets: HashMap<String, Vec<u8>>,
+    }
+
+    impl Release {
+        fn new(manifest: &str, files: &[(&str, &[u8])]) -> Self {
+            let rng = ring::rand::SystemRandom::new();
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+            let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let mut assets: HashMap<String, Vec<u8>> = files
+                .iter()
+                .map(|(name, data)| ((*name).to_owned(), data.to_vec()))
+                .collect();
+            assets.insert(MANIFEST.to_owned(), manifest.as_bytes().to_vec());
+            assets.insert(
+                format!("{MANIFEST}.sig"),
+                pair.sign(manifest.as_bytes()).as_ref().to_vec(),
+            );
+            Self {
+                key: pair.public_key().as_ref().try_into().unwrap(),
+                assets,
+            }
+        }
+
+        fn prepare(&self, tag: &str, library_dir: &Path) -> Result<Prepared, String> {
+            prepare_with(tag, library_dir, &self.key, |asset, limit| {
+                let data = self.assets.get(asset).ok_or(format!("{asset}: 404"))?;
+                (data.len() as u64 <= limit)
+                    .then(|| data.clone())
+                    .ok_or(format!("{asset}: too large"))
+            })
+        }
+    }
+
+    fn manifest(version: &str, layout: u32, path: &str, data: &[u8]) -> String {
+        format!(
+            "format = 1\nversion = \"{version}\"\ncommit = \"c\"\nlayout = {layout}\n\n\
+             [[files]]\nplatform = \"{PLATFORM}\"\npath = \"{path}\"\nasset = \"a\"\n\
+             size = {}\nsha256 = \"{}\"\n",
+            data.len(),
+            hex(&Sha256::digest(data))
+        )
+    }
+
+    /// An installation laid out the way this platform's release installs it.
+    fn installation() -> (tempfile::TempDir, PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let (library_dir, path) = if cfg!(windows) {
+            (dir.path().to_path_buf(), "version.dll".to_owned())
+        } else if cfg!(target_os = "macos") {
+            (
+                dir.path().join("VF.app/Contents/Resources"),
+                "Contents/Resources/libvapor_forge.dylib".to_owned(),
+            )
+        } else {
+            (
+                dir.path().join("x86_64"),
+                "x86_64/libvapor_forge.so".to_owned(),
+            )
+        };
+        let root = install_root(&library_dir).unwrap();
+        std::fs::create_dir_all(&library_dir).unwrap();
+        std::fs::write(root.join(&path), b"old").unwrap();
+        (dir, library_dir, path)
+    }
+
+    #[test]
+    fn a_signed_release_is_staged_beside_its_targets() {
+        let (_dir, library_dir, path) = installation();
+        let release = Release::new(&manifest("v2", LAYOUT, &path, b"new"), &[("a", b"new")]);
+        let Prepared::Staged(staged) = release.prepare("v2", &library_dir).unwrap() else {
+            panic!("not staged");
+        };
+        let target = install_root(&library_dir).unwrap().join(&path);
+        assert_eq!(
+            std::fs::read(with_suffix(&target, STAGED_SUFFIX)).unwrap(),
+            b"new"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert_eq!(staged.version(), "v2");
+        drop(staged);
+        assert!(!with_suffix(&target, STAGED_SUFFIX).exists());
+    }
+
+    #[test]
+    fn replacing_swaps_the_staged_file_in() {
+        let (_dir, library_dir, path) = installation();
+        let target = install_root(&library_dir).unwrap().join(&path);
+        std::fs::write(with_suffix(&target, STAGED_SUFFIX), b"new").unwrap();
+        replace(&target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!with_suffix(&target, STAGED_SUFFIX).exists());
+        clean_leftovers(target.parent().unwrap());
+        assert!(!with_suffix(&target, REPLACED_SUFFIX).exists());
+    }
+
+    #[test]
+    fn a_tampered_manifest_is_rejected() {
+        let (_dir, library_dir, path) = installation();
+        let mut release = Release::new(&manifest("v2", LAYOUT, &path, b"new"), &[("a", b"new")]);
+        release.assets.get_mut(MANIFEST).unwrap()[0] ^= 1;
+        let error = release.prepare("v2", &library_dir).unwrap_err();
+        assert!(error.contains("signature"), "{error}");
+    }
+
+    #[test]
+    fn a_file_that_does_not_match_its_hash_is_rejected() {
+        let (_dir, library_dir, path) = installation();
+        let release = Release::new(&manifest("v2", LAYOUT, &path, b"new"), &[("a", b"bad")]);
+        let error = release.prepare("v2", &library_dir).unwrap_err();
+        assert!(error.contains("does not match"), "{error}");
+    }
+
+    #[test]
+    fn a_manifest_for_another_release_is_rejected() {
+        let (_dir, library_dir, path) = installation();
+        let release = Release::new(&manifest("v1", LAYOUT, &path, b"new"), &[("a", b"new")]);
+        let error = release.prepare("v2", &library_dir).unwrap_err();
+        assert!(error.contains("for v1"), "{error}");
+    }
+
+    #[test]
+    fn another_layout_needs_the_installer() {
+        let (_dir, library_dir, path) = installation();
+        let release = Release::new(&manifest("v2", LAYOUT + 1, &path, b"new"), &[("a", b"new")]);
+        assert!(matches!(
+            release.prepare("v2", &library_dir).unwrap(),
+            Prepared::NeedsInstaller(_)
+        ));
+    }
+
+    #[test]
+    fn a_development_library_needs_the_installer() {
+        let dir = tempfile::tempdir().unwrap();
+        let library_dir = dir.path().join("target/release");
+        let release = Release::new(&manifest("v2", LAYOUT, "x", b"new"), &[("a", b"new")]);
+        if cfg!(windows) {
+            return;
+        }
+        assert!(matches!(
+            release.prepare("v2", &library_dir).unwrap(),
+            Prepared::NeedsInstaller(_)
+        ));
+    }
+
+    #[test]
+    fn manifest_paths_must_stay_inside_the_installation() {
+        for path in ["../escape", "/abs", "", "a/../../b"] {
+            assert!(relative_path(path).is_err(), "{path}");
+        }
+        assert!(relative_path("x86_64/libvapor_forge.so").is_ok());
+    }
+
+    #[test]
+    fn the_shipped_public_key_parses() {
+        assert!(public_key().is_ok());
+        assert!(parse_key("00").is_none());
+    }
+}

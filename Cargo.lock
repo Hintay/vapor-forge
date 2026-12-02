@@ -1368,11 +1368,13 @@ version = "0.1.0"
 dependencies = [
  "fs2",
  "prost",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
+ "toml",
  "tracing",
  "ureq",
  "vapor-forge-config",

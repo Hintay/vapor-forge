@@ -16,7 +16,20 @@ pub(super) fn drain() {
         return;
     }
 
-    pump_cloud_conflicts(&windows);
+    let callbacks: Vec<_> = crate::ui::reverse_bridge::take_callbacks()
+        .into_iter()
+        .filter(|callback| {
+            windows
+                .iter()
+                .any(|(_, generation)| *generation == callback.window_generation)
+        })
+        .collect();
+    for callback in &callbacks {
+        if callback.kind == crate::ui::reverse_bridge::CallbackKind::Update {
+            vapor_forge_features::update_check::accept(callback.as_str());
+        }
+    }
+    pump_cloud_conflicts(&windows, &callbacks);
 
     let toasts = vapor_forge_features::toast::take_pending();
     for (index, toast) in toasts.iter().enumerate() {
@@ -83,18 +96,15 @@ fn execute_on_window(window: usize, generation: u64, script: &str) -> ExecutionR
     }
 }
 
-fn pump_cloud_conflicts(windows: &[(usize, u64)]) {
+fn pump_cloud_conflicts(
+    windows: &[(usize, u64)],
+    callbacks: &[crate::ui::reverse_bridge::CallbackToken],
+) {
     let Some(queue) = crate::netpacket::cloud_rpc_queue() else {
         return;
     };
 
-    for callback in crate::ui::reverse_bridge::take_callbacks() {
-        if !windows
-            .iter()
-            .any(|(_, generation)| *generation == callback.window_generation)
-        {
-            continue;
-        }
+    for callback in callbacks {
         let context = conflict_context(callback.window_generation);
         match callback.kind {
             crate::ui::reverse_bridge::CallbackKind::Receipt => {
@@ -114,6 +124,7 @@ fn pump_cloud_conflicts(windows: &[(usize, u64)]) {
                     "steamui: cloud conflict delivery retry"
                 );
             }
+            crate::ui::reverse_bridge::CallbackKind::Update => {}
             crate::ui::reverse_bridge::CallbackKind::Choice => {
                 let result = queue.submit_conflict_choice(callback.as_str(), context);
                 tracing::info!(

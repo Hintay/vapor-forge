@@ -50,6 +50,9 @@ pub enum ToastAction {
     Dismiss,
     OpenSteamUrl(String),
     OpenDeckyRoute(String),
+    /// Accept the update offered under this token.
+    Update(String),
+    RestartSteam,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -143,13 +146,17 @@ impl ToastAction {
             Self::Dismiss => "dismiss",
             Self::OpenSteamUrl(_) => "steam-url",
             Self::OpenDeckyRoute(_) => "decky-route",
+            Self::Update(_) => "vf-update",
+            Self::RestartSteam => "steam-restart",
         }
     }
 
     fn target(&self) -> &str {
         match self {
-            Self::Dismiss => "",
-            Self::OpenSteamUrl(target) | Self::OpenDeckyRoute(target) => target,
+            Self::Dismiss | Self::RestartSteam => "",
+            Self::OpenSteamUrl(target) | Self::OpenDeckyRoute(target) | Self::Update(target) => {
+                target
+            }
         }
     }
 }
@@ -255,19 +262,69 @@ pub fn show_init_toast(config: &RuntimeConfig) {
 }
 
 /// Announce a published release newer than this build; activating the toast
-/// opens `release_url` in the Steam browser.
-pub fn show_update_toast(version: &str, release_url: &str) {
+/// accepts the update offered under `token`.
+pub fn show_update_offer(version: &str, token: &str) {
+    show_update_toast(
+        ToastKind::Info,
+        "update_available",
+        &format!("Version {version} is available. Click to update."),
+        version,
+        ToastAction::Update(token.to_owned()),
+    );
+}
+
+/// The update is installed and takes effect when Steam restarts.
+pub fn show_update_installed(version: &str) {
+    show_update_toast(
+        ToastKind::Info,
+        "update_installed",
+        &format!("Version {version} is installed. Click to restart Steam."),
+        version,
+        ToastAction::RestartSteam,
+    );
+}
+
+/// The release cannot be installed in place; activating the toast opens its
+/// release page.
+pub fn show_update_manual(version: &str, release_url: &str) {
+    show_update_toast(
+        ToastKind::Warning,
+        "update_manual",
+        &format!("Version {version} needs the installer. Click to open the release page."),
+        version,
+        ToastAction::OpenSteamUrl(format!("steam://openurl/{release_url}")),
+    );
+}
+
+/// The update failed; activating the toast retries it under `token`.
+pub fn show_update_failed(version: &str, token: &str) {
+    show_update_toast(
+        ToastKind::Error,
+        "update_failed",
+        &format!("Updating to {version} failed. Click to retry."),
+        version,
+        ToastAction::Update(token.to_owned()),
+    );
+}
+
+fn show_update_toast(
+    kind: ToastKind,
+    message_key: &str,
+    body: &str,
+    version: &str,
+    action: ToastAction,
+) {
     enqueue_toast(
         ToastRequest::new(
-            ToastKind::Info,
+            kind,
             ToastStyle::Banner,
             DEFAULT_TITLE,
-            &format!("Version {version} is available"),
+            body,
             ToastLogo::Default,
             UPDATE_DURATION_MS,
-            ToastAction::OpenSteamUrl(format!("steam://openurl/{release_url}")),
+            action,
         )
-        .with_message_key("update_available")
+        .with_message_key(message_key)
         .with_param("version", version),
     );
 }

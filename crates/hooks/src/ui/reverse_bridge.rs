@@ -16,6 +16,7 @@ const RESOLVE_METHOD: &[u8] = b"Apps.VaporForgeResolveCloudConflict\0";
 const CONFIRM_METHOD: &[u8] = b"Apps.VaporForgeConfirmCloudConflict\0";
 const RETRY_METHOD: &[u8] = b"Apps.VaporForgeRetryCloudConflict\0";
 const READY_METHOD: &[u8] = b"Apps.VaporForgeConfirmUIBridge\0";
+const UPDATE_METHOD: &[u8] = b"Apps.VaporForgeUpdate\0";
 const READY_SIGNAL: &[u8] = b"cloud-conflict-ready";
 const URL_METHOD: &[u8] = b"URL.ExecuteSteamURL";
 const CONTINUE_METHOD: &[u8] = b"Apps.ContinueGameAction";
@@ -40,6 +41,8 @@ pub(super) enum CallbackKind {
     Choice,
     Receipt,
     Retry,
+    /// The user accepted an offered update.
+    Update,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -222,11 +225,12 @@ fn register_window(original: RegisterJsMethodFn, window: usize) {
         }
         state.generation
     };
-    let methods: [(&[u8], StringCallbackFn); 4] = [
+    let methods: [(&[u8], StringCallbackFn); 5] = [
         (RESOLVE_METHOD, receive_choice),
         (CONFIRM_METHOD, receive_receipt),
         (RETRY_METHOD, receive_retry),
         (READY_METHOD, receive_ready),
+        (UPDATE_METHOD, receive_update),
     ];
     let mut bindings: Vec<*mut StringBinding> = Vec::with_capacity(methods.len());
     for _ in &methods {
@@ -293,6 +297,11 @@ unsafe extern "C" fn receive_receipt(context: *mut c_void, token: *const c_char)
 unsafe extern "C" fn receive_retry(context: *mut c_void, token: *const c_char) {
     // SAFETY: Steam supplies the registered binding context and one string argument.
     unsafe { receive_token(context, token, CallbackKind::Retry) };
+}
+
+unsafe extern "C" fn receive_update(context: *mut c_void, token: *const c_char) {
+    // SAFETY: Steam supplies the registered binding context and one string argument.
+    unsafe { receive_token(context, token, CallbackKind::Update) };
 }
 
 unsafe extern "C" fn receive_ready(context: *mut c_void, signal: *const c_char) {
@@ -810,6 +819,7 @@ mod tests {
             CallbackKind::Choice,
             CallbackKind::Receipt,
             CallbackKind::Retry,
+            CallbackKind::Update,
         ] {
             enqueue_callback(CallbackToken {
                 bytes,
@@ -819,10 +829,11 @@ mod tests {
         }
 
         let callbacks = take_callbacks();
-        assert_eq!(callbacks.len(), 3);
+        assert_eq!(callbacks.len(), 4);
         assert_eq!(callbacks[0].kind, CallbackKind::Choice);
         assert_eq!(callbacks[1].kind, CallbackKind::Receipt);
         assert_eq!(callbacks[2].kind, CallbackKind::Retry);
+        assert_eq!(callbacks[3].kind, CallbackKind::Update);
         reset_registry();
     }
 }

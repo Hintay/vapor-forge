@@ -26,6 +26,7 @@ pub(crate) enum DebugCommand<'a> {
     NativeInject,
     NativeInjectSelf,
     Toast(ToastArgs<'a>),
+    UpdateOffer(&'a str),
     Unknown(&'a str),
 }
 
@@ -82,6 +83,14 @@ fn dispatch_local(target: DebugTarget, command: &str, json: bool) -> String {
         DebugCommand::NativeInject => native_inject_response(json),
         DebugCommand::NativeInjectSelf => native_inject_self_response(json),
         DebugCommand::Toast(args) => queue_toast_command(target, args),
+        DebugCommand::UpdateOffer(tag) => {
+            vapor_forge_features::update_check::offer_release(
+                tag,
+                crate::platform::own_library_dir(),
+            );
+            request_target_pump(DebugTarget::SteamUi);
+            format!("ok offered {tag}")
+        }
         DebugCommand::Unknown(command) => format!("err unknown command: {command}"),
     }
 }
@@ -155,6 +164,9 @@ pub(crate) fn parse_command(command: &str) -> DebugCommand<'_> {
     }
     if let Some(args) = trimmed.strip_prefix("toast ") {
         return DebugCommand::Toast(ToastArgs::Fields(args));
+    }
+    if let Some(tag) = trimmed.strip_prefix("update-offer ") {
+        return DebugCommand::UpdateOffer(tag.trim());
     }
     DebugCommand::Unknown(trimmed)
 }
@@ -246,6 +258,7 @@ fn help_response() -> String {
     out.push_str(
         "  toast [args]          queue a toast notification, optionally with --steam-url\n",
     );
+    out.push_str("  update-offer TAG      offer the update to release TAG as a toast\n");
     out.push('\n');
     out.push_str("  Add --json to any command for machine-readable output.\n");
     out.push_str("  Prefix with steamui/steamclient to select target.");

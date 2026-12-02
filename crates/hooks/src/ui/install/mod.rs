@@ -454,7 +454,7 @@ fn install_resolved(
     if conflict_bridge_installed {
         let config = crate::client::install::config();
         vapor_forge_features::toast::show_init_toast(&config);
-        vapor_forge_features::update_check::spawn(&config);
+        vapor_forge_features::update_check::spawn(&config, crate::platform::own_library_dir());
     }
 
     if !all_found {
