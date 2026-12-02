@@ -18,10 +18,14 @@
     bridge.registerFeatureOnce('update-dialog', function(bridge) {
       const state = {
         jsx: null,
+        react: null,
+        focusable: null,
         modal: null,
         windowStore: null,
         /** @type {UpdateState|null} */
         update: null,
+        /** Re-renders the open dialog with the current state. */
+        refresh: null,
         root: null,
         handle: null,
         opening: false,
@@ -77,6 +81,7 @@
         const handle = state.handle;
         state.handle = null;
         state.root = null;
+        state.refresh = null;
         try {
           if (handle && typeof handle.Close === 'function') handle.Close();
         } catch (_) {}
@@ -100,7 +105,7 @@
           bridge.log('update start error: ' + error);
           state.update = Object.assign({}, update, { phase: 'failed', detail: String(error) });
         }
-        paint();
+        notify();
       }
 
       function restartSteam() {
@@ -157,11 +162,8 @@
         }
       }
 
-      function element(doc, tag, style, text) {
-        const node = doc.createElement(tag);
-        Object.assign(node.style, style);
-        if (text != null) node.textContent = text;
-        return node;
+      function notify() {
+        if (typeof state.refresh === 'function') state.refresh(state.update);
       }
 
       /** Markdown inline markup reduced to its text. */
@@ -172,103 +174,132 @@
           .replace(/(\*\*|__)(.*?)\1/g, '$2');
       }
 
-      /** The release notes as text: headings, list items and paragraphs. */
-      function appendNotes(doc, container, markdown) {
-        String(markdown).replace(/\r\n/g, '\n').split('\n').forEach(function(line) {
+      /** The release notes as elements: headings, list items and paragraphs. */
+      function notesElements(markdown) {
+        const jsx = state.jsx;
+        return String(markdown).replace(/\r\n/g, '\n').split('\n').map(function(line, index) {
           const heading = /^#{1,6}\s+(.*)$/.exec(line);
           const item = /^(\s*)[-*+]\s+(.*)$/.exec(line);
           if (heading) {
-            container.appendChild(element(doc, 'div', {
-              fontSize: '14px', fontWeight: '600', color: '#f2f2f2', margin: '10px 0 4px'
-            }, plainInline(heading[1])));
-          } else if (item) {
-            const indent = 14 + Math.min(item[1].length, 8) * 6;
-            const row = element(doc, 'div', {
-              paddingLeft: indent + 'px', textIndent: '-12px', margin: '2px 0'
-            }, '\u2022 ' + plainInline(item[2]));
-            container.appendChild(row);
-          } else if (line.trim()) {
-            container.appendChild(element(doc, 'div', { margin: '2px 0' }, plainInline(line)));
-          } else {
-            container.appendChild(element(doc, 'div', { height: '6px' }));
+            return jsx.jsx('div', {
+              style: { fontSize: '14px', fontWeight: '600', color: '#f2f2f2', margin: '10px 0 4px' },
+              children: plainInline(heading[1])
+            }, index);
           }
+          if (item) {
+            const indent = 14 + Math.min(item[1].length, 8) * 6;
+            return jsx.jsx('div', {
+              style: { paddingLeft: indent + 'px', textIndent: '-12px', margin: '2px 0' },
+              children: '• ' + plainInline(item[2])
+            }, index);
+          }
+          if (line.trim()) {
+            return jsx.jsx('div', { style: { margin: '2px 0' }, children: plainInline(line) }, index);
+          }
+          return jsx.jsx('div', { style: { height: '6px' } }, index);
         });
       }
 
-      // The dialog is painted into its root directly, so a state change
-      // updates the open dialog in place.
-      function paint() {
-        const root = state.root;
-        const update = state.update;
-        if (!root || !update) return;
-        const doc = root.ownerDocument;
-        root.textContent = '';
-        root.appendChild(element(doc, 'div', {
-          fontSize: '22px', fontWeight: '600', marginBottom: '6px'
-        }, translate('title')));
-        root.appendChild(element(doc, 'div', {
-          color: '#b8bdc3', fontSize: '14px', marginBottom: '14px'
-        }, translate('versions', { current: update.current, version: update.version })));
-        const notes = element(doc, 'div', {
-          flex: '1 1 auto', minHeight: '120px', overflow: 'auto', wordBreak: 'break-word',
-          padding: '12px 14px', backgroundColor: '#292d33', border: '1px solid #3d434b',
-          borderRadius: '3px', color: '#d6d9dc', fontSize: '13px', lineHeight: '19px'
-        });
-        if (update.notes) appendNotes(doc, notes, update.notes);
-        else notes.textContent = translate('no_notes');
-        root.appendChild(notes);
+      // Buttons are Steam's own focusable panels, so a controller can reach
+      // them: activation covers both the mouse and the A button, and the
+      // highlighted one carries the gpfocus class.
+      const FOCUS_CSS =
+        '[data-vapor-update] .vf-update-button.gpfocus{outline:2px solid #fff;outline-offset:2px}' +
+        '[data-vapor-update] .vf-update-notes.gpfocus{border-color:#66c0f4 !important}';
+
+      function UpdateBody(props) {
+        const jsx = state.jsx;
+        const React = state.react;
+        const Focusable = state.focusable;
+        const [update, setUpdate] = React.useState(state.update);
+        React.useEffect(function() {
+          state.refresh = setUpdate;
+          return function() {
+            if (state.refresh === setUpdate) state.refresh = null;
+          };
+        }, []);
+        if (!update) return null;
         const status = statusFor(update);
-        root.appendChild(element(doc, 'div', {
-          minHeight: '20px', marginTop: '12px', fontSize: '13px',
-          color: update.phase === 'failed' ? '#ff7b72'
-            : update.phase === 'installed' ? '#8bc53f' : '#ffb454'
-        }, status));
-        const row = element(doc, 'div', {
-          display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '12px'
+        const buttons = buttonsFor(update).map(function(button) {
+          return jsx.jsx(Focusable, {
+            className: 'vf-update-button',
+            onActivate: button.run,
+            autoFocus: !!button.primary,
+            style: {
+              minWidth: '96px', height: '38px', padding: '0 16px', borderRadius: '3px',
+              cursor: 'pointer', fontSize: '14px', color: '#fff', display: 'flex',
+              alignItems: 'center', justifyContent: 'center', boxSizing: 'border-box',
+              border: button.primary ? '0' : '1px solid #69727d',
+              backgroundColor: button.primary ? '#1a9fff' : '#343941',
+              fontWeight: button.primary ? '600' : '400'
+            },
+            children: translate(button.label)
+          }, update.phase + ':' + button.label);
         });
-        buttonsFor(update).forEach(function(button) {
-          const node = element(doc, 'button', {
-            minWidth: '96px', height: '38px', padding: '0 16px', borderRadius: '3px',
-            cursor: 'pointer', fontSize: '14px', color: '#fff',
-            border: button.primary ? '0' : '1px solid #69727d',
-            backgroundColor: button.primary ? '#1a9fff' : '#343941',
-            fontWeight: button.primary ? '600' : '400'
-          }, translate(button.label));
-          node.type = 'button';
-          node.addEventListener('click', button.run);
-          row.appendChild(node);
+        return jsx.jsxs(Focusable, {
+          'data-vapor-update': '1',
+          'flow-children': 'column',
+          onCancel: closeDialog,
+          ref: function(node) { state.root = node && (node.nodeType ? node : null); },
+          style: {
+            width: 'min(600px, calc(100vw - 48px))', height: 'calc(100vh - 48px)',
+            maxHeight: '480px', display: 'flex', flexDirection: 'column',
+            backgroundColor: '#202328', color: '#f2f2f2', boxSizing: 'border-box',
+            padding: '24px', fontFamily: 'Motiva Sans, Arial, sans-serif',
+            boxShadow: '0 12px 48px rgba(0, 0, 0, 0.6)'
+          },
+          children: [
+            jsx.jsx('style', { children: FOCUS_CSS }, 'css'),
+            jsx.jsx('div', {
+              style: { fontSize: '22px', fontWeight: '600', marginBottom: '6px' },
+              children: translate('title')
+            }, 'title'),
+            jsx.jsx('div', {
+              style: { color: '#b8bdc3', fontSize: '14px', marginBottom: '14px' },
+              children: translate('versions', { current: update.current, version: update.version })
+            }, 'versions'),
+            jsx.jsx(Focusable, {
+              className: 'vf-update-notes',
+              focusable: true,
+              noFocusRing: true,
+              style: {
+                flex: '1 1 auto', minHeight: '120px', overflow: 'auto', wordBreak: 'break-word',
+                padding: '12px 14px', backgroundColor: '#292d33', border: '1px solid #3d434b',
+                borderRadius: '3px', color: '#d6d9dc', fontSize: '13px', lineHeight: '19px'
+              },
+              children: update.notes ? notesElements(update.notes) : translate('no_notes')
+            }, 'notes'),
+            jsx.jsx('div', {
+              style: {
+                minHeight: '20px', marginTop: '12px', fontSize: '13px',
+                color: update.phase === 'failed' ? '#ff7b72'
+                  : update.phase === 'installed' ? '#8bc53f' : '#ffb454'
+              },
+              children: status
+            }, 'status'),
+            jsx.jsx(Focusable, {
+              'flow-children': 'row',
+              style: { display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '12px' },
+              children: buttons
+            }, 'buttons')
+          ]
         });
-        root.appendChild(row);
       }
 
       function UpdateModal() {
-        const jsx = state.jsx;
-        return jsx.jsx('div', {
+        return state.jsx.jsx('div', {
           style: {
             width: '100%', height: '100%', display: 'flex',
             alignItems: 'center', justifyContent: 'center'
           },
-          children: jsx.jsx('div', {
-            'data-vapor-update': '1',
-            ref: function(node) {
-              if (!node) return;
-              state.root = node;
-              paint();
-            },
-            style: {
-              width: 'min(600px, calc(100vw - 48px))', height: 'calc(100vh - 48px)',
-              maxHeight: '480px', display: 'flex', flexDirection: 'column',
-              backgroundColor: '#202328', color: '#f2f2f2', boxSizing: 'border-box',
-              padding: '24px', fontFamily: 'Motiva Sans, Arial, sans-serif',
-              boxShadow: '0 12px 48px rgba(0, 0, 0, 0.6)'
-            }
-          })
+          children: state.jsx.jsx(UpdateBody, {})
         });
       }
 
       function render() {
         if (isOpen()) return true;
-        if (!state.languageReady || !state.jsx || !state.modal || !state.windowStore) return false;
+        if (!state.languageReady || !state.jsx || !state.react || !state.focusable ||
+            !state.modal || !state.windowStore) return false;
         const owner = state.windowStore.ActiveWindowInstance &&
           state.windowStore.ActiveWindowInstance.BrowserWindow;
         if (!owner) return false;
@@ -286,10 +317,53 @@
         return true;
       }
 
+      // React is taken from the imports of the module that defines Focusable,
+      // so no other module is loaded early.
+      function findComponents() {
+        const req = bridge.req;
+        const factories = req && req.m;
+        if (!factories) return;
+        for (const id of Object.keys(factories)) {
+          var text = '';
+          try { text = String(factories[id]); } catch (_) {}
+          if (!bridge.hasAll(text, ['flow-children', 'focusClassName', 'focusWithinClassName', 'onOKButton'])) {
+            continue;
+          }
+          var exports;
+          try { exports = req(id); } catch (_) { continue; }
+          var focusable = null;
+          Object.keys(exports || {}).some(function(key) {
+            var exp;
+            try { exp = exports[key]; } catch (_) { return false; }
+            const render = typeof exp === 'function'
+              ? exp
+              : exp && typeof exp.render === 'function' ? exp.render : null;
+            if (render && bridge.hasAll(String(render), [
+              'flow-children', 'focusClassName', 'focusWithinClassName', 'onOKButton'
+            ])) {
+              focusable = exp;
+              return true;
+            }
+            return false;
+          });
+          if (!focusable) continue;
+          const local = /\(0,([A-Za-z_$][\w$]*)\.useContext\)/.exec(text);
+          const imported = local &&
+            new RegExp('[,\\s]' + local[1].replace(/\$/g, '\\$') + '=[A-Za-z_$][\\w$]*\\((\\d+)\\)').exec(text);
+          var react = null;
+          try { react = imported && req(imported[1]); } catch (_) {}
+          if (react && typeof react.useState === 'function' && typeof react.useEffect === 'function') {
+            state.focusable = focusable;
+            state.react = react;
+            return;
+          }
+        }
+      }
+
       function setUpdateState(update) {
         if (!update || typeof update.phase !== 'string') return false;
         state.update = update;
-        paint();
+        notify();
         return true;
       }
 
@@ -306,7 +380,8 @@
         state.jsx = state.jsx || bridge.findJsx();
         state.modal = state.modal || bridge.findModal();
         state.windowStore = state.windowStore || bridge.findWindowStore();
-        return !!(state.jsx && state.modal && state.windowStore);
+        if (!state.react || !state.focusable) findComponents();
+        return !!(state.jsx && state.react && state.focusable && state.modal && state.windowStore);
       }
 
       bridge.setUpdateState = setUpdateState;
