@@ -889,6 +889,7 @@ fn track_games_played(body_bytes: &[u8], runtime: &crate::client::install::Runti
     reset_stopped_delegate_windows(&app_ids);
     crate::client::user::forget_stopped_overrides(&app_ids);
     vapor_forge_features::app_avatar::forget_stopped_lobby_routes(&app_ids);
+    vapor_forge_features::app_avatar::route_playing_avatars(&app_ids, &runtime.avatar_map);
 }
 
 /// Reset delegate windows and session tokens for apps that have stopped

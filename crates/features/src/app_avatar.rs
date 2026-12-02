@@ -314,6 +314,22 @@ fn rewrite_lobby_ids(header: &[u8], body: &[u8], from: AppId, to: AppId) -> Opti
     Some(LobbyRewrite { header, body })
 }
 
+/// Route each avatar of a running app back to it before the app sends any
+/// lobby or P2P traffic, so an invite or a connection a peer starts first
+/// reaches it. A route a send recorded is kept.
+pub fn route_playing_avatars(now_playing: &[AppId], static_map: &HashMap<AppId, AppId>) {
+    let mut routes = LOBBY_ROUTES.lock().unwrap();
+    for &real in now_playing {
+        let Some(avatar) = get_avatar(real, static_map).filter(|&avatar| avatar != real) else {
+            continue;
+        };
+        routes
+            .get_or_insert_with(HashMap::new)
+            .entry(avatar)
+            .or_insert(real);
+    }
+}
+
 /// Drop lobby routes whose real AppId is no longer being played.
 pub fn forget_stopped_lobby_routes(now_playing: &[AppId]) {
     if let Some(routes) = LOBBY_ROUTES.lock().unwrap().as_mut() {
@@ -438,6 +454,21 @@ mod tests {
         header.push(0x51);
         header.extend(42u64.to_le_bytes());
         header
+    }
+
+    #[test]
+    fn a_running_app_receives_lobby_traffic_before_sending_any() {
+        let _guard = clear_lobby_routes();
+        let map = HashMap::from([(AppId(4_370_210), AppId(480))]);
+        route_playing_avatars(&[AppId(4_370_210), AppId(570)], &map);
+
+        let received =
+            rewrite_lobby_recv(&lobby_header(Some(480)), &lobby_body(480, 7, None)).unwrap();
+        assert_eq!(received.header, lobby_header(Some(4_370_210)));
+        assert_eq!(received.body, lobby_body(4_370_210, 7, None));
+
+        forget_stopped_lobby_routes(&[]);
+        assert!(rewrite_lobby_recv(&lobby_header(Some(480)), &lobby_body(480, 7, None)).is_none());
     }
 
     #[test]
