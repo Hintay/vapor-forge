@@ -971,7 +971,7 @@
         } else if (logoMode === 'default') {
           logo = document.createElement('div');
           logo.className = popupLogoClass(state.css);
-          logo.textContent = 'SR';
+          logo.textContent = 'VF';
           applyElementStyle(logo, defaultLogoStyle(kind, style));
         }
         var content = document.createElement('div');
@@ -1381,7 +1381,7 @@
         return jsx.jsx('div', {
           className: className || '',
           style: defaultLogoStyle(kind, style),
-          children: 'SR'
+          children: 'VF'
         });
       }
 

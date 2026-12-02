@@ -954,8 +954,8 @@ mod tests {
         assert!(script.contains("if (logo) toast.appendChild(logo)"));
         assert!(script.contains("function defaultLogoStyle(kind, style)"));
         assert!(script.contains("function renderDefaultLogo("));
-        assert!(script.contains("logo.textContent = 'SR'"));
-        assert!(script.contains("children: 'SR'"));
+        assert!(script.contains("logo.textContent = 'VF'"));
+        assert!(script.contains("children: 'VF'"));
     }
 
     #[test]
