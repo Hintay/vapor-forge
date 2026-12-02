@@ -5,10 +5,11 @@
 use std::ptr::addr_of_mut;
 
 use tracing::{error, info, warn};
-use vapor_forge_hook_engine::detour::{self, Detour, HookFn, PendingDetour};
+use vapor_forge_hook_engine::detour::{HookFn, PendingDetour};
 use vapor_forge_patterns::msvc_vtable::PeImage;
 use vapor_forge_patterns::win_targets::{names, Analysis, WindowsTargets};
 
+use super::finalize::{install, ready, whole_or_none};
 use super::{CodeRegion, CODE_RANGE};
 use crate::capability::Capability;
 use crate::client::{
@@ -540,55 +541,6 @@ impl Module {
     ) -> Option<PendingDetour<F>> {
         super::resolve_from_address(&self.code, name, self.address(rva)?, hook)
     }
-}
-
-/// A pending detour as a member of a group installed whole or not at all.
-trait GroupMember {
-    fn is_resolved(&self) -> bool;
-    fn discard(&mut self);
-}
-
-impl<F: HookFn> GroupMember for Option<PendingDetour<F>> {
-    fn is_resolved(&self) -> bool {
-        self.is_some()
-    }
-
-    fn discard(&mut self) {
-        *self = None;
-    }
-}
-
-/// Keep the group only when `ready` holds and every member resolved.
-fn whole_or_none(ready: bool, group: &mut [&mut dyn GroupMember]) {
-    if !ready || group.iter().any(|member| !member.is_resolved()) {
-        for member in group {
-            member.discard();
-        }
-    }
-}
-
-/// Store `pending` in `slot` and enable it.
-///
-/// # Safety
-/// `slot` is a process-lifetime detour slot for `F` that nothing else writes.
-unsafe fn install<F: HookFn>(
-    name: &'static str,
-    slot: *mut Option<Detour<F>>,
-    pending: Option<PendingDetour<F>>,
-) -> HookResult {
-    let addr = pending.as_ref().map_or(0, |pending| pending.callee_addr);
-    // SAFETY: guaranteed by the caller.
-    let installed = unsafe { detour::store_and_finalize(name, slot, pending) };
-    HookResult {
-        name,
-        installed,
-        addr,
-    }
-}
-
-/// A hook as a capability requirement.
-fn ready(result: &HookResult) -> (&'static str, bool) {
-    (result.name, result.installed)
 }
 
 fn report_targets(targets: &WindowsTargets) {

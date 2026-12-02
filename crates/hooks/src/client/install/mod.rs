@@ -1,4 +1,5 @@
 use core::ffi::c_void;
+use std::ptr::addr_of_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
@@ -16,6 +17,9 @@ use vapor_forge_hook_engine::plan::{
     validate_hook_target, AddressRange, HookPlanError, HookTargetInput, ValidatedHookTarget,
 };
 
+use finalize::{install, ready, whole_or_none};
+
+mod finalize;
 mod package_info;
 mod runtime;
 mod steamclient;
@@ -1076,376 +1080,272 @@ fn do_install() {
     })
     .flatten();
 
-    let callback_group_resolved = d_set_api_call_result.is_some()
-        && d_register_internal_callback.is_some()
-        && d_get_steam_id.is_some()
-        && d_set_client_id.is_some()
-        && d_user_interface_init.is_some()
-        && d_user_interface_destructor.is_some();
-    if !callback_group_resolved {
-        d_set_api_call_result = None;
-        d_register_internal_callback = None;
-        d_get_steam_id = None;
-        d_set_client_id = None;
-        d_user_interface_init = None;
-        d_user_interface_destructor = None;
-    }
-
-    if d_ownership.is_none() || d_subscribed.is_none() {
-        d_ownership = None;
-        d_subscribed = None;
-    }
-    if d_ticket_ext.is_none()
-        || d_update_ticket.is_none()
-        || d_is_sub_ticket.is_none()
-        || d_get_enc.is_none()
-    {
-        d_ticket_ext = None;
-        d_update_ticket = None;
-        d_is_sub_ticket = None;
-        d_get_enc = None;
-    }
-    if d_build_depot.is_none() || d_depot_key.is_none() {
-        d_build_depot = None;
-        d_depot_key = None;
-    }
-    if d_is_app_dlc_installed.is_none() || d_b_is_dlc_enabled.is_none() {
-        d_is_app_dlc_installed = None;
-        d_b_is_dlc_enabled = None;
-    }
-    if d_send_frame.is_none() || d_recv_pkt.is_none() {
-        d_send_frame = None;
-        d_recv_pkt = None;
-    }
-    if d_is_cloud_enabled.is_none()
-        || d_write_vdf.is_none()
-        || !super::cloud::set_cloud_function_ready()
-    {
-        d_is_cloud_enabled = None;
-        d_write_vdf = None;
-    }
-    if d_build_spawn_env.is_none()
-        || d_spawn_process.is_none()
-        || !super::env::set_env_string_ready()
-    {
-        d_build_spawn_env = None;
-        d_spawn_process = None;
-    }
+    whole_or_none(
+        true,
+        &mut [
+            &mut d_set_api_call_result,
+            &mut d_register_internal_callback,
+            &mut d_get_steam_id,
+            &mut d_set_client_id,
+            &mut d_user_interface_init,
+            &mut d_user_interface_destructor,
+        ],
+    );
+    whole_or_none(true, &mut [&mut d_ownership, &mut d_subscribed]);
+    whole_or_none(
+        true,
+        &mut [
+            &mut d_ticket_ext,
+            &mut d_update_ticket,
+            &mut d_is_sub_ticket,
+            &mut d_get_enc,
+        ],
+    );
+    whole_or_none(true, &mut [&mut d_build_depot, &mut d_depot_key]);
+    whole_or_none(
+        true,
+        &mut [&mut d_is_app_dlc_installed, &mut d_b_is_dlc_enabled],
+    );
+    whole_or_none(true, &mut [&mut d_send_frame, &mut d_recv_pkt]);
+    whole_or_none(
+        super::cloud::set_cloud_function_ready(),
+        &mut [&mut d_is_cloud_enabled, &mut d_write_vdf],
+    );
+    whole_or_none(
+        super::env::set_env_string_ready(),
+        &mut [&mut d_build_spawn_env, &mut d_spawn_process],
+    );
     if !super::current_app::is_ready() {
         d_cuser_get_steam_id = None;
     }
 
-    macro_rules! hr {
-        ($name:expr, $d:expr) => {
-            HookResult {
-                name: $name,
-                installed: $d.is_some(),
-                addr: $d.as_ref().map_or(0, |p| p.callee_addr),
-            }
-        };
-    }
-    #[cfg_attr(not(target_pointer_width = "32"), allow(unused_mut))]
-    let mut hook_results = vec![
-        hr!("CSteamEngine::SetAPICallResult", d_set_api_call_result),
-        hr!(
+    let (
+        set_api_call_result,
+        register_internal_callback,
+        get_steam_id,
+        set_client_id,
+        user_interface_init,
+        user_interface_destructor,
+        check_ownership,
+        subscribed,
+        is_cloud_enabled,
+        is_app_dlc_installed,
+        b_is_dlc_enabled,
+        mut get_pkg_info,
+        ticket_ext,
+        update_ticket,
+        is_sub_ticket,
+        get_enc,
+        build_depot,
+        depot_key,
+        send_frame,
+        recv_pkt,
+        http_job_start,
+        write_vdf,
+        build_spawn_env,
+        spawn_process,
+        shader_cache_depot,
+        requires_legacy_cdkey,
+        is_cloud_enabled_for_account,
+        set_env_string,
+        set_env_string_sep,
+        cuser_get_steam_id,
+        get_locking_account,
+        get_app_id,
+    );
+    // SAFETY: each process-lifetime detour slot is written once here.
+    unsafe {
+        set_api_call_result = install(
+            "CSteamEngine::SetAPICallResult",
+            addr_of_mut!(super::callback_notify::SET_API_CALL_RESULT_DETOUR),
+            d_set_api_call_result,
+        );
+        register_internal_callback = install(
             "CSteamEngine::RegisterInternalCallback",
-            d_register_internal_callback
-        ),
-        hr!(super::user::GET_STEAM_ID_NAME, d_get_steam_id),
-        hr!(super::client_id::SET_UINT64_NAME, d_set_client_id),
-        hr!(
+            addr_of_mut!(super::internal_callbacks::REGISTER_INTERNAL_CALLBACK_DETOUR),
+            d_register_internal_callback,
+        );
+        get_steam_id = install(
+            super::user::GET_STEAM_ID_NAME,
+            addr_of_mut!(super::user::GET_STEAM_ID_DETOUR),
+            d_get_steam_id,
+        );
+        set_client_id = install(
+            super::client_id::SET_UINT64_NAME,
+            addr_of_mut!(super::client_id::SET_UINT64_DETOUR),
+            d_set_client_id,
+        );
+        user_interface_init = install(
             super::steam_context::USER_INTERFACE_INIT_NAME,
-            d_user_interface_init
-        ),
-        hr!(
+            addr_of_mut!(super::steam_context::USER_INTERFACE_INIT_DETOUR),
+            d_user_interface_init,
+        );
+        user_interface_destructor = install(
             super::steam_context::USER_INTERFACE_DESTRUCTOR_NAME,
-            d_user_interface_destructor
-        ),
-        hr!("CUser::CheckAppOwnership", d_ownership),
-        hr!("CUser::GetSubscribedApps", d_subscribed),
-        hr!(super::cloud::IS_CLOUD_ENABLED_NAME, d_is_cloud_enabled),
-        hr!(
+            addr_of_mut!(super::steam_context::USER_INTERFACE_DESTRUCTOR_DETOUR),
+            d_user_interface_destructor,
+        );
+        check_ownership = install(
+            "CUser::CheckAppOwnership",
+            addr_of_mut!(super::ownership::OWNERSHIP_DETOUR),
+            d_ownership,
+        );
+        subscribed = install(
+            "CUser::GetSubscribedApps",
+            addr_of_mut!(super::ownership::SUBSCRIBED_DETOUR),
+            d_subscribed,
+        );
+        is_cloud_enabled = install(
+            super::cloud::IS_CLOUD_ENABLED_NAME,
+            addr_of_mut!(super::cloud::IS_CLOUD_ENABLED_DETOUR),
+            d_is_cloud_enabled,
+        );
+        is_app_dlc_installed = install(
             super::dlc::IS_APP_DLC_INSTALLED_NAME,
-            d_is_app_dlc_installed
-        ),
-        hr!(super::dlc::B_IS_DLC_ENABLED_NAME, d_b_is_dlc_enabled),
-        HookResult {
-            name: package_info::hook_name(),
-            installed: d_get_pkg_info.is_some(),
-            addr: super::package::get_package_info_addr().unwrap_or(0),
-        },
-        hr!(
+            addr_of_mut!(super::dlc::IS_APP_DLC_INSTALLED_DETOUR),
+            d_is_app_dlc_installed,
+        );
+        b_is_dlc_enabled = install(
+            super::dlc::B_IS_DLC_ENABLED_NAME,
+            addr_of_mut!(super::dlc::B_IS_DLC_ENABLED_DETOUR),
+            d_b_is_dlc_enabled,
+        );
+        get_pkg_info = install(
+            package_info::hook_name(),
+            addr_of_mut!(package_info::GET_PKG_INFO_DETOUR),
+            d_get_pkg_info,
+        );
+        ticket_ext = install(
             "IClientUser::GetAppOwnershipTicketExtendedData",
-            d_ticket_ext
-        ),
-        hr!("IClientUser::BUpdateAppOwnershipTicket", d_update_ticket),
-        hr!("IClientUser::IsUserSubscribedAppInTicket", d_is_sub_ticket),
-        hr!("IClientUser::GetEncryptedAppTicket", d_get_enc),
-        hr!("BuildDepotDependency", d_build_depot),
-        hr!("LoadDepotDecryptionKey", d_depot_key),
-        hr!(
+            addr_of_mut!(super::ticket::TICKET_EXT_DATA_DETOUR),
+            d_ticket_ext,
+        );
+        update_ticket = install(
+            "IClientUser::BUpdateAppOwnershipTicket",
+            addr_of_mut!(super::ticket::UPDATE_TICKET_DETOUR),
+            d_update_ticket,
+        );
+        is_sub_ticket = install(
+            "IClientUser::IsUserSubscribedAppInTicket",
+            addr_of_mut!(super::ticket::IS_SUBSCRIBED_IN_TICKET_DETOUR),
+            d_is_sub_ticket,
+        );
+        get_enc = install(
+            "IClientUser::GetEncryptedAppTicket",
+            addr_of_mut!(super::eticket::GET_ENCRYPTED_DETOUR),
+            d_get_enc,
+        );
+        build_depot = install(
+            "BuildDepotDependency",
+            addr_of_mut!(super::depot::BUILD_DEPOT_DETOUR),
+            d_build_depot,
+        );
+        depot_key = install(
+            "LoadDepotDecryptionKey",
+            addr_of_mut!(super::depot::DEPOT_KEY_DETOUR),
+            d_depot_key,
+        );
+        send_frame = install(
             "CWebSocketConnection::BBuildAndAsyncSendFrame",
-            d_send_frame
-        ),
-        hr!("CCMConnection::RecvPkt", d_recv_pkt),
-        hr!(super::cloud_http::HTTP_JOB_START_NAME, d_http_job_start),
-        hr!("CConfigStore::WriteVdfFile", d_write_vdf),
-        hr!("CUser::BuildSpawnEnvBlock", d_build_spawn_env),
-        hr!("CUser::SpawnProcess", d_spawn_process),
-        hr!(
+            addr_of_mut!(super::network::SEND_FRAME_DETOUR),
+            d_send_frame,
+        );
+        recv_pkt = install(
+            "CCMConnection::RecvPkt",
+            addr_of_mut!(super::network::RECV_PKT_DETOUR),
+            d_recv_pkt,
+        );
+        http_job_start = install(
+            super::cloud_http::HTTP_JOB_START_NAME,
+            addr_of_mut!(super::cloud_http::HTTP_JOB_START_DETOUR),
+            d_http_job_start,
+        );
+        write_vdf = install(
+            "CConfigStore::WriteVdfFile",
+            addr_of_mut!(super::cloud::WRITE_VDF_DETOUR),
+            d_write_vdf,
+        );
+        build_spawn_env = install(
+            "CUser::BuildSpawnEnvBlock",
+            addr_of_mut!(super::env::BUILD_SPAWN_ENV_DETOUR),
+            d_build_spawn_env,
+        );
+        spawn_process = install(
+            "CUser::SpawnProcess",
+            addr_of_mut!(super::env::SPAWN_PROCESS_DETOUR),
+            d_spawn_process,
+        );
+        shader_cache_depot = install(
             super::shader::GET_SHADER_CACHE_DEPOT_NAME,
-            d_shader_cache_depot
-        ),
-        hr!(
+            addr_of_mut!(super::shader::GET_SHADER_CACHE_DEPOT_DETOUR),
+            d_shader_cache_depot,
+        );
+        requires_legacy_cdkey = install(
             super::legacy_cdkey::REQUIRES_LEGACY_CDKEY_NAME,
-            d_requires_legacy_cdkey
-        ),
-        hr!(
+            addr_of_mut!(super::legacy_cdkey::REQUIRES_LEGACY_CDKEY_DETOUR),
+            d_requires_legacy_cdkey,
+        );
+        // Capture-only: not a CloudControl requirement, the per-app gate still
+        // sweeps on its own first call when this one is unavailable.
+        is_cloud_enabled_for_account = install(
             super::cloud::IS_CLOUD_ENABLED_FOR_ACCOUNT_NAME,
-            d_is_cloud_enabled_for_account
-        ),
-        // Either convention may be the one pending, so report whichever is.
-        HookResult {
-            name: "SetEnvString",
-            installed: d_set_env_string.is_some() || d_set_env_string_sep.is_some(),
-            addr: d_set_env_string
-                .as_ref()
-                .map(|pending| pending.callee_addr)
-                .or_else(|| {
-                    d_set_env_string_sep
-                        .as_ref()
-                        .map(|pending| pending.callee_addr)
-                })
-                .unwrap_or(0),
-        },
-        hr!(super::user::CUSER_GET_STEAM_ID_NAME, d_cuser_get_steam_id),
-        hr!(
+            addr_of_mut!(super::cloud::IS_CLOUD_ENABLED_FOR_ACCOUNT_DETOUR),
+            d_is_cloud_enabled_for_account,
+        );
+        // Without it native .so entries still reach the map, but Steam's own
+        // LD_PRELOAD write replaces them (see hk_set_env_string).
+        set_env_string = install(
+            "SetEnvString",
+            addr_of_mut!(super::env::SET_ENV_STRING_DETOUR),
+            d_set_env_string,
+        );
+        set_env_string_sep = install(
+            "SetEnvString",
+            addr_of_mut!(super::env::SET_ENV_STRING_SEP_DETOUR),
+            d_set_env_string_sep,
+        );
+        cuser_get_steam_id = install(
+            super::user::CUSER_GET_STEAM_ID_NAME,
+            addr_of_mut!(super::user::CUSER_GET_STEAM_ID_DETOUR),
+            d_cuser_get_steam_id,
+        );
+        get_locking_account = install(
             super::family_lock::GET_LOCKING_ACCOUNT_NAME,
-            d_get_locking_account
-        ),
-        hr!(super::app_id::GET_APP_ID_NAME, d_get_app_id),
-    ];
-
-    macro_rules! finalize {
-        ($index:expr, $name:expr, $storage:expr, $pending:expr) => {{
-            // SAFETY: each process-lifetime detour slot is written once during initialization.
-            let installed = unsafe { detour::store_and_finalize($name, $storage, $pending) };
-            hook_results[$index].installed = installed;
-            installed
-        }};
+            addr_of_mut!(super::family_lock::GET_LOCKING_ACCOUNT_DETOUR),
+            d_get_locking_account,
+        );
+        get_app_id = install(
+            super::app_id::GET_APP_ID_NAME,
+            addr_of_mut!(super::app_id::GET_APP_ID_DETOUR),
+            d_get_app_id,
+        );
     }
+    // The resolved callable is reported even when its hook is not installed.
+    get_pkg_info.addr = super::package::get_package_info_addr().unwrap_or(0);
+    // Exactly one of the two conventions can be pending, so they report as one.
+    let set_env_string = HookResult {
+        name: set_env_string.name,
+        installed: set_env_string.installed || set_env_string_sep.installed,
+        addr: if set_env_string.addr != 0 {
+            set_env_string.addr
+        } else {
+            set_env_string_sep.addr
+        },
+    };
 
-    finalize!(
-        0,
-        "CSteamEngine::SetAPICallResult",
-        std::ptr::addr_of_mut!(super::callback_notify::SET_API_CALL_RESULT_DETOUR),
-        d_set_api_call_result
-    );
-    finalize!(
-        1,
-        "CSteamEngine::RegisterInternalCallback",
-        std::ptr::addr_of_mut!(super::internal_callbacks::REGISTER_INTERNAL_CALLBACK_DETOUR),
-        d_register_internal_callback
-    );
-    finalize!(
-        2,
-        super::user::GET_STEAM_ID_NAME,
-        std::ptr::addr_of_mut!(super::user::GET_STEAM_ID_DETOUR),
-        d_get_steam_id
-    );
-    finalize!(
-        3,
-        super::client_id::SET_UINT64_NAME,
-        std::ptr::addr_of_mut!(super::client_id::SET_UINT64_DETOUR),
-        d_set_client_id
-    );
-    finalize!(
-        4,
-        super::steam_context::USER_INTERFACE_INIT_NAME,
-        std::ptr::addr_of_mut!(super::steam_context::USER_INTERFACE_INIT_DETOUR),
-        d_user_interface_init
-    );
-    finalize!(
-        5,
-        super::steam_context::USER_INTERFACE_DESTRUCTOR_NAME,
-        std::ptr::addr_of_mut!(super::steam_context::USER_INTERFACE_DESTRUCTOR_DETOUR),
-        d_user_interface_destructor
-    );
-    finalize!(
-        6,
-        "CUser::CheckAppOwnership",
-        std::ptr::addr_of_mut!(super::ownership::OWNERSHIP_DETOUR),
-        d_ownership
-    );
-    finalize!(
-        7,
-        "CUser::GetSubscribedApps",
-        std::ptr::addr_of_mut!(super::ownership::SUBSCRIBED_DETOUR),
-        d_subscribed
-    );
-    finalize!(
-        8,
-        super::cloud::IS_CLOUD_ENABLED_NAME,
-        std::ptr::addr_of_mut!(super::cloud::IS_CLOUD_ENABLED_DETOUR),
-        d_is_cloud_enabled
-    );
-    finalize!(
-        9,
-        super::dlc::IS_APP_DLC_INSTALLED_NAME,
-        std::ptr::addr_of_mut!(super::dlc::IS_APP_DLC_INSTALLED_DETOUR),
-        d_is_app_dlc_installed
-    );
-    finalize!(
-        10,
-        super::dlc::B_IS_DLC_ENABLED_NAME,
-        std::ptr::addr_of_mut!(super::dlc::B_IS_DLC_ENABLED_DETOUR),
-        d_b_is_dlc_enabled
-    );
-    finalize!(
-        11,
-        package_info::hook_name(),
-        std::ptr::addr_of_mut!(package_info::GET_PKG_INFO_DETOUR),
-        d_get_pkg_info
-    );
-    finalize!(
-        12,
-        "IClientUser::GetAppOwnershipTicketExtendedData",
-        std::ptr::addr_of_mut!(super::ticket::TICKET_EXT_DATA_DETOUR),
-        d_ticket_ext
-    );
-    finalize!(
-        13,
-        "IClientUser::BUpdateAppOwnershipTicket",
-        std::ptr::addr_of_mut!(super::ticket::UPDATE_TICKET_DETOUR),
-        d_update_ticket
-    );
-    finalize!(
-        14,
-        "IClientUser::IsUserSubscribedAppInTicket",
-        std::ptr::addr_of_mut!(super::ticket::IS_SUBSCRIBED_IN_TICKET_DETOUR),
-        d_is_sub_ticket
-    );
-    finalize!(
-        15,
-        "IClientUser::GetEncryptedAppTicket",
-        std::ptr::addr_of_mut!(super::eticket::GET_ENCRYPTED_DETOUR),
-        d_get_enc
-    );
-    finalize!(
-        16,
-        "BuildDepotDependency",
-        std::ptr::addr_of_mut!(super::depot::BUILD_DEPOT_DETOUR),
-        d_build_depot
-    );
-    finalize!(
-        17,
-        "LoadDepotDecryptionKey",
-        std::ptr::addr_of_mut!(super::depot::DEPOT_KEY_DETOUR),
-        d_depot_key
-    );
-    finalize!(
-        18,
-        "CWebSocketConnection::BBuildAndAsyncSendFrame",
-        std::ptr::addr_of_mut!(super::network::SEND_FRAME_DETOUR),
-        d_send_frame
-    );
-    finalize!(
-        19,
-        "CCMConnection::RecvPkt",
-        std::ptr::addr_of_mut!(super::network::RECV_PKT_DETOUR),
-        d_recv_pkt
-    );
-    finalize!(
-        20,
-        super::cloud_http::HTTP_JOB_START_NAME,
-        std::ptr::addr_of_mut!(super::cloud_http::HTTP_JOB_START_DETOUR),
-        d_http_job_start
-    );
-    finalize!(
-        21,
-        "CConfigStore::WriteVdfFile",
-        std::ptr::addr_of_mut!(super::cloud::WRITE_VDF_DETOUR),
-        d_write_vdf
-    );
-    finalize!(
-        22,
-        "CUser::BuildSpawnEnvBlock",
-        std::ptr::addr_of_mut!(super::env::BUILD_SPAWN_ENV_DETOUR),
-        d_build_spawn_env
-    );
-    finalize!(
-        23,
-        "CUser::SpawnProcess",
-        std::ptr::addr_of_mut!(super::env::SPAWN_PROCESS_DETOUR),
-        d_spawn_process
-    );
-    finalize!(
-        24,
-        super::shader::GET_SHADER_CACHE_DEPOT_NAME,
-        std::ptr::addr_of_mut!(super::shader::GET_SHADER_CACHE_DEPOT_DETOUR),
-        d_shader_cache_depot
-    );
-    finalize!(
-        25,
-        super::legacy_cdkey::REQUIRES_LEGACY_CDKEY_NAME,
-        std::ptr::addr_of_mut!(super::legacy_cdkey::REQUIRES_LEGACY_CDKEY_DETOUR),
-        d_requires_legacy_cdkey
-    );
-    // Capture-only: not a CloudControl requirement, the per-app gate still
-    // sweeps on its own first call when this one is unavailable.
-    finalize!(
-        26,
-        super::cloud::IS_CLOUD_ENABLED_FOR_ACCOUNT_NAME,
-        std::ptr::addr_of_mut!(super::cloud::IS_CLOUD_ENABLED_FOR_ACCOUNT_DETOUR),
-        d_is_cloud_enabled_for_account
-    );
-    // Without it native .so entries still reach the map, but Steam's own
-    // LD_PRELOAD write replaces them (see hk_set_env_string). Exactly one of the
-    // two conventions can be pending, so the results are folded together.
-    let set_env_installed = finalize!(
-        27,
-        "SetEnvString",
-        std::ptr::addr_of_mut!(super::env::SET_ENV_STRING_DETOUR),
-        d_set_env_string
-    );
-    let set_env_sep_installed = finalize!(
-        27,
-        "SetEnvString",
-        std::ptr::addr_of_mut!(super::env::SET_ENV_STRING_SEP_DETOUR),
-        d_set_env_string_sep
-    );
-    hook_results[27].installed = set_env_installed || set_env_sep_installed;
-    finalize!(
-        28,
-        super::user::CUSER_GET_STEAM_ID_NAME,
-        std::ptr::addr_of_mut!(super::user::CUSER_GET_STEAM_ID_DETOUR),
-        d_cuser_get_steam_id
-    );
-    finalize!(
-        29,
-        super::family_lock::GET_LOCKING_ACCOUNT_NAME,
-        std::ptr::addr_of_mut!(super::family_lock::GET_LOCKING_ACCOUNT_DETOUR),
-        d_get_locking_account
-    );
-    finalize!(
-        30,
-        super::app_id::GET_APP_ID_NAME,
-        std::ptr::addr_of_mut!(super::app_id::GET_APP_ID_DETOUR),
-        d_get_app_id
-    );
     super::callback_notify::set_hooks_ready(&[
-        (hook_results[0].name, hook_results[0].installed),
-        (hook_results[1].name, hook_results[1].installed),
-        (hook_results[2].name, hook_results[2].installed),
-        (hook_results[3].name, hook_results[3].installed),
-        (hook_results[4].name, hook_results[4].installed),
-        (hook_results[5].name, hook_results[5].installed),
+        ready(&set_api_call_result),
+        ready(&register_internal_callback),
+        ready(&get_steam_id),
+        ready(&set_client_id),
+        ready(&user_interface_init),
+        ready(&user_interface_destructor),
     ]);
     let cm_ready = crate::capability::set_from_requirements(
         crate::capability::Capability::CmInterception,
         &[
-            (hook_results[18].name, hook_results[18].installed),
-            (hook_results[19].name, hook_results[19].installed),
+            ready(&send_frame),
+            ready(&recv_pkt),
             // RecvPkt reads and rewrites the packet through this layout.
             (
                 "CNetPacket layout",
@@ -1467,15 +1367,15 @@ fn do_install() {
         crate::capability::Capability::Ownership,
         &[
             ("cm-interception", cm_ready),
-            (hook_results[6].name, hook_results[6].installed),
-            (hook_results[7].name, hook_results[7].installed),
+            ready(&check_ownership),
+            ready(&subscribed),
         ],
     );
     crate::capability::set_from_requirements(
         crate::capability::Capability::PackageInjection,
         &[
             ("ownership", ownership_ready),
-            (hook_results[11].name, hook_results[11].installed),
+            ready(&get_pkg_info),
             (
                 "package callables",
                 super::package::all_functions_resolved(),
@@ -1486,36 +1386,36 @@ fn do_install() {
         crate::capability::Capability::TicketOverrides,
         &[
             ("cm-interception", cm_ready),
-            (hook_results[12].name, hook_results[12].installed),
-            (hook_results[13].name, hook_results[13].installed),
-            (hook_results[14].name, hook_results[14].installed),
-            (hook_results[15].name, hook_results[15].installed),
+            ready(&ticket_ext),
+            ready(&update_ticket),
+            ready(&is_sub_ticket),
+            ready(&get_enc),
         ],
     );
     crate::capability::set_from_requirements(
         crate::capability::Capability::DepotInjection,
         &[
             ("cm-interception", cm_ready),
-            (hook_results[16].name, hook_results[16].installed),
-            (hook_results[17].name, hook_results[17].installed),
+            ready(&build_depot),
+            ready(&depot_key),
         ],
     );
     crate::capability::set_from_requirements(
         crate::capability::Capability::ShaderCacheControl,
-        &[(hook_results[24].name, hook_results[24].installed)],
+        &[ready(&shader_cache_depot)],
     );
     crate::capability::set_from_requirements(
         crate::capability::Capability::FamilyLockBypass,
-        &[(hook_results[29].name, hook_results[29].installed)],
+        &[ready(&get_locking_account)],
     );
     crate::capability::set_from_requirements(
         crate::capability::Capability::LegacyCdKeyControl,
-        &[(hook_results[25].name, hook_results[25].installed)],
+        &[ready(&requires_legacy_cdkey)],
     );
     crate::capability::set_from_requirements(
         crate::capability::Capability::SteamIdOverride,
         &[
-            (hook_results[28].name, hook_results[28].installed),
+            ready(&cuser_get_steam_id),
             ("current IPC AppID", super::current_app::is_ready()),
         ],
     );
@@ -1523,34 +1423,68 @@ fn do_install() {
         crate::capability::Capability::DlcOverrides,
         &[
             ("cm-interception", cm_ready),
-            (hook_results[9].name, hook_results[9].installed),
-            (hook_results[10].name, hook_results[10].installed),
+            ready(&is_app_dlc_installed),
+            ready(&b_is_dlc_enabled),
         ],
     );
     crate::capability::set_from_requirements(
         crate::capability::Capability::CloudControl,
         &[
             ("cm-interception", cm_ready),
-            (hook_results[8].name, hook_results[8].installed),
+            ready(&is_cloud_enabled),
             (
                 "SetCloudEnabledForApp",
                 super::cloud::set_cloud_function_ready(),
             ),
-            (hook_results[21].name, hook_results[21].installed),
+            ready(&write_vdf),
         ],
     );
     crate::capability::set_from_requirements(
         crate::capability::Capability::CloudHttp,
-        &[(hook_results[20].name, hook_results[20].installed)],
+        &[ready(&http_job_start)],
     );
     crate::capability::set_from_requirements(
         crate::capability::Capability::LaunchEnvironment,
         &[
-            (hook_results[22].name, hook_results[22].installed),
-            (hook_results[23].name, hook_results[23].installed),
+            ready(&build_spawn_env),
+            ready(&spawn_process),
             ("SetEnvString", super::env::set_env_string_ready()),
         ],
     );
+
+    let hook_results = [
+        set_api_call_result,
+        register_internal_callback,
+        get_steam_id,
+        set_client_id,
+        user_interface_init,
+        user_interface_destructor,
+        check_ownership,
+        subscribed,
+        is_cloud_enabled,
+        is_app_dlc_installed,
+        b_is_dlc_enabled,
+        get_pkg_info,
+        ticket_ext,
+        update_ticket,
+        is_sub_ticket,
+        get_enc,
+        build_depot,
+        depot_key,
+        send_frame,
+        recv_pkt,
+        http_job_start,
+        write_vdf,
+        build_spawn_env,
+        spawn_process,
+        shader_cache_depot,
+        requires_legacy_cdkey,
+        is_cloud_enabled_for_account,
+        set_env_string,
+        cuser_get_steam_id,
+        get_locking_account,
+        get_app_id,
+    ];
 
     log_drift_summary(vapor_forge_memory::STEAMCLIENT_MODULE, &hook_results);
     store_results(vapor_forge_memory::STEAMCLIENT_MODULE, &hook_results);
