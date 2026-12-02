@@ -677,7 +677,7 @@ fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
     vapor_forge_patterns::appinfo_cache::arm64::locate_by_scopes(
         code.base,
         code.bytes,
-        &crate::pattern_resolver::function_starts_of(code),
+        crate::pattern_resolver::function_starts_of(code),
         &crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
     )
 }

@@ -66,7 +66,7 @@ impl CodeArch {
 pub struct CodeView<'a> {
     pub bytes: &'a [u8],
     pub arch: CodeArch,
-    pub function_starts: Vec<usize>,
+    pub function_starts: std::borrow::Cow<'a, [usize]>,
     pub file_offset: u64,
     pub vaddr: u64,
 }
@@ -77,7 +77,7 @@ impl<'a> CodeView<'a> {
         Self {
             bytes,
             arch,
-            function_starts: Vec::new(),
+            function_starts: std::borrow::Cow::Borrowed(&[]),
             file_offset: 0,
             vaddr: 0,
         }
@@ -97,7 +97,7 @@ impl<'a> CodeView<'a> {
                 .into_iter()
                 .filter_map(|address| usize::try_from(address.checked_sub(segment.vaddr)?).ok())
                 .filter(|&offset| offset < segment.bytes.len())
-                .collect();
+                .collect::<Vec<_>>();
             (CodeArch::Arm64, starts)
         } else {
             let arch = match segment.elf_class {
@@ -109,7 +109,7 @@ impl<'a> CodeView<'a> {
         Ok(Self {
             bytes: segment.bytes,
             arch,
-            function_starts,
+            function_starts: function_starts.into(),
             file_offset: segment.file_offset,
             vaddr: segment.vaddr,
         })
@@ -125,14 +125,14 @@ impl<'a> CodeView<'a> {
             .into_iter()
             .filter_map(|address| usize::try_from(address.checked_sub(text.vmaddr)?).ok())
             .filter(|&offset| offset < bytes.len())
-            .collect();
+            .collect::<Vec<_>>();
         Ok(Self {
             bytes,
             arch: match image.cpu {
                 MachCpu::Arm64 => CodeArch::Arm64,
                 MachCpu::X86_64 => CodeArch::X86_64,
             },
-            function_starts,
+            function_starts: function_starts.into(),
             file_offset: text.fileoff,
             vaddr: text.vmaddr,
         })

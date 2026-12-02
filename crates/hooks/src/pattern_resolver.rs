@@ -116,8 +116,8 @@ pub(crate) fn loaded_image_code(name: &str) -> Option<CodeRegion> {
 
 /// Function entries of `code`, as offsets from its base.
 #[cfg(target_os = "macos")]
-pub(crate) fn function_starts_of(code: &CodeRegion) -> Vec<usize> {
-    function_starts(code.base).to_vec()
+pub(crate) fn function_starts_of(code: &CodeRegion) -> &'static [usize] {
+    function_starts(code.base)
 }
 
 /// Function entries of `code`, as offsets from its base: the image's first
@@ -125,16 +125,17 @@ pub(crate) fn function_starts_of(code: &CodeRegion) -> Vec<usize> {
 /// in one segment from file offset 0), so the `.eh_frame_hdr` search table is
 /// read from memory.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(crate) fn function_starts_of(code: &CodeRegion) -> Vec<usize> {
+pub(crate) fn function_starts_of(code: &CodeRegion) -> &'static [usize] {
     use std::collections::HashMap;
     use std::sync::Mutex;
-    static CACHE: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
+    // Kept for the life of the process, like the mapped image it describes.
+    static CACHE: Mutex<Option<HashMap<usize, &'static [usize]>>> = Mutex::new(None);
     let mut cache = CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let cache = cache.get_or_insert_with(HashMap::new);
     if let Some(starts) = cache.get(&code.base) {
-        return starts.clone();
+        return starts;
     }
     let starts = vapor_forge_patterns::elf::ElfImage::parse(code.bytes)
         .and_then(|image| image.eh_frame_function_starts())
@@ -149,7 +150,8 @@ pub(crate) fn function_starts_of(code: &CodeRegion) -> Vec<usize> {
             warn!(%error, "pattern resolver: no function starts in the mapped image");
             Vec::new()
         });
-    cache.insert(code.base, starts.clone());
+    let starts: &'static [usize] = Vec::leak(starts);
+    cache.insert(code.base, starts);
     starts
 }
 
@@ -182,7 +184,7 @@ pub(crate) fn resolve_pattern_entry(
     let view = CodeView {
         bytes: code.bytes,
         arch: CodeArch::CURRENT,
-        function_starts: function_starts_of(code),
+        function_starts: function_starts_of(code).into(),
         file_offset: 0,
         vaddr: code.base as u64,
     };
