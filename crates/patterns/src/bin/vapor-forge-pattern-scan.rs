@@ -6,10 +6,10 @@ use vapor_forge_patterns::elf::{ElfImage, ExecutableSegment};
 use vapor_forge_patterns::image::Image;
 use vapor_forge_patterns::itanium_targets;
 use vapor_forge_patterns::macho::is_macho;
-use vapor_forge_patterns::recipe::{self, Table};
+use vapor_forge_patterns::recipe::{Locate, Table};
 use vapor_forge_patterns::registry::{
-    embedded_recipes, parse_toml_patterns, parse_toml_recipes, FollowMode, PatternArchitecture,
-    PatternDef, RuntimePatternEntry, SteamBinaryFamily, EMBEDDED_PATTERNS,
+    parse_toml_patterns, parse_toml_table, FollowMode, PatternArchitecture, PatternRegistry,
+    PatternVariantLookup, RuntimePatternEntry, SteamBinaryFamily,
 };
 use vapor_forge_patterns::scan::{
     scan_code, CodeView, ModuleScanReport, PatternRef, PatternScanEntry,
@@ -121,8 +121,11 @@ fn next_path(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Path
         .ok_or_else(|| format!("{flag} requires a path\n{}", usage()))
 }
 
+/// `--arch` scans a target file from the source tree as it stands;
+/// `--patterns` scans a hotfix over the shipped table of the platform it
+/// names; neither scans the shipped table of this host.
 fn usage() -> String {
-    "usage: vapor-forge-pattern-scan [--arch linux-x86|linux-x86_64|linux-arm64|macos-arm64] [--patterns PATH] [--steamclient PATH] [--steamui PATH]".to_owned()
+    "usage: vapor-forge-pattern-scan [--arch linux-x86|linux-x86_64|linux-arm64|macos-arm64] [--patterns HOTFIX] [--steamclient PATH] [--steamui PATH]".to_owned()
 }
 
 /// The target file `--arch` names. Windows targets are located without
@@ -144,44 +147,78 @@ fn target_file_path(architecture: PatternArchitecture) -> PathBuf {
 
 struct PatternSet {
     source: String,
+    /// The shapes of every pattern-located target, by module and name.
     entries: Vec<ScanEntry>,
-    /// The file's `locate` entries.
-    recipes: Vec<recipe::Entry>,
+    /// Every target and how it is located, in dependency order.
+    table: Table,
+    /// The targets a hotfix changes.
+    hotfix: Vec<String>,
 }
 
 impl PatternSet {
     fn load(args: &Args) -> Result<Self, String> {
         if let Some(path) = args.patterns.as_deref() {
-            return Self::load_file(path, format!("patterns={}", path.display()));
+            let text = std::fs::read_to_string(path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let registry = PatternRegistry::from_hotfix_text_any_family(&text)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            return Self::from_registry(&registry, format!("hotfix={}", path.display()));
         }
 
         if let Some(arch) = args.arch {
             let path = target_file_path(arch);
-            return Self::load_file(&path, format!("arch={} {}", arch.as_str(), path.display()));
+            return Self::load_file(
+                &path,
+                arch,
+                format!("arch={} {}", arch.as_str(), path.display()),
+            );
         }
 
-        let mut entries: Vec<_> = EMBEDDED_PATTERNS.iter().map(ScanEntry::from).collect();
+        let architecture = PatternArchitecture::current()
+            .ok_or("this host has no shipped target file; use --arch or --patterns")?;
+        Self::from_registry(
+            &PatternRegistry::embedded_any_family(architecture),
+            "embedded patterns".to_owned(),
+        )
+    }
+
+    /// The effective table of `registry`, every family's shapes included.
+    fn from_registry(registry: &PatternRegistry, source: String) -> Result<Self, String> {
+        let table = registry.table()?;
+        let mut entries = Vec::new();
+        for entry in table.entries() {
+            if entry.locate != Locate::Pattern {
+                continue;
+            }
+            let lookup = registry
+                .get(&entry.name)
+                .ok_or_else(|| format!("{} has no pattern", entry.name))?;
+            entries.extend(
+                lookup
+                    .variants()
+                    .map(|variant| ScanEntry::from_variant(&entry.name, variant)),
+            );
+        }
         entries.sort_by(|a, b| a.module.cmp(&b.module).then_with(|| a.name.cmp(&b.name)));
-        let recipes = PatternArchitecture::current()
-            .map(embedded_recipes)
-            .unwrap_or_default()
-            .iter()
-            .map(|definition| {
-                Ok(recipe::Entry {
-                    module: definition.module.to_owned(),
-                    name: definition.name.to_owned(),
-                    locate: recipe::syntax::parse_locate(definition.locate)?,
-                })
-            })
-            .collect::<Result<_, String>>()?;
+        let hotfix = ["steamclient", "steamui"]
+            .into_iter()
+            .flat_map(|module| registry.hotfix_names(module))
+            .map(str::to_owned)
+            .collect();
         Ok(Self {
-            source: "embedded patterns".to_owned(),
+            source,
             entries,
-            recipes,
+            table,
+            hotfix,
         })
     }
 
-    fn load_file(path: &Path, source: String) -> Result<Self, String> {
+    /// A complete target file for `architecture`.
+    fn load_file(
+        path: &Path,
+        architecture: PatternArchitecture,
+        source: String,
+    ) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let mut entries: Vec<_> = parse_toml_patterns(&text)?
@@ -189,18 +226,13 @@ impl PatternSet {
             .map(ScanEntry::from)
             .collect();
         entries.sort_by(|a, b| a.module.cmp(&b.module).then_with(|| a.name.cmp(&b.name)));
-        let recipes = parse_toml_recipes(&text)?;
+        let table = parse_toml_table(&text, architecture)?;
         Ok(Self {
             source,
             entries,
-            recipes,
+            table,
+            hotfix: Vec::new(),
         })
-    }
-
-    /// The recipe entries, checked against the ELF and Mach-O vocabulary and
-    /// ordered by dependency.
-    fn recipe_table(&self) -> Result<Table, String> {
-        Table::new(self.recipes.clone(), &itanium_targets::VOCABULARY)
     }
 
     /// Every pattern variant of `module`, in file order.
@@ -211,13 +243,28 @@ impl PatternSet {
             .filter(|entry| entry.module == module)
             .map(PatternRef::from)
             .collect();
-        if variants.is_empty() && !self.recipes.iter().any(|entry| entry.module == module) {
+        if variants.is_empty()
+            && !self
+                .table
+                .entries()
+                .iter()
+                .any(|entry| entry.module == module)
+        {
             return Err(format!(
                 "no patterns for module {module:?} in {}",
                 self.source
             ));
         }
         Ok(variants)
+    }
+
+    /// The marker of a target a hotfix changes.
+    fn marker(&self, name: &str) -> &'static str {
+        if self.hotfix.iter().any(|changed| changed == name) {
+            " hotfix"
+        } else {
+            ""
+        }
     }
 }
 
@@ -243,15 +290,19 @@ impl<'a> From<&'a ScanEntry> for PatternRef<'a> {
     }
 }
 
-impl From<&PatternDef> for ScanEntry {
-    fn from(entry: &PatternDef) -> Self {
+impl ScanEntry {
+    fn from_variant(name: &str, variant: PatternVariantLookup<'_>) -> Self {
+        let family = match variant {
+            PatternVariantLookup::Embedded(entry) => entry.family,
+            PatternVariantLookup::Runtime(entry) => entry.family,
+        };
         Self {
-            name: entry.name.to_owned(),
-            pattern: entry.pattern.to_owned(),
-            follow: entry.follow,
-            callee_pattern: entry.callee_pattern.map(str::to_owned),
-            family: entry.family,
-            module: entry.module.to_owned(),
+            name: name.to_owned(),
+            pattern: variant.pattern().to_owned(),
+            follow: variant.follow(),
+            callee_pattern: variant.callee_pattern().map(str::to_owned),
+            family,
+            module: variant.module().to_owned(),
         }
     }
 }
@@ -345,7 +396,7 @@ fn resolve_and_report(
             .is_some_and(|check| check.validate(bytes, offset).is_some())
     };
     let mut report = scan_code(module, path, code, variants, Some(&accept))?;
-    let located = locate_recipes(module, data, code, platform, patterns)?;
+    let located = locate_recipes(module, data, code, platform, patterns, &report)?;
     let recipes: Vec<&str> = located.iter().map(|entry| entry.name.as_str()).collect();
     let recipes: Vec<String> = recipes.into_iter().map(str::to_owned).collect();
     report.entries.extend(located);
@@ -375,39 +426,58 @@ fn resolve_and_report(
                         entry.variant_count
                     );
                 }
-                println!();
+                println!("{}", patterns.marker(&entry.name));
             }
             None if by_recipe => println!(
-                "  {:<4} {:<58} recipe required ({})",
+                "  {:<4} {:<58} recipe required ({}){}",
                 entry.status.label(),
                 entry.name,
-                entry.error.as_deref().unwrap_or_default()
+                entry.error.as_deref().unwrap_or_default(),
+                patterns.marker(&entry.name)
             ),
             None => println!(
-                "  {:<4} {:<58} hits={} required ({})",
+                "  {:<4} {:<58} hits={} required ({}){}",
                 entry.status.label(),
                 entry.name,
                 entry.match_count,
-                entry.error.as_deref().unwrap_or_default()
+                entry.error.as_deref().unwrap_or_default(),
+                patterns.marker(&entry.name)
             ),
         }
     }
     Ok(report)
 }
 
-/// The targets the file's recipes locate in `module`, each checked by its
-/// semantic validator, as report entries.
+/// The targets the table's recipes locate in `module`, each checked by its
+/// semantic validator, as report entries. A recipe reading a pattern-located
+/// target reads the address `scanned` resolved it to.
 fn locate_recipes(
     module: &str,
     data: &[u8],
     code: &CodeView<'_>,
     platform: PatternArchitecture,
     patterns: &PatternSet,
+    scanned: &ModuleScanReport,
 ) -> Result<Vec<PatternScanEntry>, String> {
-    if !patterns.recipes.iter().any(|entry| entry.module == module) {
-        return Ok(Vec::new());
-    }
-    itanium_targets::scan_recipes(module, data, code, platform, &patterns.recipe_table()?)
+    let pattern_address = |name: &str| {
+        let entry = scanned
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .ok_or_else(|| format!("{name} has no pattern"))?;
+        entry
+            .target_offset
+            .map(|offset| code.vaddr + offset as u64)
+            .ok_or_else(|| format!("{name} is unresolved"))
+    };
+    itanium_targets::scan_recipes(
+        module,
+        data,
+        code,
+        platform,
+        &patterns.table,
+        &pattern_address,
+    )
 }
 
 /// Report every recipe target of `module` that has no live validator.
@@ -419,9 +489,10 @@ fn scan_recipe_coverage(
 ) -> bool {
     let mut failed = false;
     for entry in patterns
-        .recipes
+        .table
+        .entries()
         .iter()
-        .filter(|entry| entry.module == module && matches!(entry.locate, recipe::Locate::Recipe(_)))
+        .filter(|entry| entry.module == module && matches!(entry.locate, Locate::Recipe(_)))
     {
         if !validators::has_live_validator(module, platform, &entry.name) {
             println!(

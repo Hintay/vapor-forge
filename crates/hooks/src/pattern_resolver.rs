@@ -291,16 +291,19 @@ fn mapped_image(code: &CodeRegion) -> Result<(Image<'static>, u64), String> {
     mapped_module(name)
 }
 
-/// Addresses the shipped recipes locate in each module, by code region.
+/// Addresses a table's recipes locate in a module.
 #[cfg(not(windows))]
 type Located = Vec<(String, Result<usize, String>)>;
 
+/// What each evaluated table located, by code region. A hotfix candidate is
+/// evaluated against the live module before it becomes active, so the
+/// active table usually finds its result here.
 #[cfg(not(windows))]
-static LOCATED: std::sync::Mutex<Vec<(usize, Located)>> = std::sync::Mutex::new(Vec::new());
+static LOCATED: std::sync::Mutex<Vec<(usize, vapor_forge_patterns::recipe::Table, Located)>> =
+    std::sync::Mutex::new(Vec::new());
 
-/// The address of target `name` of `module`: the registry's pattern when it
-/// holds one (a hotfix may override a located target), otherwise what the
-/// shipped recipe locates.
+/// The address of target `name` of `module`, as the registry's table
+/// locates it: by the target's patterns or by its recipe.
 pub(crate) fn resolve_target(
     registry: &PatternRegistry,
     code: &CodeRegion,
@@ -309,65 +312,87 @@ pub(crate) fn resolve_target(
 ) -> Option<usize> {
     match registry.get(name) {
         Some(entry) => resolve_pattern_entry(code, name, &entry),
-        None => located_target(module, code, name),
+        None => match located_target(registry, module, code, name) {
+            Ok(address) => {
+                debug!(
+                    hook = name,
+                    addr = format_args!("0x{address:x}"),
+                    "recipe located"
+                );
+                Some(address)
+            }
+            Err(error) => {
+                warn!(hook = name, %error, "recipe did not locate the target");
+                None
+            }
+        },
     }
 }
 
-/// What the shipped recipe of target `name` locates in `module`, checked by
-/// its semantic validator. Every recipe of the module is evaluated on first
-/// use, over the module as mapped; the image and its indexes are freed
-/// before this returns.
+/// What the recipe of target `name` in the registry's table locates in
+/// `module`, checked by its semantic validator. Every recipe of the module
+/// is evaluated on first use, over the module as mapped; the image and its
+/// indexes are freed before this returns.
 #[cfg(not(windows))]
-fn located_target(module: &str, code: &CodeRegion, name: &str) -> Option<usize> {
+pub(crate) fn located_target(
+    registry: &PatternRegistry,
+    module: &str,
+    code: &CodeRegion,
+    name: &str,
+) -> Result<usize, String> {
+    let table = registry
+        .table()
+        .map_err(|error| format!("target table: {error}"))?;
     let mut located = LOCATED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !located.iter().any(|(base, _)| *base == code.base) {
-        located.push((code.base, locate_module(module, code)));
-    }
-    let targets = &located.iter().find(|(base, _)| *base == code.base)?.1;
-    match targets.iter().find(|(target, _)| target == name) {
-        Some((_, Ok(address))) => {
-            debug!(
-                hook = name,
-                addr = format_args!("0x{address:x}"),
-                "recipe located"
-            );
-            Some(*address)
-        }
-        Some((_, Err(error))) => {
-            warn!(hook = name, %error, "recipe did not locate the target");
-            None
-        }
+    let index = match located
+        .iter()
+        .position(|(base, known, _)| *base == code.base && *known == table)
+    {
+        Some(index) => index,
         None => {
-            warn!(hook = name, "target has neither a pattern nor a recipe");
-            None
+            let targets = locate_module(registry, &table, module, code);
+            located.push((code.base, table, targets));
+            located.len() - 1
         }
+    };
+    match located[index].2.iter().find(|(target, _)| target == name) {
+        Some((_, result)) => result.clone(),
+        None => Err("the target has neither a pattern nor a recipe".to_owned()),
     }
 }
 
 /// Windows targets are located by `win_targets`.
 #[cfg(windows)]
-fn located_target(_module: &str, _code: &CodeRegion, name: &str) -> Option<usize> {
-    warn!(hook = name, "pattern not found in registry");
-    None
+pub(crate) fn located_target(
+    _registry: &PatternRegistry,
+    _module: &str,
+    _code: &CodeRegion,
+    _name: &str,
+) -> Result<usize, String> {
+    Err("Windows targets are located by win_targets".to_owned())
 }
 
-/// Evaluate every recipe of `module` against its mapping.
+/// Evaluate every recipe of `module` in `table` against its mapping. A
+/// recipe reading a pattern-located target reads the address the target's
+/// patterns resolve to.
 #[cfg(not(windows))]
-fn locate_module(module: &str, code: &CodeRegion) -> Located {
+fn locate_module(
+    registry: &PatternRegistry,
+    table: &vapor_forge_patterns::recipe::Table,
+    module: &str,
+    code: &CodeRegion,
+) -> Located {
     use vapor_forge_patterns::itanium_targets;
-    use vapor_forge_patterns::recipe::Table;
+    use vapor_forge_patterns::recipe::Locate;
 
     let started = std::time::Instant::now();
-    let table = match Table::embedded(PLATFORM, &itanium_targets::VOCABULARY) {
-        Ok(table) => table,
-        Err(error) => {
-            error!(%error, "shipped recipes are invalid");
-            return Vec::new();
-        }
-    };
-    if !table.entries().iter().any(|entry| entry.module == module) {
+    if !table
+        .entries()
+        .iter()
+        .any(|entry| entry.module == module && matches!(entry.locate, Locate::Recipe(_)))
+    {
         return Vec::new();
     }
     let (image, slide) = match mapped_image(code) {
@@ -392,7 +417,15 @@ fn locate_module(module: &str, code: &CodeRegion) -> Located {
             module, PLATFORM, name, code.bytes, offset,
         )
     };
-    let located: Located = itanium_targets::locate(&image, &table, module, &check)
+    let patterns = |name: &str| {
+        let entry = registry
+            .get(name)
+            .ok_or_else(|| format!("{name} has no pattern"))?;
+        resolve_pattern_entry(code, name, &entry)
+            .map(|address| (address as u64).wrapping_sub(slide))
+            .ok_or_else(|| format!("the patterns of {name} did not resolve"))
+    };
+    let located: Located = itanium_targets::locate(&image, table, module, &check, &patterns)
         .into_iter()
         .map(|(name, result)| {
             let address = result.and_then(|address| {

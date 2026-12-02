@@ -337,6 +337,8 @@ pub enum Locate {
         name: String,
         inputs: Vec<String>,
     },
+    /// Located by the byte patterns of the target's `pattern` sections.
+    Pattern,
 }
 
 /// Sources narrow the candidates, a map replaces them, filters keep some,
@@ -665,6 +667,7 @@ impl Locate {
         match self {
             Self::Decoder { inputs, .. } => out.extend(inputs.iter().map(String::as_str)),
             Self::Recipe(recipe) => recipe.collect_dependencies(&mut out),
+            Self::Pattern => {}
         }
         let mut seen = Vec::new();
         out.retain(|name| {

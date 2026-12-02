@@ -1,12 +1,16 @@
-//! Background fetch of online pattern hotfixes.
+//! Background fetch of online target hotfixes.
 //!
-//! A download is stored as a target candidate. Each hook module publishes its
-//! own active cache only after validating the candidate against that live
-//! module.
+//! A hotfix is a target file whose entries replace the shipped entries of the
+//! targets they name: a byte `pattern` or a `locate` recipe for a target that
+//! is a function address, the same decoder with other inputs for a decoder's
+//! target. A download is stored as a target candidate once it parses and the
+//! shipped table with its entries in place checks. Each hook module publishes
+//! its own active cache only after every target the candidate changes in that
+//! module resolves in the live module and passes its semantic check.
 //! Removing `targets_url` stops downloads and candidate promotion but does not
 //! deactivate a validated target-specific cache.
 //!
-//! A download is cached only when it is newer than the pattern set compiled into
+//! A download is cached only when it is newer than the target set compiled into
 //! this build. For a file served from GitHub that is decided by commit: GitHub
 //! has to report the served branch ahead of the commit this build was made
 //! from. Any other source is trusted, and an optional `revision` in its
@@ -35,7 +39,7 @@ const GITHUB_API: &str = "https://api.github.com";
 const MODULES: [&str; 2] = ["steamclient", "steamui"];
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// Result of an online pattern fetch attempt.
+/// Result of an online hotfix fetch attempt.
 #[derive(Debug)]
 pub enum FetchResult {
     Updated(PathBuf),
@@ -101,7 +105,7 @@ pub fn fetch_and_cache(url: &str, target: PatternTarget) -> FetchResult {
     }
 }
 
-/// Spawn a background thread that fetches and caches online patterns.
+/// Spawn a background thread that fetches and caches the online hotfix.
 pub fn spawn_fetch(url_template: String, target: PatternTarget) {
     let result = std::thread::Builder::new()
         .name("online-patterns".into())
@@ -137,7 +141,7 @@ pub fn spawn_fetch(url_template: String, target: PatternTarget) {
     }
 }
 
-/// The pattern set compiled into a build.
+/// The target set compiled into a build.
 #[derive(Clone, Copy)]
 struct Build {
     source: &'static str,
@@ -601,8 +605,8 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use vapor_forge_patterns::registry::{PatternArchitecture, PatternTarget, SteamBinaryFamily};
 
-    /// The hotfix architecture of this build, whose embedded patterns decide
-    /// which names a hotfix may carry.
+    /// The hotfix architecture of this build, whose shipped table decides
+    /// which targets a hotfix may name.
     #[cfg(not(windows))]
     const ARCHITECTURE: PatternArchitecture = PatternArchitecture::X86_64;
     #[cfg(windows)]

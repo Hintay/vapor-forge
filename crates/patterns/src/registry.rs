@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::recipe::{self, syntax};
+use crate::recipe::{self, syntax, Locate, Table, Vocabulary};
 use crate::Pattern;
 
 const HOTFIX_FORMAT: u32 = 1;
@@ -225,27 +225,54 @@ pub struct RuntimePatternEntry {
     pub module: String,
 }
 
-/// Pattern registry with embedded defaults and validated runtime hotfixes.
+impl RuntimePatternEntry {
+    fn is_shipped_as(&self, shipped: &PatternDef) -> bool {
+        self.pattern == shipped.pattern
+            && self.follow == shipped.follow
+            && self.callee_pattern.as_deref() == shipped.callee_pattern
+            && self.family == shipped.family
+            && self.module == shipped.module
+    }
+}
+
+/// The targets of one architecture: the shipped table, with the entries of a
+/// validated hotfix in place of the shipped entries they name.
+///
+/// A hotfix entry is a `pattern` or a `locate` recipe for a target the
+/// shipped file locates by an address, or the same decoder with other inputs
+/// for a decoder's target. Whatever locates a target, the address must pass
+/// the target's semantic check.
 pub struct PatternRegistry {
-    overrides: HashMap<String, Vec<RuntimePatternEntry>>,
-    target: Option<PatternTarget>,
+    architecture: PatternArchitecture,
+    /// The family whose shapes [`Self::get`] selects; `None` selects every
+    /// shape.
+    family: Option<SteamBinaryFamily>,
+    patterns: HotfixPatterns,
+    /// Hotfix recipes and decoders.
+    recipes: Vec<recipe::Entry>,
     hotfix_revision: Option<u64>,
 }
 
 impl PatternRegistry {
-    /// Create a registry with embedded patterns only (no runtime overrides).
-    pub fn embedded() -> Self {
+    /// The shipped table for `target`.
+    pub fn embedded_for_target(target: PatternTarget) -> Self {
         Self {
-            overrides: HashMap::new(),
-            target: None,
+            architecture: target.architecture,
+            family: Some(target.binary_family),
+            patterns: HashMap::new(),
+            recipes: Vec::new(),
             hotfix_revision: None,
         }
     }
 
-    pub fn embedded_for_target(target: PatternTarget) -> Self {
+    /// The shipped table of `architecture`, selecting the shapes of every
+    /// family, as the offline scanners read it.
+    pub fn embedded_any_family(architecture: PatternArchitecture) -> Self {
         Self {
-            overrides: HashMap::new(),
-            target: Some(target),
+            architecture,
+            family: None,
+            patterns: HashMap::new(),
+            recipes: Vec::new(),
             hotfix_revision: None,
         }
     }
@@ -275,36 +302,59 @@ impl PatternRegistry {
                 expected.binary_family.as_str()
             ));
         }
-        validate_hotfix_entries(&parsed.overrides, expected, parsed.binary_family)?;
-        validate_hotfix_recipes(&parsed.recipes, expected.architecture)?;
-        Ok(Self {
-            overrides: parsed.overrides,
-            target: Some(expected),
+        Self::from_parsed(parsed, Some(expected.binary_family))
+    }
+
+    /// Load a hotfix for the architecture it declares, selecting the shapes
+    /// of every family, as the offline scanners read it.
+    pub fn from_hotfix_text_any_family(text: &str) -> Result<Self, String> {
+        Self::from_parsed(parse_hotfix(text)?, None)
+    }
+
+    /// Check a parsed hotfix and the table it makes.
+    fn from_parsed(
+        parsed: ParsedHotfix,
+        family: Option<SteamBinaryFamily>,
+    ) -> Result<Self, String> {
+        validate_hotfix_entries(&parsed.patterns, parsed.architecture, parsed.binary_family)?;
+        let (patterns, recipes) =
+            hotfix_changes(parsed.architecture, parsed.patterns, parsed.recipes)?;
+        let registry = Self {
+            architecture: parsed.architecture,
+            family,
+            patterns,
+            recipes,
             hotfix_revision: parsed.revision,
-        })
+        };
+        registry
+            .table()
+            .map_err(|error| format!("hotfix table: {error}"))?;
+        Ok(registry)
     }
 
     pub fn hotfix_revision(&self) -> Option<u64> {
         self.hotfix_revision
     }
 
-    /// The runtime target this registry was loaded for.
+    pub fn architecture(&self) -> PatternArchitecture {
+        self.architecture
+    }
+
+    /// The runtime target this registry was loaded for, when it selects one
+    /// family's shapes.
     pub fn target(&self) -> Option<PatternTarget> {
-        self.target
+        self.family.map(|binary_family| PatternTarget {
+            architecture: self.architecture,
+            binary_family,
+        })
     }
 
-    /// Embedded table for the registry's target, or for this build's own
-    /// architecture when no target was given.
-    fn embedded_table(&self) -> &'static [PatternDef] {
-        self.target
-            .map(|target| embedded_patterns(target.architecture))
-            .unwrap_or(EMBEDDED_PATTERNS)
-    }
-
-    /// Look up a pattern by function name. Runtime override wins over embedded.
+    /// The pattern shapes that locate target `name` for the registry's
+    /// family: the hotfix's, or the shipped ones unless a hotfix recipe
+    /// replaces them. `None` when the target is not located by a pattern.
     pub fn get(&self, name: &str) -> Option<PatternLookup<'_>> {
-        if let Some(rt) = self.overrides.get(name) {
-            let selected = select_runtime_variants(rt, self.target);
+        if let Some(rt) = self.patterns.get(name) {
+            let selected = select_variants(rt, self.family, |entry| entry.family);
             return Some(PatternLookup {
                 variants: selected
                     .into_iter()
@@ -312,59 +362,181 @@ impl PatternRegistry {
                     .collect(),
             });
         }
-        let candidates = self
-            .embedded_table()
+        if self.recipes.iter().any(|entry| entry.name == name) {
+            return None;
+        }
+        let candidates = embedded_patterns(self.architecture)
             .iter()
             .filter(|p| p.name == name)
             .collect::<Vec<_>>();
-        let variants = select_embedded_variants(&candidates, self.target)
+        let variants = select_variants(&candidates, self.family, |entry| entry.family)
             .into_iter()
-            .map(PatternVariantLookup::Embedded)
+            .map(|entry| PatternVariantLookup::Embedded(entry))
             .collect::<Vec<_>>();
         (!variants.is_empty()).then_some(PatternLookup { variants })
     }
 
-    /// Number of unique patterns (embedded + overrides).
-    pub fn len(&self) -> usize {
-        let mut names: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for p in self.embedded_table() {
-            names.insert(p.name);
+    /// The effective table: the shipped entries with the hotfix's in their
+    /// place, checked against the architecture's vocabulary and in
+    /// dependency order.
+    pub fn table(&self) -> Result<Table, String> {
+        let mut entries = shipped_entries(self.architecture)?;
+        for entry in &mut entries {
+            if self
+                .patterns
+                .get(&entry.name)
+                .is_some_and(|shapes| shapes[0].module == entry.module)
+            {
+                entry.locate = Locate::Pattern;
+            } else if let Some(hotfix) = self
+                .recipes
+                .iter()
+                .find(|hotfix| hotfix.module == entry.module && hotfix.name == entry.name)
+            {
+                entry.locate = hotfix.locate.clone();
+            }
         }
-        for k in self.overrides.keys() {
-            names.insert(k);
+        Table::new(entries, Vocabulary::of(self.architecture))
+    }
+
+    /// The targets of `module` the hotfix changes, by name.
+    pub fn hotfix_names(&self, module: &str) -> Vec<&str> {
+        let mut names: Vec<&str> = self
+            .patterns
+            .iter()
+            .filter(|(_, shapes)| shapes[0].module == module)
+            .map(|(name, _)| name.as_str())
+            .chain(
+                self.recipes
+                    .iter()
+                    .filter(|entry| entry.module == module)
+                    .map(|entry| entry.name.as_str()),
+            )
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Number of targets in the table.
+    pub fn len(&self) -> usize {
+        let mut names: std::collections::HashSet<(&str, &str)> = std::collections::HashSet::new();
+        for p in embedded_patterns(self.architecture) {
+            names.insert((p.module, p.name));
+        }
+        for r in embedded_recipes(self.architecture) {
+            names.insert((r.module, r.name));
         }
         names.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.embedded_table().is_empty() && self.overrides.is_empty()
+        self.len() == 0
     }
+}
 
-    pub fn override_names_for_module(&self, module: &str) -> Vec<&str> {
-        let mut names = self
-            .overrides
-            .iter()
-            .filter_map(|(name, entries)| {
-                entries
-                    .first()
-                    .is_some_and(|entry| entry.module == module)
-                    .then_some(name.as_str())
+/// The shipped entries of `architecture`, a target located by patterns once
+/// with [`Locate::Pattern`].
+fn shipped_entries(architecture: PatternArchitecture) -> Result<Vec<recipe::Entry>, String> {
+    let mut entries = embedded_recipes(architecture)
+        .iter()
+        .map(|definition| {
+            Ok(recipe::Entry {
+                module: definition.module.to_owned(),
+                name: definition.name.to_owned(),
+                locate: syntax::parse_locate(definition.locate)
+                    .map_err(|error| format!("{}: {error}", definition.name))?,
             })
-            .collect::<Vec<_>>();
-        names.sort_unstable();
-        names
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    for definition in embedded_patterns(architecture) {
+        if !entries
+            .iter()
+            .any(|entry| entry.module == definition.module && entry.name == definition.name)
+        {
+            entries.push(recipe::Entry {
+                module: definition.module.to_owned(),
+                name: definition.name.to_owned(),
+                locate: Locate::Pattern,
+            });
+        }
     }
+    Ok(entries)
+}
 
-    pub fn override_modules(&self) -> Vec<&str> {
-        let mut modules = self
-            .overrides
-            .values()
-            .filter_map(|entries| entries.first().map(|entry| entry.module.as_str()))
-            .collect::<Vec<_>>();
-        modules.sort_unstable();
-        modules.dedup();
-        modules
+/// Hotfix pattern shapes, by target name.
+type HotfixPatterns = HashMap<String, Vec<RuntimePatternEntry>>;
+
+/// The hotfix entries that change the shipped table of `architecture`;
+/// entries equal to the shipped ones are dropped. Each must name a target
+/// the shipped file declares, in a form the target accepts: a pattern or a
+/// recipe where the target is a function address, the same decoder where a
+/// decoder yields the target.
+fn hotfix_changes(
+    architecture: PatternArchitecture,
+    mut patterns: HotfixPatterns,
+    mut recipes: Vec<recipe::Entry>,
+) -> Result<(HotfixPatterns, Vec<recipe::Entry>), String> {
+    let shipped = shipped_entries(architecture)?;
+    let declared = |module: &str, name: &str| {
+        shipped
+            .iter()
+            .find(|entry| entry.module == module && entry.name == name)
+            .ok_or_else(|| {
+                format!(
+                    "hotfix entry {name:?} names no {module} target of {}",
+                    architecture.as_str()
+                )
+            })
+    };
+    let mut unchanged = Vec::new();
+    for (name, shapes) in &patterns {
+        let module = &shapes[0].module;
+        if let Locate::Decoder { name: decoder, .. } = &declared(module, name)?.locate {
+            return Err(decoder_target(name, decoder));
+        }
+        let embedded: Vec<&PatternDef> = embedded_patterns(architecture)
+            .iter()
+            .filter(|entry| entry.module == module && entry.name == name)
+            .collect();
+        if embedded.len() == shapes.len()
+            && shapes
+                .iter()
+                .zip(&embedded)
+                .all(|(shape, shipped)| shape.is_shipped_as(shipped))
+        {
+            unchanged.push(name.clone());
+        }
     }
+    for name in unchanged {
+        patterns.remove(&name);
+    }
+    for entry in &recipes {
+        let shipped = declared(&entry.module, &entry.name)?;
+        match (&shipped.locate, &entry.locate) {
+            (Locate::Decoder { name: decoder, .. }, Locate::Decoder { name, .. })
+                if name == decoder => {}
+            (Locate::Decoder { name: decoder, .. }, _) => {
+                return Err(decoder_target(&entry.name, decoder));
+            }
+            (_, Locate::Decoder { name: decoder, .. }) => {
+                return Err(format!(
+                    "hotfix entry {:?}: decoder {decoder:?} yields a structure, not the \
+                     function address the target is",
+                    entry.name
+                ));
+            }
+            _ => {}
+        }
+    }
+    recipes.retain(|entry| shipped.iter().all(|shipped| shipped != entry));
+    Ok((patterns, recipes))
+}
+
+fn decoder_target(name: &str, decoder: &str) -> String {
+    format!(
+        "hotfix entry {name:?}: decoder {decoder:?} yields the target, a structure rather than \
+         an address; only a {decoder:?} entry can locate it"
+    )
 }
 
 /// Parse a complete TOML target file (same format as res/targets/linux-x86.toml).
@@ -374,10 +546,27 @@ pub fn parse_toml_patterns(text: &str) -> Result<Vec<(String, RuntimePatternEntr
     parse_toml_entries(&patterns).map(|entries| entries.patterns)
 }
 
-/// The `locate` entries of a complete target file.
-pub fn parse_toml_recipes(text: &str) -> Result<Vec<recipe::Entry>, String> {
-    let (_, patterns) = split_hotfix(text)?;
-    parse_toml_entries(&patterns).map(|entries| entries.recipes)
+/// The table of a complete target file, checked against the vocabulary of
+/// `architecture`; a target located by patterns is [`Locate::Pattern`].
+pub fn parse_toml_table(text: &str, architecture: PatternArchitecture) -> Result<Table, String> {
+    let (_, body) = split_hotfix(text)?;
+    let ParsedEntries {
+        patterns,
+        mut recipes,
+    } = parse_toml_entries(&body)?;
+    for (name, entry) in patterns {
+        if !recipes
+            .iter()
+            .any(|target| target.module == entry.module && target.name == name)
+        {
+            recipes.push(recipe::Entry {
+                module: entry.module,
+                name,
+                locate: Locate::Pattern,
+            });
+        }
+    }
+    Table::new(recipes, Vocabulary::of(architecture))
 }
 
 /// A looked-up pattern group from either embedded or runtime data.
@@ -470,7 +659,7 @@ struct ParsedHotfix {
     binary_family: Option<SteamBinaryFamily>,
     /// Orders copies from a source that publishes one; optional.
     revision: Option<u64>,
-    overrides: HashMap<String, Vec<RuntimePatternEntry>>,
+    patterns: HashMap<String, Vec<RuntimePatternEntry>>,
     recipes: Vec<recipe::Entry>,
 }
 
@@ -592,7 +781,7 @@ fn parse_hotfix(text: &str) -> Result<ParsedHotfix, String> {
         architecture: PatternArchitecture::from_parts(&platform, &arch)?,
         binary_family: envelope.binary_family,
         revision: envelope.revision,
-        overrides: group_patterns(entries.patterns),
+        patterns: group_patterns(entries.patterns),
         recipes: entries.recipes,
     })
 }
@@ -660,12 +849,12 @@ fn check_selected_total(selected: &[usize; 2]) -> Result<(), String> {
 }
 
 fn validate_hotfix_entries(
-    overrides: &HashMap<String, Vec<RuntimePatternEntry>>,
-    target: PatternTarget,
+    patterns: &HashMap<String, Vec<RuntimePatternEntry>>,
+    architecture: PatternArchitecture,
     declared_family: Option<SteamBinaryFamily>,
 ) -> Result<(), String> {
     // Only x86 ships two families; elsewhere every shape is untagged.
-    let families: &[SteamBinaryFamily] = match (target.architecture, declared_family) {
+    let families: &[SteamBinaryFamily] = match (architecture, declared_family) {
         (PatternArchitecture::X86, Some(family)) => &[family],
         (PatternArchitecture::X86, None) => {
             &[SteamBinaryFamily::Ordinary, SteamBinaryFamily::SteamRt]
@@ -673,16 +862,10 @@ fn validate_hotfix_entries(
         _ => &[],
     };
     let mut selected = [0usize; 2];
-    for (name, entries) in overrides {
+    for (name, entries) in patterns {
         let Some(first) = entries.first() else {
             return Err(format!("hotfix pattern {name:?} has no variants"));
         };
-        if !is_registered(target.architecture, name, &first.module) {
-            return Err(format!(
-                "hotfix pattern {name:?} is not registered for module {:?}",
-                first.module
-            ));
-        }
         check_shape_families(name, entries, families, &mut selected, |entry| entry.family)?;
         for entry in entries {
             if entry.module != first.module {
@@ -709,122 +892,6 @@ fn validate_hotfix_entries(
         }
     }
     Ok(())
-}
-
-/// A hotfix's `locate` entries must each name a target the shipped file of
-/// its architecture locates with a recipe or decoder. Only pattern entries
-/// override located addresses.
-fn validate_hotfix_recipes(
-    recipes: &[recipe::Entry],
-    architecture: PatternArchitecture,
-) -> Result<(), String> {
-    for entry in recipes {
-        let declared = embedded_recipes(architecture)
-            .iter()
-            .any(|definition| definition.module == entry.module && definition.name == entry.name);
-        if !declared {
-            return Err(format!(
-                "hotfix recipe {:?} is not registered for module {:?}",
-                entry.name, entry.module
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Windows targets a hotfix may locate, by module and name. Each has a semantic
-/// check in `win_targets` that a located address must pass. Names follow the
-/// Linux pattern names where the function is the same.
-pub const WINDOWS_OVERRIDABLE: &[(&str, &str)] = &[
-    ("steamclient", "BuildDepotDependency"),
-    ("steamclient", "CCMConnection::RecvPkt"),
-    ("steamclient", "CConfigStore::WriteVdfFile"),
-    ("steamclient", "CFamilySharing::GetLockingAccount"),
-    ("steamclient", "CHTTPRequestJob::Start"),
-    ("steamclient", "CIPCServer::ProcessMessage"),
-    ("steamclient", "CNetPacket::Init"),
-    ("steamclient", "CPackageInfo::GetPackageInfo"),
-    ("steamclient", "CShaderCacheManager::GetShaderCacheDepot"),
-    ("steamclient", "CSteamEngine::RegisterInternalCallback"),
-    ("steamclient", "CSteamEngine::SetAPICallResult"),
-    ("steamclient", "CUser::CheckAppOwnership"),
-    ("steamclient", "CUser::GetSubscribedApps"),
-    ("steamclient", "CUser::MarkLicenseAsChanged"),
-    ("steamclient", "CUser::RemoveSiteLicenses"),
-    ("steamclient", "CUser::RunFrame"),
-    ("steamclient", "CUser::SpawnProcess"),
-    ("steamclient", "CUserInterface::Init"),
-    ("steamclient", "CUserInterface::~CUserInterface"),
-    ("steamclient", "CUtlVector<uint32>::GrowVector"),
-    (
-        "steamclient",
-        "CWebSocketConnection::BBuildAndAsyncSendFrame",
-    ),
-    ("steamclient", "LoadDepotDecryptionKey"),
-    ("steamui", "CSteamApp::IsVisibleInGamesList"),
-    (
-        "steamui",
-        "CSteamUIAppController::BuildCompleteAppOverviewChange",
-    ),
-    ("steamui", "CSteamUIAppController::FillInAppOverview"),
-    ("steamui", "CSteamUIAppController::GetAppByID"),
-    ("steamui", "CSteamUIAppController::RunFrame"),
-    ("steamui", "CUpdateManager::MarkAppChange"),
-    ("steamui", "google::protobuf::RepeatedField<uint32>::Add"),
-];
-
-/// Whether a hotfix may carry `name` for `module`. Windows targets are found
-/// without patterns, so a Windows hotfix may name any target that accepts a
-/// located address. Elsewhere a hotfix pattern replaces a shipped pattern or
-/// the address a shipped recipe locates; either way the target's semantic
-/// validator checks it.
-fn is_registered(architecture: PatternArchitecture, name: &str, module: &str) -> bool {
-    match architecture {
-        PatternArchitecture::Win64 => WINDOWS_OVERRIDABLE
-            .iter()
-            .any(|&(target_module, target)| target_module == module && target == name),
-        PatternArchitecture::X86
-        | PatternArchitecture::X86_64
-        | PatternArchitecture::MacosArm64
-        | PatternArchitecture::LinuxArm64 => {
-            embedded_patterns(architecture)
-                .iter()
-                .any(|entry| entry.name == name && entry.module == module)
-                || embedded_recipes(architecture).iter().any(|entry| {
-                    entry.name == name
-                        && entry.module == module
-                        && matches!(
-                            syntax::parse_locate(entry.locate),
-                            Ok(recipe::Locate::Recipe(_))
-                        )
-                })
-        }
-    }
-}
-
-fn select_runtime_variants(
-    entries: &[RuntimePatternEntry],
-    target: Option<PatternTarget>,
-) -> Vec<&RuntimePatternEntry> {
-    select_variants(
-        entries,
-        target.map(|target| target.binary_family),
-        |entry| entry.family,
-    )
-}
-
-fn select_embedded_variants<'a>(
-    entries: &[&'a PatternDef],
-    target: Option<PatternTarget>,
-) -> Vec<&'a PatternDef> {
-    select_variants(
-        entries,
-        target.map(|target| target.binary_family),
-        |entry| entry.family,
-    )
-    .into_iter()
-    .copied()
-    .collect()
 }
 
 /// The shapes of one pattern that serve `family`: those tagged with it, or
@@ -1096,24 +1163,27 @@ mod tests {
         ];
         for (architecture, source) in [
             (
-                "linux-x86",
+                PatternArchitecture::X86,
                 include_str!("../../../res/targets/linux-x86.toml"),
             ),
             (
-                "linux-x86_64",
+                PatternArchitecture::X86_64,
                 include_str!("../../../res/targets/linux-x86_64.toml"),
             ),
         ] {
             let entries = parse_toml_patterns(source).unwrap();
-            let recipes = parse_toml_recipes(source).unwrap();
+            let table = parse_toml_table(source, architecture).unwrap();
             for name in REQUIRED {
                 let shape = entries
                     .iter()
                     .any(|(entry_name, entry)| entry_name == name && entry.family.is_none());
-                let recipe = recipes.iter().any(|entry| entry.name == name);
+                let recipe = table
+                    .get("steamclient", name)
+                    .is_some_and(|entry| matches!(entry.locate, Locate::Recipe(_)));
                 assert!(
                     shape || recipe,
-                    "{architecture} has neither an untagged shape nor a recipe for {name}"
+                    "{} has neither an untagged shape nor a recipe for {name}",
+                    architecture.as_str()
                 );
             }
         }
@@ -1136,7 +1206,7 @@ mod tests {
 
     #[test]
     fn registry_omits_vtable_resolved_ticket_adapters() {
-        let reg = PatternRegistry::embedded();
+        let reg = PatternRegistry::embedded_any_family(PatternArchitecture::X86_64);
         for name in [
             "IClientUser::GetAppOwnershipTicketExtendedData",
             "IClientUser::BUpdateAppOwnershipTicket",
@@ -1155,10 +1225,12 @@ follow = "call"
 pattern = "AA BB CC"
 callee_pattern = "55 89 E5"
 "#;
-        let overrides = parse_toml_overrides(toml).unwrap();
+        let patterns = parse_toml_overrides(toml).unwrap();
         let reg = PatternRegistry {
-            overrides,
-            target: None,
+            architecture: PatternArchitecture::X86,
+            family: None,
+            patterns,
+            recipes: Vec::new(),
             hotfix_revision: None,
         };
         let lookup = reg.get("CUser::CheckAppOwnership").expect("should find");
@@ -1280,34 +1352,19 @@ pattern = "11 ? 33"
             .collect();
         assert_eq!(entries[2].follow, FollowMode::Function);
         assert_eq!(entries[2].family, Some(SteamBinaryFamily::Ordinary));
-        let target = |binary_family| {
-            Some(PatternTarget {
-                architecture: PatternArchitecture::X86,
-                binary_family,
-            })
-        };
-        let patterns = |selected: Vec<&RuntimePatternEntry>| {
-            selected
+        let patterns = |family: Option<SteamBinaryFamily>| {
+            select_variants(&entries, family, |entry| entry.family)
                 .into_iter()
                 .map(|entry| entry.pattern.clone())
                 .collect::<Vec<_>>()
         };
 
+        assert_eq!(patterns(Some(SteamBinaryFamily::Ordinary)), ["11 ? 33"]);
         assert_eq!(
-            patterns(select_runtime_variants(
-                &entries,
-                target(SteamBinaryFamily::Ordinary)
-            )),
-            ["11 ? 33"]
-        );
-        assert_eq!(
-            patterns(select_runtime_variants(
-                &entries,
-                target(SteamBinaryFamily::SteamRt)
-            )),
+            patterns(Some(SteamBinaryFamily::SteamRt)),
             ["AA ? CC", "DD ? FF"]
         );
-        assert_eq!(patterns(select_runtime_variants(&entries, None)).len(), 3);
+        assert_eq!(patterns(None).len(), 3);
     }
 
     #[test]
@@ -1330,23 +1387,26 @@ pattern = "AA ? CC"
     };
 
     #[test]
-    fn windows_hotfix_may_name_overridable_targets_only() {
+    fn hotfixes_may_name_any_shipped_target() {
         let named = |name: &str| {
             format!(
                 "[hotfix]\nformat = 1\nplatform = \"windows\"\narch = \"x86_64\"\n\n\
                  [steamclient.\"{name}\"]\npattern = \"48 8B ? 24\"\n"
             )
         };
-        let registry =
-            PatternRegistry::from_hotfix_text(&named("CUser::RemoveSiteLicenses"), WIN64).unwrap();
-        assert_eq!(
-            registry.override_names_for_module("steamclient"),
-            ["CUser::RemoveSiteLicenses"]
-        );
+        // A target with no semantic check is named like any other.
+        for name in ["CUser::RemoveSiteLicenses", "IClientUserMap::GetSteamID"] {
+            let registry = PatternRegistry::from_hotfix_text(&named(name), WIN64).unwrap();
+            assert_eq!(registry.hotfix_names("steamclient"), [name]);
+            assert!(registry.get(name).is_some());
+        }
         let error = PatternRegistry::from_hotfix_text(&named("CUser::BuildSpawnEnvBlock"), WIN64)
             .err()
             .unwrap();
-        assert!(error.contains("is not registered"), "{error}");
+        assert!(
+            error.contains("names no steamclient target of windows-x86_64"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1383,14 +1443,16 @@ pattern = "AA ? CC"
                 syntax::parse_locate(definition.locate).unwrap()
             );
         }
-        assert!(parsed.overrides.keys().all(|name| WINDOWS_OVERRIDABLE
-            .iter()
-            .any(|&(_, target)| target == name)));
-        PatternRegistry::from_hotfix_text(text, WIN64).unwrap();
+        assert!(parsed.patterns.is_empty());
+        // The file restates the shipped table and so changes nothing.
+        let registry = PatternRegistry::from_hotfix_text(text, WIN64).unwrap();
+        for module in ["steamclient", "steamui"] {
+            assert!(registry.hotfix_names(module).is_empty());
+        }
     }
 
-    /// Recipes locate most targets, so a hotfix without patterns overrides
-    /// nothing and withdraws an earlier one, on every platform.
+    /// A hotfix without entries changes nothing and withdraws an earlier one,
+    /// on every platform.
     #[test]
     fn hotfixes_may_be_empty() {
         let empty = |architecture: PatternArchitecture| {
@@ -1406,7 +1468,13 @@ pattern = "AA ? CC"
                 binary_family: SteamBinaryFamily::Ordinary,
             };
             let registry = PatternRegistry::from_hotfix_text(&empty(architecture), target).unwrap();
-            assert!(registry.override_names_for_module("steamclient").is_empty());
+            assert!(registry.hotfix_names("steamclient").is_empty());
+            assert_eq!(
+                registry.table().unwrap(),
+                PatternRegistry::embedded_for_target(target)
+                    .table()
+                    .unwrap()
+            );
         }
     }
 
@@ -1470,38 +1538,6 @@ locate = { decoder = "layout", inputs = [] }
     }
 
     #[test]
-    fn hotfix_recipes_must_name_a_shipped_recipe_target() {
-        let hotfix = |architecture: PatternArchitecture, body: &str| {
-            format!(
-                "[hotfix]\nformat = 1\nplatform = \"{}\"\narch = \"{}\"\n\n{body}",
-                architecture.platform(),
-                architecture.arch()
-            )
-        };
-        let shipped =
-            "[steamclient.\"CUser::RunFrame\"]\nlocate = { scope = \"User().RunFrame()\" }\n";
-        PatternRegistry::from_hotfix_text(&hotfix(PatternArchitecture::Win64, shipped), WIN64)
-            .unwrap();
-        let unknown = "[steamclient.\"CUser::Unknown\"]\nlocate = { scope = \"X\" }\n";
-        let error =
-            PatternRegistry::from_hotfix_text(&hotfix(PatternArchitecture::Win64, unknown), WIN64)
-                .err()
-                .unwrap();
-        assert!(error.contains("hotfix recipe"), "{error}");
-        let x86_64 = PatternTarget {
-            architecture: PatternArchitecture::X86_64,
-            binary_family: SteamBinaryFamily::Ordinary,
-        };
-        let linux =
-            format!("{shipped}\n[steamclient.\"CUser::CheckAppOwnership\"]\npattern = \"AA\"\n");
-        let error =
-            PatternRegistry::from_hotfix_text(&hotfix(PatternArchitecture::X86_64, &linux), x86_64)
-                .err()
-                .unwrap();
-        assert!(error.contains("is not registered"), "{error}");
-    }
-
-    #[test]
     fn hotfix_header_names_platform_and_arch() {
         for architecture in PatternArchitecture::ALL {
             assert_eq!(
@@ -1537,17 +1573,6 @@ locate = { decoder = "layout", inputs = [] }
         assert!(error("architecture = \"x86_64\"\n").contains("unknown hotfix key"));
     }
 
-    #[test]
-    fn windows_overridable_targets_are_unique() {
-        let mut names: Vec<_> = WINDOWS_OVERRIDABLE.to_vec();
-        names.sort_unstable();
-        names.dedup();
-        assert_eq!(names.len(), WINDOWS_OVERRIDABLE.len());
-        assert!(names
-            .iter()
-            .all(|(module, _)| matches!(*module, "steamclient" | "steamui")));
-    }
-
     /// The default `targets_url` serves these files as they are, so each must
     /// load as a hotfix for every family of its architecture.
     #[test]
@@ -1576,12 +1601,17 @@ locate = { decoder = "layout", inputs = [] }
                     architecture,
                     binary_family,
                 };
-                if let Err(error) = PatternRegistry::from_hotfix_text(text, target) {
-                    panic!(
-                        "{}/{}: {error}",
-                        architecture.as_str(),
-                        binary_family.as_str()
-                    );
+                let registry =
+                    PatternRegistry::from_hotfix_text(text, target).unwrap_or_else(|error| {
+                        panic!(
+                            "{}/{}: {error}",
+                            architecture.as_str(),
+                            binary_family.as_str()
+                        )
+                    });
+                // Each restates the shipped table, so it changes nothing.
+                for module in ["steamclient", "steamui"] {
+                    assert!(registry.hotfix_names(module).is_empty());
                 }
             }
         }
@@ -1644,7 +1674,7 @@ pattern = "AA ? CC"
         let registry = PatternRegistry::from_hotfix_text(text, expected).unwrap();
         assert_eq!(registry.hotfix_revision(), Some(1));
         assert_eq!(
-            registry.override_names_for_module("steamclient").as_slice(),
+            registry.hotfix_names("steamclient").as_slice(),
             ["CUser::CheckAppOwnership"]
         );
 
@@ -1738,7 +1768,7 @@ pattern = "AA BB CC"
         let error = PatternRegistry::from_hotfix_text(text, expected)
             .err()
             .unwrap();
-        assert!(error.contains("is not registered"));
+        assert!(error.contains("names no steamclient target"), "{error}");
     }
 
     #[test]
@@ -1917,6 +1947,188 @@ optional = true
         ] {
             let err = parse_toml_overrides(toml).unwrap_err();
             assert!(err.contains("unknown key \"optional\""));
+        }
+    }
+
+    fn hotfix_for(
+        architecture: PatternArchitecture,
+        body: &str,
+    ) -> Result<PatternRegistry, String> {
+        let text = format!(
+            "[hotfix]\nformat = 1\nplatform = \"{}\"\narch = \"{}\"\n\n{body}",
+            architecture.platform(),
+            architecture.arch()
+        );
+        PatternRegistry::from_hotfix_text(
+            &text,
+            PatternTarget {
+                architecture,
+                binary_family: SteamBinaryFamily::Ordinary,
+            },
+        )
+    }
+
+    fn locate_of(registry: &PatternRegistry, module: &str, name: &str) -> Locate {
+        registry
+            .table()
+            .unwrap()
+            .get(module, name)
+            .unwrap()
+            .locate
+            .clone()
+    }
+
+    #[test]
+    fn a_hotfix_entry_replaces_the_shipped_locator() {
+        const OWNERSHIP: &str = "CUser::CheckAppOwnership";
+        const WORK_ITEM: &str = "CWebSocketConnection::PostDelayedCloseWorkItem";
+        const INIT: &str = "CNetPacket::Init";
+        let x86_64 = PatternArchitecture::X86_64;
+
+        // A recipe in place of a recipe.
+        let recipe = r#"{ scope = "CheckAppOwnership" }"#;
+        let registry = hotfix_for(
+            x86_64,
+            &format!("[steamclient.\"{OWNERSHIP}\"]\nlocate = {recipe}\n"),
+        )
+        .unwrap();
+        assert_eq!(registry.hotfix_names("steamclient"), [OWNERSHIP]);
+        assert_eq!(
+            locate_of(&registry, "steamclient", OWNERSHIP),
+            syntax::parse_locate(recipe).unwrap()
+        );
+        assert!(registry.get(OWNERSHIP).is_none());
+
+        // A recipe in place of a pattern.
+        let registry = hotfix_for(
+            x86_64,
+            &format!(
+                "[steamclient.\"{WORK_ITEM}\"]\nlocate = {{ vtable_ref = \"CWebSocketConnectionDelayedCloseConnectionWorkItem\" }}\n"
+            ),
+        )
+        .unwrap();
+        assert!(registry.get(WORK_ITEM).is_none());
+        assert!(matches!(
+            locate_of(&registry, "steamclient", WORK_ITEM),
+            Locate::Recipe(_)
+        ));
+        let shipped = PatternRegistry::embedded_for_target(registry.target().unwrap());
+        assert!(shipped.get(WORK_ITEM).is_some());
+        assert_eq!(
+            locate_of(&shipped, "steamclient", WORK_ITEM),
+            Locate::Pattern
+        );
+
+        // A pattern in place of a recipe; the recipes reading the target read
+        // the address the pattern locates.
+        let registry = hotfix_for(
+            x86_64,
+            &format!("[steamclient.\"{INIT}\"]\nfollow = \"function\"\npattern = \"AA ? CC\"\n"),
+        )
+        .unwrap();
+        assert_eq!(registry.get(INIT).unwrap().pattern(), "AA ? CC");
+        let table = registry.table().unwrap();
+        assert_eq!(
+            table.get("steamclient", INIT).unwrap().locate,
+            Locate::Pattern
+        );
+        let position = |name: &str| {
+            table
+                .entries()
+                .iter()
+                .position(|entry| entry.name == name)
+                .unwrap()
+        };
+        assert!(position(INIT) < position("CNetPacket::Alloc"));
+    }
+
+    #[test]
+    fn hotfix_entries_equal_to_the_shipped_ones_change_nothing() {
+        let registry = hotfix_for(
+            PatternArchitecture::X86_64,
+            "[steamclient.\"CWebSocketConnection::PostDelayedCloseWorkItem\"]\n\
+             follow = \"none\"\npattern = \"83 7F ? 02\"\n\n\
+             [steamclient.\"CNetPacket::Init\"]\n\
+             locate = { string_ref = \"pubData\", predicate = \"validated\" }\n",
+        )
+        .unwrap();
+        assert!(registry.hotfix_names("steamclient").is_empty());
+        let registry = hotfix_for(
+            PatternArchitecture::Win64,
+            "[steamclient.\"NativeDelivery\"]\n\
+             locate = { decoder = \"native_delivery\", inputs = [\"CNetPacket::Init\"] }\n",
+        )
+        .unwrap();
+        assert!(registry.hotfix_names("steamclient").is_empty());
+    }
+
+    #[test]
+    fn a_decoder_target_takes_only_its_decoder() {
+        let windows = |body: &str| hotfix_for(PatternArchitecture::Win64, body);
+        for body in [
+            "[steamclient.\"NativeDelivery\"]\nlocate = { string_ref = \"pubData\" }\n",
+            "[steamclient.\"NativeDelivery\"]\npattern = \"48 8B ? 24\"\n",
+            "[steamclient.\"NativeDelivery\"]\nlocate = { decoder = \"cloud_http\", inputs = [\"CNetPacket::Init\"] }\n",
+        ] {
+            let error = windows(body).err().unwrap();
+            assert!(
+                error.contains("decoder \"native_delivery\" yields the target"),
+                "{body}: {error}"
+            );
+        }
+        // The same decoder may read other targets.
+        let registry = windows(
+            "[steamclient.\"NativeDelivery\"]\n\
+             locate = { decoder = \"native_delivery\", inputs = [\"CCMConnection::RecvPkt\"] }\n",
+        )
+        .unwrap();
+        assert_eq!(registry.hotfix_names("steamclient"), ["NativeDelivery"]);
+        // A decoder never locates a function target.
+        let error = windows(
+            "[steamclient.\"CNetPacket::Init\"]\n\
+             locate = { decoder = \"native_delivery\", inputs = [\"CCMConnection::RecvPkt\"] }\n",
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("not the function address"), "{error}");
+    }
+
+    #[test]
+    fn the_merged_table_is_checked_whole() {
+        for (architecture, body, expected) in [
+            (
+                PatternArchitecture::Win64,
+                // GetPackageInfo is shipped as a callee of GetSubscribedApps.
+                "[steamclient.\"CUser::GetSubscribedApps\"]\n\
+                 locate = { callee_of = \"CPackageInfo::GetPackageInfo\" }\n",
+                "targets depend on each other",
+            ),
+            (
+                PatternArchitecture::X86_64,
+                "[steamclient.\"CUser::CheckAppOwnership\"]\n\
+                 locate = { string_ref = \"CheckAppOwnership\", predicate = \"package_lookup\" }\n",
+                "unknown predicate \"package_lookup\"",
+            ),
+            (
+                PatternArchitecture::X86_64,
+                "[steamclient.\"CUser::CheckAppOwnership\"]\nlocate = { calls = \"Nowhere\" }\n",
+                "which steamclient does not declare",
+            ),
+            (
+                PatternArchitecture::Win64,
+                "[steamclient.\"CUser::RunFrame\"]\nlocate = { calls = \"CloudHttp\" }\n",
+                "which a decoder locates",
+            ),
+            (
+                PatternArchitecture::Win64,
+                "[steamclient.\"NativeDelivery\"]\n\
+                 locate = { decoder = \"native_delivery\", inputs = [] }\n",
+                "reads 1 targets, not 0",
+            ),
+        ] {
+            let error = hotfix_for(architecture, body).err().unwrap();
+            assert!(error.starts_with("hotfix table: "), "{error}");
+            assert!(error.contains(expected), "{body}: {error}");
         }
     }
 }

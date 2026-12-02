@@ -10,10 +10,7 @@ use sha2::{Digest, Sha256};
 use vapor_forge_patterns::elf::{ElfClass, ElfImage};
 use vapor_forge_patterns::itanium_targets;
 use vapor_forge_patterns::macho::is_macho;
-use vapor_forge_patterns::recipe::Table;
-use vapor_forge_patterns::registry::{
-    parse_toml_patterns, parse_toml_recipes, PatternArchitecture,
-};
+use vapor_forge_patterns::registry::{parse_toml_patterns, parse_toml_table, PatternArchitecture};
 use vapor_forge_patterns::scan::{
     scan_module, CodeView, ModuleScanReport, PatternRef, PatternScanEntry,
 };
@@ -758,14 +755,21 @@ fn scan_library(
         PatternArchitecture::MacosArm64 => PATTERNS_MACOS_ARM64,
         _ => PATTERNS_LINUX_ARM64,
     };
-    let table = Table::new(parse_toml_recipes(text)?, &itanium_targets::VOCABULARY)?;
-    report.entries.extend(itanium_targets::scan_recipes(
-        module,
-        &data,
-        &CodeView::from_file(&data)?,
-        platform,
-        &table,
-    )?);
+    let table = parse_toml_table(text, platform)?;
+    let code = CodeView::from_file(&data)?;
+    // A recipe reading a pattern-located target reads the scanned address.
+    let pattern_address = |name: &str| {
+        report
+            .entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .and_then(|entry| entry.target_offset)
+            .map(|offset| code.vaddr + offset as u64)
+            .ok_or_else(|| format!("the patterns of {name} did not resolve"))
+    };
+    let located =
+        itanium_targets::scan_recipes(module, &data, &code, platform, &table, &pattern_address)?;
+    report.entries.extend(located);
     report.entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(report)
 }
@@ -1022,20 +1026,15 @@ mod tests {
 
     #[test]
     fn embedded_target_sets_cover_both_modules() {
-        for text in [
-            PATTERNS_X86,
-            PATTERNS_X86_64,
-            PATTERNS_MACOS_ARM64,
-            PATTERNS_LINUX_ARM64,
+        for (text, architecture) in [
+            (PATTERNS_X86, PatternArchitecture::X86),
+            (PATTERNS_X86_64, PatternArchitecture::X86_64),
+            (PATTERNS_MACOS_ARM64, PatternArchitecture::MacosArm64),
+            (PATTERNS_LINUX_ARM64, PatternArchitecture::LinuxArm64),
         ] {
-            let patterns = parse_toml_patterns(text).expect("embedded patterns parse");
-            let recipes = parse_toml_recipes(text).expect("embedded recipes parse");
-            Table::new(recipes.clone(), &itanium_targets::VOCABULARY).expect("recipes check");
+            let table = parse_toml_table(text, architecture).expect("embedded targets check");
             for module in ["steamclient", "steamui"] {
-                assert!(
-                    patterns.iter().any(|(_, entry)| entry.module == module)
-                        || recipes.iter().any(|entry| entry.module == module)
-                );
+                assert!(table.entries().iter().any(|entry| entry.module == module));
             }
         }
     }

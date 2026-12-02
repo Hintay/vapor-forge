@@ -509,7 +509,11 @@ fn resolve_repeated_field_add(
     steamui_code: &CodeRegion,
     registry: &vapor_forge_patterns::registry::PatternRegistry,
 ) -> Option<usize> {
-    let addr = resolve_repeated_field_add_address(steamui_code, registry)?;
+    let addr = resolve_repeated_field(
+        steamui_code,
+        registry,
+        "google::protobuf::RepeatedField<uint32>::Add",
+    )?;
     // Only the library snapshot needs Reserve; it is gated on this slot.
     if let Some(reserve) = resolve_repeated_field_reserve_address(steamui_code, registry) {
         // SAFETY: reserve passed the live semantic validator for this ABI.
@@ -533,20 +537,10 @@ fn resolve_repeated_field_add(
     Some(addr)
 }
 
-pub(crate) fn resolve_repeated_field_add_address(
-    steamui_code: &CodeRegion,
-    registry: &vapor_forge_patterns::registry::PatternRegistry,
-) -> Option<usize> {
-    resolve_repeated_field(
-        steamui_code,
-        registry,
-        "google::protobuf::RepeatedField<uint32>::Add",
-    )
-}
-
 /// Every 4-byte RepeatedField instantiation shares the Reserve body; the
 /// target recipe takes the lowest copy.
-pub(crate) fn resolve_repeated_field_reserve_address(
+#[cfg(not(windows))]
+fn resolve_repeated_field_reserve_address(
     steamui_code: &CodeRegion,
     registry: &vapor_forge_patterns::registry::PatternRegistry,
 ) -> Option<usize> {
@@ -559,6 +553,7 @@ pub(crate) fn resolve_repeated_field_reserve_address(
 
 /// A RepeatedField helper Vapor Forge calls, located by its hotfix pattern or
 /// recipe and checked by its semantic validator.
+#[cfg(not(windows))]
 fn resolve_repeated_field(
     steamui_code: &CodeRegion,
     registry: &vapor_forge_patterns::registry::PatternRegistry,

@@ -5,6 +5,7 @@
 //! entries form a dependency graph, resolved in [`Table`] order.
 
 pub mod syntax;
+pub mod vocabulary;
 
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 mod eval;
@@ -15,9 +16,7 @@ mod tests;
 pub use eval::{candidates, check_copies, evaluate, Host};
 pub use syntax::{Filter, Implementation, Locate, Map, Operand, Pick, Recipe, Source, StringRef};
 
-use crate::registry::{embedded_recipes, PatternArchitecture};
-
-/// One target located by a recipe or a decoder.
+/// One target and how it is located.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub module: String,
@@ -33,18 +32,18 @@ pub struct Vocabulary {
     pub decoders: &'static [(&'static str, usize)],
 }
 
-/// Recipe entries checked against a vocabulary, in dependency order: every
+/// Target entries checked against a vocabulary, in dependency order: every
 /// entry follows the targets it reads.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Table {
     entries: Vec<Entry>,
 }
 
 impl Table {
     /// Check `entries` and order them. Each target is declared once; a
-    /// recipe names only functions of its own module, never a decoder's
-    /// target; every name it uses is in `vocabulary`; and no target depends
-    /// on itself.
+    /// recipe names only functions of its own module, located by a pattern
+    /// or a recipe, never a decoder's target; every name it uses is in
+    /// `vocabulary`; and no target depends on itself.
     pub fn new(entries: Vec<Entry>, vocabulary: &Vocabulary) -> Result<Self, String> {
         for (index, entry) in entries.iter().enumerate() {
             let label = format!("{}.{:?}", entry.module, entry.name);
@@ -73,6 +72,7 @@ impl Table {
                     check_code_names(recipe, vocabulary)
                         .map_err(|error| format!("{label}: {error}"))?;
                 }
+                Locate::Pattern => {}
             }
             for dependency in entry.locate.dependencies() {
                 let target = entries
@@ -96,25 +96,6 @@ impl Table {
         Ok(Self {
             entries: dependency_order(entries)?,
         })
-    }
-
-    /// The table a target file of `architecture` ships.
-    pub fn embedded(
-        architecture: PatternArchitecture,
-        vocabulary: &Vocabulary,
-    ) -> Result<Self, String> {
-        let entries = embedded_recipes(architecture)
-            .iter()
-            .map(|definition| {
-                Ok(Entry {
-                    module: definition.module.to_owned(),
-                    name: definition.name.to_owned(),
-                    locate: syntax::parse_locate(definition.locate)
-                        .map_err(|error| format!("{}: {error}", definition.name))?,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        Self::new(entries, vocabulary)
     }
 
     /// Every entry, each after the targets it reads.

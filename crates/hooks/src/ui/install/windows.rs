@@ -35,8 +35,8 @@ pub(crate) fn install() -> Result<bool, &'static str> {
             error!(%error, "steamui: SteamUI.dll targets did not resolve");
             "steamui hook targets did not resolve"
         })?;
-        let overrides = crate::client::install::windows_hotfix::overrides("steamui", &analysis);
-        analysis.resolve_steamui(&overrides)
+        let registry = crate::client::install::windows_hotfix::registry("steamui", &analysis);
+        analysis.resolve_steamui(&registry)
     };
     report_targets(&targets);
 

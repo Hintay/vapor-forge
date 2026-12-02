@@ -6,10 +6,15 @@
 # described in crates/patterns/src/recipe/syntax.rs. A target that has a
 # semantic check must pass it however it was located.
 #
-# Served as the online hotfix by the default runtime.targets_url. A hotfix entry
-# with a `pattern` replaces the located address of the target it names, once
-# the address passes that target's check; only the targets listed in
-# vapor_forge_patterns::registry::WINDOWS_OVERRIDABLE can be named.
+# Served as the online hotfix by the default runtime.targets_url. A hotfix has
+# this file's form and [hotfix] header and may name any target declared here;
+# each of its entries replaces this file's entry for that target: a `pattern`
+# or a `locate` recipe where the target is a function address, the same
+# decoder with other inputs where a decoder yields the target. The table with
+# the hotfix entries in place must still check (declared names, no cycles,
+# known predicates, relations and decoders), and every target the hotfix
+# changes must resolve in the running module and pass its semantic check, or
+# the hotfix is not used. A hotfix without entries withdraws earlier ones.
 [hotfix]
 format = 1
 platform = "windows"

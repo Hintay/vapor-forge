@@ -17,8 +17,8 @@ use crate::cnet_packet::{self, PacketApi, PacketFields};
 use crate::depot_key_loader::KeyBufferCalls;
 use crate::image::{Image, Interface};
 use crate::msvc_vtable::{PeImage, RttiVtable};
-use crate::recipe::{self, Locate, Pick, Table, Vocabulary};
-use crate::registry::{PatternArchitecture, PatternRegistry};
+use crate::recipe::{self, Locate, Pick, Table};
+use crate::registry::PatternRegistry;
 use crate::scan::{self, PatternRef};
 use crate::work_item_site::{self, WorkItemSite};
 use crate::x86::{has_immediate, near_call_target, written_registers};
@@ -85,31 +85,7 @@ pub mod names {
 }
 
 /// The predicates, relations and decoders Windows recipes may name.
-pub const VOCABULARY: Vocabulary = Vocabulary {
-    predicates: &[
-        "depot_key_calls",
-        "grow_vector_u32",
-        "locking_account_lookup",
-        "member_copy",
-        "package_lookup",
-        "packet_init_fields",
-        "repeated_field_add",
-        "site_license_rebuild",
-    ],
-    relations: &[
-        "api_call_result_poster",
-        "callee_given_this",
-        "ticket_check_forward",
-    ],
-    decoders: &[
-        ("app_info", 2),
-        ("cloud_http", 1),
-        ("current_app", 0),
-        ("html_window", 0),
-        ("native_delivery", 1),
-        ("proxy_vtables", 0),
-    ],
-};
+pub use crate::recipe::vocabulary::WINDOWS as VOCABULARY;
 
 const TRACE_WINDOW: usize = 0x400;
 const BODY_WINDOW: usize = 0x800;
@@ -232,38 +208,6 @@ pub struct WindowsTargets {
     pub ipc_dispatch: Result<u32, String>,
 }
 
-impl WindowsTargets {
-    /// The resolved RVA of the target a hotfix calls `name`.
-    pub fn rva_of(&self, name: &str) -> Option<u32> {
-        let rva = |target: &Result<u32, String>| target.as_ref().ok().copied();
-        match name {
-            names::CHECK_APP_OWNERSHIP => rva(&self.check_app_ownership),
-            names::GET_SUBSCRIBED_APPS => rva(&self.get_subscribed_apps),
-            names::RECV_PKT => rva(&self.recv_pkt),
-            names::SEND_FRAME => rva(&self.send_frame),
-            names::CNET_PACKET_INIT => self.cnet_packet_init.as_ref().ok().map(|&(init, _)| init),
-            names::BUILD_DEPOT_DEPENDENCY => rva(&self.build_depot_dependency),
-            names::LOAD_DEPOT_KEY => self.load_depot_key.as_ref().ok().map(|&(loader, _)| loader),
-            names::USER_RUN_FRAME => rva(&self.user_run_frame),
-            names::REMOVE_SITE_LICENSES => rva(&self.remove_site_licenses),
-            names::MARK_LICENSE_AS_CHANGED => rva(&self.mark_license_as_changed),
-            names::GET_PACKAGE_INFO => rva(&self.get_package_info),
-            names::GROW_VECTOR_U32 => rva(&self.grow_vector_u32),
-            names::REGISTER_INTERNAL_CALLBACK => rva(&self.register_internal_callback),
-            names::USER_INTERFACE_INIT => rva(&self.user_interface_init),
-            names::USER_INTERFACE_DESTRUCTOR => rva(&self.user_interface_destructor),
-            names::SET_API_CALL_RESULT => rva(&self.set_api_call_result),
-            names::WRITE_VDF_FILE => rva(&self.remote_storage_file_write),
-            names::GET_SHADER_CACHE_DEPOT => rva(&self.get_shader_cache_depot),
-            names::GET_LOCKING_ACCOUNT => rva(&self.get_locking_account),
-            names::HTTP_START => self.cloud_http.as_ref().ok().map(|http| http.start),
-            names::SPAWN_PROCESS => rva(&self.spawn_process),
-            names::IPC_DISPATCH => rva(&self.ipc_dispatch),
-            _ => None,
-        }
-    }
-}
-
 /// `CHTTPRequestJob::Start(client, handle, request, flag)` and the request,
 /// handle and response fields the local transfer path reads and writes.
 #[derive(Clone, Copy, Debug)]
@@ -346,10 +290,6 @@ pub struct CurrentApp {
     pub helper: u32,
 }
 
-/// Addresses of named targets that validated hotfix patterns located, as
-/// RVAs. Each still has to pass the target's check before it is used.
-pub type Overrides = BTreeMap<String, u32>;
-
 /// What the locators read from one image, through the shared image layer:
 /// `.text`, the `.pdata` function table, RTTI vtables, code references and
 /// interface layouts, each built on first use and freed with the analysis.
@@ -379,51 +319,75 @@ impl<'a> Analysis<'a> {
         self.image.msvc_vtables()
     }
 
-    /// Check that each named RVA is the target it names, by the same
-    /// semantic checks the resolver applies.
-    pub fn check_targets(&self, located: &Overrides) -> Result<(), String> {
-        for (name, &rva) in located {
-            self.check(name, rva)
-                .map_err(|error| format!("{name}: {error}"))?;
+    /// The one function the patterns of target `name` lead to that passes
+    /// the target's check, when it has one.
+    fn locate_pattern(&self, registry: &PatternRegistry, name: &str) -> Result<u32, String> {
+        let lookup = registry
+            .get(name)
+            .ok_or_else(|| format!("{name} has no pattern"))?;
+        let code = scan::CodeView::raw(self.text.bytes, scan::CodeArch::X86_64);
+        let mut accepted = Vec::new();
+        for variant in lookup.variants() {
+            let entry = PatternRef::from_variant(name, variant);
+            let targets =
+                scan::candidate_targets(&code, &entry).map_err(|error| error.to_string())?;
+            accepted.extend(
+                targets
+                    .into_iter()
+                    .map(|offset| self.text.rva(offset))
+                    .filter(|&rva| {
+                        self.checked(name, rva)
+                            .is_none_or(|checked| checked.is_ok())
+                    }),
+            );
         }
-        Ok(())
+        accepted.sort_unstable();
+        accepted.dedup();
+        single(accepted, "pattern candidates passing the check")
     }
 
-    /// Locate the targets a hotfix names for `module` ("steamclient" or
-    /// "steamui") with their patterns. A pattern matching more than once is
-    /// settled by the target's check, and every located address must pass it.
-    pub fn locate_patterns(
+    /// Check that every target of `module` the registry's hotfix changes
+    /// resolves, and passes its check: the function each locates, or `None`
+    /// for a decoder's target.
+    pub fn check_hotfix(
         &self,
         module: &str,
         registry: &PatternRegistry,
-    ) -> Result<Overrides, String> {
-        let code = scan::CodeView::raw(self.text.bytes, scan::CodeArch::X86_64);
-        let mut located = Overrides::new();
-        for name in registry.override_names_for_module(module) {
-            let lookup = registry
-                .get(name)
-                .ok_or_else(|| format!("hotfix entry {name:?} disappeared"))?;
-            // Every variant's matches lead to functions; exactly one of them may
-            // pass the target's check.
-            let mut accepted = Vec::new();
-            for variant in lookup.variants() {
-                let entry = PatternRef::from_variant(name, variant);
-                let targets = scan::candidate_targets(&code, &entry)
-                    .map_err(|error| format!("hotfix pattern {name:?}: {error}"))?;
-                accepted.extend(
-                    targets
-                        .into_iter()
-                        .map(|offset| self.text.rva(offset))
-                        .filter(|&rva| self.check(name, rva).is_ok()),
-                );
-            }
-            accepted.sort_unstable();
-            accepted.dedup();
-            let rva = single(accepted, "candidates passing its check")
-                .map_err(|error| format!("hotfix pattern {name:?}: {error}"))?;
-            located.insert(name.to_owned(), rva);
+    ) -> Result<Vec<(String, Option<u32>)>, String> {
+        let located = self.locate_module(module, registry);
+        let table = located.table.as_ref().map_err(Clone::clone)?;
+        registry
+            .hotfix_names(module)
+            .into_iter()
+            .map(|name| {
+                let result = match table.get(module, name).map(|entry| &entry.locate) {
+                    Some(Locate::Decoder { name: decoder, .. }) => located
+                        .decoder(name, decoder)
+                        .and_then(|inputs| self.decode(decoder, &inputs))
+                        .map(|()| None),
+                    _ => located.function(name).map(Some),
+                };
+                result
+                    .map(|function| (name.to_owned(), function))
+                    .map_err(|error| format!("{name}: {error}"))
+            })
+            .collect()
+    }
+
+    /// Run `decoder` over `inputs`.
+    fn decode(&self, decoder: &str, inputs: &[u32]) -> Result<(), String> {
+        match (decoder, inputs) {
+            ("current_app", []) => self.current_app().map(drop),
+            ("proxy_vtables", []) => self.proxy_vtables().map(drop),
+            ("native_delivery", &[init]) => self.native_delivery(init).map(drop),
+            ("cloud_http", &[start]) => self.cloud_http(start).map(drop),
+            ("app_info", &[lookup, mark]) => self.app_info(lookup, mark).map(drop),
+            ("html_window", []) => self.html_window().map(drop),
+            _ => Err(format!(
+                "decoder {decoder:?} does not read {} targets",
+                inputs.len()
+            )),
         }
-        Ok(located)
     }
 
     /// Functions the check of target `name` accepts. A tool measure of how
@@ -444,9 +408,9 @@ impl<'a> Analysis<'a> {
         Ok(accepted)
     }
 
-    /// Every steamclient64.dll target, located automatically or from `overrides`.
-    pub fn resolve(&self, overrides: &Overrides) -> WindowsTargets {
-        let located = self.locate_module("steamclient", overrides);
+    /// Every steamclient64.dll target, as the registry's table locates it.
+    pub fn resolve(&self, registry: &PatternRegistry) -> WindowsTargets {
+        let located = self.locate_module("steamclient", registry);
         let function = |name: &str| located.function(name);
         let cnet_packet_init = function(names::CNET_PACKET_INIT).and_then(|init| {
             self.packet_init_fields(init)
@@ -513,9 +477,9 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    /// Every SteamUI.dll target, located automatically or from `overrides`.
-    pub fn resolve_steamui(&self, overrides: &Overrides) -> SteamUiTargets {
-        let located = self.locate_module("steamui", overrides);
+    /// Every SteamUI.dll target, as the registry's table locates it.
+    pub fn resolve_steamui(&self, registry: &PatternRegistry) -> SteamUiTargets {
+        let located = self.locate_module("steamui", registry);
         let function = |name: &str| located.function(name);
         let repeated_field = function(names::REPEATED_FIELD_ADD).and_then(|add| {
             self.repeated_field_add_shape(add)
@@ -535,11 +499,11 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    /// Locate every function target of `module` in dependency order: the
-    /// hotfix address when `overrides` has one, otherwise what the target's
-    /// recipe locates. A target with a check must pass it either way.
-    fn locate_module(&self, module: &str, overrides: &Overrides) -> Located {
-        let table = match Table::embedded(PatternArchitecture::Win64, &VOCABULARY) {
+    /// Locate every function target of `module` in dependency order, by its
+    /// recipe or its patterns in the registry's table. A target with a check
+    /// must pass it either way.
+    fn locate_module(&self, module: &str, registry: &PatternRegistry) -> Located {
+        let table = match registry.table() {
             Ok(table) => table,
             Err(error) => {
                 return Located {
@@ -555,17 +519,15 @@ impl<'a> Analysis<'a> {
             .iter()
             .filter(|entry| entry.module == module)
         {
-            let Locate::Recipe(recipe) = &entry.locate else {
-                continue;
-            };
-            let located = match overrides.get(&entry.name) {
-                Some(&function) => Ok(function),
-                None => {
+            let located = match &entry.locate {
+                Locate::Recipe(recipe) => {
                     let resolved = |name: &str| resolved(&functions, name).map(u64::from);
                     recipe::evaluate(self, recipe, &resolved).and_then(|function| {
                         u32::try_from(function).map_err(|_| format!("0x{function:x} is not an RVA"))
                     })
                 }
+                Locate::Pattern => self.locate_pattern(registry, &entry.name),
+                Locate::Decoder { .. } => continue,
             };
             let result = located.and_then(|function| {
                 if let Some(checked) = self.checked(&entry.name, function) {
@@ -587,17 +549,21 @@ impl<'a> Analysis<'a> {
     /// interchangeable copies: the number of copies, each code-equivalent to
     /// the located one, or the first that is not. An offline check; the
     /// runtime takes the lowest copy as it is.
-    pub fn check_copies(&self, module: &str) -> Vec<(String, Result<usize, String>)> {
+    pub fn check_copies(
+        &self,
+        module: &str,
+        registry: &PatternRegistry,
+    ) -> Vec<(String, Result<usize, String>)> {
         let picks_lowest = |table: Table| {
             table.entries().iter().any(|entry| {
                 entry.module == module
                     && matches!(&entry.locate, Locate::Recipe(recipe) if recipe.pick == Pick::Lowest)
             })
         };
-        if !Table::embedded(PatternArchitecture::Win64, &VOCABULARY).is_ok_and(picks_lowest) {
+        if !registry.table().is_ok_and(picks_lowest) {
             return Vec::new();
         }
-        let located = self.locate_module(module, &Overrides::new());
+        let located = self.locate_module(module, registry);
         let Ok(table) = &located.table else {
             return Vec::new();
         };
@@ -814,23 +780,6 @@ pub struct SteamUiTargets {
     pub is_visible_in_games_list: Result<u32, String>,
     pub repeated_field: Result<RepeatedFieldU32, String>,
     pub html_window: Result<HtmlWindow, String>,
-}
-
-impl SteamUiTargets {
-    /// The resolved RVA of the target a hotfix calls `name`.
-    pub fn rva_of(&self, name: &str) -> Option<u32> {
-        let rva = |target: &Result<u32, String>| target.as_ref().ok().copied();
-        match name {
-            names::UI_RUN_FRAME => rva(&self.run_frame),
-            names::FILL_IN_APP_OVERVIEW => rva(&self.fill_in_app_overview),
-            names::BUILD_COMPLETE => rva(&self.build_complete),
-            names::GET_APP_BY_ID => rva(&self.get_app_by_id),
-            names::MARK_APP_CHANGE => rva(&self.mark_app_change),
-            names::IS_VISIBLE_IN_GAMES_LIST => rva(&self.is_visible_in_games_list),
-            names::REPEATED_FIELD_ADD => self.repeated_field.as_ref().ok().map(|field| field.add),
-            _ => None,
-        }
-    }
 }
 
 /// `CHTMLWindow` methods and the allocator its JS method bindings come
@@ -2041,47 +1990,84 @@ impl Analysis<'_> {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::WINDOWS_OVERRIDABLE;
+    use crate::registry::{PatternArchitecture, PatternTarget, SteamBinaryFamily};
 
     /// The shipped file declares every target the resolvers read, and no
     /// other, with recipes the Windows vocabulary covers.
     #[test]
     fn shipped_table_declares_every_windows_target() {
-        let table = Table::embedded(PatternArchitecture::Win64, &VOCABULARY).unwrap();
+        let registry = PatternRegistry::embedded_for_target(PatternTarget {
+            architecture: PatternArchitecture::Win64,
+            binary_family: SteamBinaryFamily::Ordinary,
+        });
+        let table = registry.table().unwrap();
         let mut declared: Vec<(&str, &str)> = table
             .entries()
             .iter()
             .map(|entry| (entry.module.as_str(), entry.name.as_str()))
             .collect();
         declared.sort_unstable();
-        let mut expected: Vec<(&str, &str)> = WINDOWS_OVERRIDABLE.to_vec();
-        expected.extend(
+        let mut expected: Vec<(&str, &str)> = [
+            names::CHECK_APP_OWNERSHIP,
+            names::GET_SUBSCRIBED_APPS,
+            names::RECV_PKT,
+            names::SEND_FRAME,
+            names::CNET_PACKET_INIT,
+            names::BUILD_DEPOT_DEPENDENCY,
+            names::LOAD_DEPOT_KEY,
+            names::USER_RUN_FRAME,
+            names::REMOVE_SITE_LICENSES,
+            names::MARK_LICENSE_AS_CHANGED,
+            names::GET_PACKAGE_INFO,
+            names::GROW_VECTOR_U32,
+            names::REGISTER_INTERNAL_CALLBACK,
+            names::USER_INTERFACE_INIT,
+            names::USER_INTERFACE_DESTRUCTOR,
+            names::SET_API_CALL_RESULT,
+            names::WRITE_VDF_FILE,
+            names::GET_SHADER_CACHE_DEPOT,
+            names::GET_LOCKING_ACCOUNT,
+            names::HTTP_START,
+            names::SPAWN_PROCESS,
+            names::IPC_DISPATCH,
+            names::TICKET_EXT_DATA,
+            names::UPDATE_TICKET,
+            names::GET_ENCRYPTED_APP_TICKET,
+            names::REQUIRES_LEGACY_CDKEY,
+            names::IS_SUBSCRIBED_IN_TICKET,
+            names::CUSER_GET_STEAM_ID,
+            names::PROXY_GET_STEAM_ID,
+            names::CONFIG_STORE_GET_UINT64,
+            names::CONFIG_STORE_SET_UINT64,
+            names::IS_APP_DLC_INSTALLED,
+            names::B_IS_DLC_ENABLED,
+            names::IS_CLOUD_ENABLED_FOR_APP,
+            names::SET_CLOUD_ENABLED_FOR_APP,
+            names::IS_CLOUD_ENABLED_FOR_ACCOUNT,
+            names::NATIVE_DELIVERY,
+            names::CLOUD_HTTP,
+            names::APP_INFO,
+            names::CURRENT_APP,
+            names::PROXY_VTABLES,
+            "CAppInfoCache::GetOrAddAppData",
+            "CPICSJobRequestProductInfoUpdate::MarkUnknownEntries",
+        ]
+        .map(|name| ("steamclient", name))
+        .into_iter()
+        .chain(
             [
-                names::TICKET_EXT_DATA,
-                names::UPDATE_TICKET,
-                names::GET_ENCRYPTED_APP_TICKET,
-                names::REQUIRES_LEGACY_CDKEY,
-                names::IS_SUBSCRIBED_IN_TICKET,
-                names::CUSER_GET_STEAM_ID,
-                names::PROXY_GET_STEAM_ID,
-                names::CONFIG_STORE_GET_UINT64,
-                names::CONFIG_STORE_SET_UINT64,
-                names::IS_APP_DLC_INSTALLED,
-                names::B_IS_DLC_ENABLED,
-                names::IS_CLOUD_ENABLED_FOR_APP,
-                names::SET_CLOUD_ENABLED_FOR_APP,
-                names::IS_CLOUD_ENABLED_FOR_ACCOUNT,
-                names::NATIVE_DELIVERY,
-                names::CLOUD_HTTP,
-                names::APP_INFO,
-                names::CURRENT_APP,
-                names::PROXY_VTABLES,
-                "CAppInfoCache::GetOrAddAppData",
-                "CPICSJobRequestProductInfoUpdate::MarkUnknownEntries",
+                names::UI_RUN_FRAME,
+                names::FILL_IN_APP_OVERVIEW,
+                names::BUILD_COMPLETE,
+                names::GET_APP_BY_ID,
+                names::MARK_APP_CHANGE,
+                names::IS_VISIBLE_IN_GAMES_LIST,
+                names::REPEATED_FIELD_ADD,
+                names::HTML_WINDOW,
             ]
-            .map(|name| ("steamclient", name)),
-        );
-        expected.push(("steamui", names::HTML_WINDOW));
+            .map(|name| ("steamui", name)),
+        )
+        .collect();
         expected.sort_unstable();
         assert_eq!(declared, expected);
     }

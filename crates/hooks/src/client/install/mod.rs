@@ -12,7 +12,7 @@ use vapor_forge_patterns::registry::{
 
 use crate::hook_report::{log_drift_summary, log_hook_details, store_results, HookResult};
 use crate::pattern_resolver::{
-    resolve_pattern_entry, resolve_target, validate_resolved_pattern, CodeRegion,
+    located_target, resolve_pattern_entry, resolve_target, validate_resolved_pattern, CodeRegion,
 };
 use vapor_forge_hook_engine::detour::{self, PendingDetour};
 use vapor_forge_hook_engine::plan::{
@@ -258,30 +258,24 @@ fn validate_hotfix_candidate_content(
         .map_err(|error| format!("semantic validation failed: {error}"))
 }
 
+/// Every target of `module` the registry's hotfix changes must resolve in
+/// the live module, by its pattern or its recipe in the registry's table,
+/// and pass its semantic validator.
 fn validate_live_hotfix(
     registry: &PatternRegistry,
     module: &str,
     code: &CodeRegion,
 ) -> Result<(), String> {
-    for name in registry.override_names_for_module(module) {
-        let entry = registry
-            .get(name)
-            .ok_or_else(|| format!("hotfix entry {name:?} disappeared"))?;
-        // Several identical RepeatedField bodies match their patterns; the
-        // steamui resolvers pick the one that passes semantic validation.
-        let address = match (module, name) {
-            ("steamui", "google::protobuf::RepeatedField<uint32>::Add") => {
-                crate::ui::install::resolve_repeated_field_add_address(code, registry)
-            }
-            ("steamui", "google::protobuf::RepeatedField<uint32>::Reserve") => {
-                crate::ui::install::resolve_repeated_field_reserve_address(code, registry)
-            }
-            _ => resolve_pattern_entry(code, name, &entry),
-        }
-        .ok_or_else(|| format!("hotfix pattern {name:?} did not resolve uniquely"))?;
+    for name in registry.hotfix_names(module) {
+        let address = match registry.get(name) {
+            Some(entry) => resolve_pattern_entry(code, name, &entry)
+                .ok_or_else(|| format!("hotfix pattern {name:?} did not resolve uniquely"))?,
+            None => located_target(registry, module, code, name)
+                .map_err(|error| format!("hotfix recipe {name:?}: {error}"))?,
+        };
         let offset = address
             .checked_sub(code.base)
-            .ok_or_else(|| format!("hotfix pattern {name:?} resolved outside the module"))?;
+            .ok_or_else(|| format!("hotfix target {name:?} resolved outside the module"))?;
         vapor_forge_patterns::validators::validate_live_pattern(
             module,
             crate::pattern_resolver::PLATFORM,
@@ -289,7 +283,7 @@ fn validate_live_hotfix(
             code.bytes,
             offset,
         )
-        .map_err(|error| format!("hotfix pattern {name:?}: {error}"))?;
+        .map_err(|error| format!("hotfix target {name:?}: {error}"))?;
     }
     Ok(())
 }

@@ -1,28 +1,27 @@
-//! Online pattern hotfixes for Windows. A hotfix names targets and the
-//! patterns that locate them; each located address must pass the target's
-//! semantic check, and then replaces the resolver's result for that target.
+//! Online hotfixes for Windows. A hotfix replaces the shipped entries of the
+//! targets it names, with patterns or recipes; every target it changes must
+//! resolve in the running module and pass its semantic check before the
+//! hotfix is used.
 
 use tracing::{debug, info, warn};
 use vapor_forge_features::online_patterns::{self, PromotionResult};
 use vapor_forge_patterns::registry::{
     PatternArchitecture, PatternRegistry, PatternTarget, SteamBinaryFamily,
 };
-use vapor_forge_patterns::win_targets::{Analysis, Overrides};
+use vapor_forge_patterns::win_targets::Analysis;
 
-fn target() -> Option<PatternTarget> {
-    Some(PatternTarget {
-        architecture: PatternArchitecture::current()?,
-        binary_family: SteamBinaryFamily::Ordinary,
-    })
-}
+/// Windows ships one build of each library.
+const TARGET: PatternTarget = PatternTarget {
+    architecture: PatternArchitecture::Win64,
+    binary_family: SteamBinaryFamily::Ordinary,
+};
 
-/// The addresses the active hotfix locates in `module` ("steamclient" or
-/// "steamui"), after a newer candidate that validates against the running
-/// module has been made active.
-pub(crate) fn overrides(module: &str, analysis: &Analysis<'_>) -> Overrides {
-    let Some(target) = target() else {
-        return Overrides::default();
-    };
+/// The table to resolve `module` ("steamclient" or "steamui") with: the
+/// active hotfix's, once a newer candidate that validates against the
+/// running module has been made active and the active one validates too;
+/// otherwise the shipped one.
+pub(crate) fn registry(module: &str, analysis: &Analysis<'_>) -> PatternRegistry {
+    let target = TARGET;
     let targets_url = super::config().runtime.targets_url.clone();
     if !targets_url.is_empty() {
         promote_candidate(&targets_url, target, module, analysis);
@@ -30,31 +29,36 @@ pub(crate) fn overrides(module: &str, analysis: &Analysis<'_>) -> Overrides {
     let Some(path) =
         online_patterns::pattern_cache_path(target, module).filter(|path| path.is_file())
     else {
-        return Overrides::default();
+        return PatternRegistry::embedded_for_target(target);
     };
-    match PatternRegistry::with_hotfix(&path, target)
-        .and_then(|registry| analysis.locate_patterns(module, &registry))
-    {
-        Ok(located) => {
+    let checked = PatternRegistry::with_hotfix(&path, target).and_then(|registry| {
+        let changed = analysis.check_hotfix(module, &registry)?;
+        Ok((registry, changed))
+    });
+    match checked {
+        Ok((registry, changed)) => {
             info!(
                 path = %path.display(),
                 module,
-                targets = located.len(),
+                targets = changed.len(),
                 "patterns: validated active hotfix"
             );
-            for (name, rva) in located.iter() {
-                info!(
-                    module,
-                    target = name,
-                    rva = format_args!("0x{rva:x}"),
-                    "patterns: hotfix locates target"
-                );
+            for (name, function) in &changed {
+                match function {
+                    Some(rva) => info!(
+                        module,
+                        target = name,
+                        rva = format_args!("0x{rva:x}"),
+                        "patterns: hotfix locates target"
+                    ),
+                    None => info!(module, target = name, "patterns: hotfix decodes target"),
+                }
             }
-            located
+            registry
         }
         Err(error) => {
             warn!(path = %path.display(), module, %error, "patterns: active hotfix rejected");
-            Overrides::default()
+            PatternRegistry::embedded_for_target(target)
         }
     }
 }
@@ -72,8 +76,8 @@ fn promote_candidate(
             let registry = PatternRegistry::from_hotfix_text(text, target)
                 .map_err(|error| format!("candidate rejected: {error}"))?;
             analysis
-                .locate_patterns(module, &registry)
-                .map(|_| ())
+                .check_hotfix(module, &registry)
+                .map(drop)
                 .map_err(|error| format!("semantic validation failed: {error}"))
         });
     match result {
@@ -94,7 +98,5 @@ pub(crate) fn spawn_fetch() {
     if targets_url.is_empty() {
         return;
     }
-    if let Some(target) = target() {
-        online_patterns::spawn_fetch(targets_url, target);
-    }
+    online_patterns::spawn_fetch(targets_url, TARGET);
 }

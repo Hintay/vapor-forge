@@ -14,32 +14,19 @@ use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 use crate::arg_flow;
 use crate::arm64::{self, Insn, Origin};
 use crate::image::{Arch, Image};
-use crate::recipe::{self, Locate, Pick, Table, Vocabulary};
+use crate::recipe::{self, Locate, Pick, Table};
 
 /// The predicates, relations and decoders ELF and Mach-O recipes may name.
-pub const VOCABULARY: Vocabulary = Vocabulary {
-    predicates: &[VALIDATED],
-    relations: &[API_CALL_RESULT_POSTER, COMPANION_CALLEE],
-    decoders: &[],
-};
-
-/// The predicate holding for the functions the target's semantic validator
-/// accepts.
-pub const VALIDATED: &str = "validated";
-
-/// The relation from `IClientUtils::SetAPICallResultWithoutPostingCallback`
-/// to the other functions calling the result lookup it calls first, as
-/// `CSteamEngine::SetAPICallResult` does before posting the completion.
-pub const API_CALL_RESULT_POSTER: &str = "api_call_result_poster";
-
-/// The relation from a function to the functions only its callers call, as
-/// `CNetPacket::Alloc` is called only where the packet it returns is then
-/// filled by `CNetPacket::Init`.
-pub const COMPANION_CALLEE: &str = "companion_callee";
+pub use crate::recipe::vocabulary::ITANIUM as VOCABULARY;
+pub use crate::recipe::vocabulary::{API_CALL_RESULT_POSTER, COMPANION_CALLEE, VALIDATED};
 
 /// Checks that an address is the target it names: the target's semantic
 /// validator.
 pub type Check<'c> = &'c dyn Fn(&str, u64) -> Result<(), String>;
+
+/// The address the patterns of a pattern-located target lead to, for the
+/// recipes that read it.
+pub type PatternAddress<'p> = &'p dyn Fn(&str) -> Result<u64, String>;
 
 /// Bytes of a function traced for the arguments it reads.
 const TRACE_WINDOW: usize = 0x400;
@@ -271,23 +258,42 @@ fn arm64_sources(insn: Insn) -> Vec<u8> {
 }
 
 /// The address each recipe of `module` in `table` locates, in dependency
-/// order. Every address must pass `check`, the target's semantic validator;
-/// a target that fails it is unresolved, and so is every target reading it.
+/// order, and the address `patterns` gives each pattern-located target a
+/// recipe reads. Every address must pass `check`, the target's semantic
+/// validator; a target that fails it is unresolved, and so is every target
+/// reading it.
 pub fn locate(
     image: &Image<'_>,
     table: &Table,
     module: &str,
     check: Check<'_>,
+    patterns: PatternAddress<'_>,
 ) -> Vec<(String, Result<u64, String>)> {
     let analysis = Analysis::new(image, check);
-    let mut located: Vec<(String, Result<u64, String>)> = Vec::new();
-    for entry in table
+    let entries: Vec<_> = table
         .entries()
         .iter()
         .filter(|entry| entry.module == module)
-    {
-        let Locate::Recipe(recipe) = &entry.locate else {
-            continue;
+        .collect();
+    let mut located: Vec<(String, Result<u64, String>)> = Vec::new();
+    for entry in &entries {
+        let read = || {
+            entries
+                .iter()
+                .any(|other| other.locate.dependencies().contains(&entry.name.as_str()))
+        };
+        let recipe = match &entry.locate {
+            Locate::Recipe(recipe) => recipe,
+            Locate::Pattern if read() => {
+                let result = patterns(&entry.name).and_then(|address| {
+                    check(&entry.name, address)
+                        .map_err(|error| format!("0x{address:x}: {error}"))?;
+                    Ok(address)
+                });
+                located.push((entry.name.clone(), result));
+                continue;
+            }
+            Locate::Pattern | Locate::Decoder { .. } => continue,
         };
         analysis.target.replace(entry.name.clone());
         let resolved = |name: &str| match located.iter().find(|(target, _)| target == name) {
@@ -347,6 +353,7 @@ pub fn check_copies(
 
 /// What the recipes of `module` in `table` locate in the image file `data`,
 /// as scan report entries with offsets into `code`, the image's scanned code.
+/// `patterns` gives the address of a pattern-located target a recipe reads.
 /// Each address must pass the target's validator for `platform`, and copies
 /// a `lowest` pick chooses among must be code-equivalent; `match_count`
 /// counts them.
@@ -356,10 +363,15 @@ pub fn scan_recipes(
     code: &crate::scan::CodeView<'_>,
     platform: crate::registry::PatternArchitecture,
     table: &Table,
+    patterns: PatternAddress<'_>,
 ) -> Result<Vec<crate::scan::PatternScanEntry>, String> {
     use crate::scan::{PatternScanEntry, PatternScanStatus};
 
-    if !table.entries().iter().any(|entry| entry.module == module) {
+    if !table
+        .entries()
+        .iter()
+        .any(|entry| entry.module == module && matches!(entry.locate, Locate::Recipe(_)))
+    {
         return Ok(Vec::new());
     }
     let image = Image::parse(data)?;
@@ -373,10 +385,16 @@ pub fn scan_recipes(
         let offset = offset(address).ok_or("outside the scanned code")?;
         crate::validators::validate_live_pattern(module, platform, name, code.bytes, offset)
     };
-    let located = locate(&image, table, module, &check);
+    let located = locate(&image, table, module, &check, patterns);
     let copies = check_copies(&image, table, module, &check, &located);
+    let by_recipe = |name: &str| {
+        table
+            .get(module, name)
+            .is_some_and(|entry| matches!(entry.locate, Locate::Recipe(_)))
+    };
     Ok(located
         .into_iter()
+        .filter(|(name, _)| by_recipe(name))
         .map(|(name, result)| {
             let counted = copies
                 .iter()
@@ -478,7 +496,8 @@ mod tests {
             ("Caller", address) if address == at[2] => Ok(()),
             _ => Err("missing evidence".to_owned()),
         };
-        let located = locate(&image, &table, "steamclient", &check);
+        let no_patterns = |name: &str| Err(format!("{name} has no pattern"));
+        let located = locate(&image, &table, "steamclient", &check, &no_patterns);
         let result = |name: &str| {
             located
                 .iter()
@@ -490,7 +509,52 @@ mod tests {
         assert_eq!(result("Checked"), Ok(at[1]));
         assert_eq!(result("Caller"), Ok(at[2]));
         assert!(result("Rejected").unwrap_err().contains("no candidate"));
-        assert!(locate(&image, &table, "steamui", &check).is_empty());
+        assert!(locate(&image, &table, "steamui", &check, &no_patterns).is_empty());
+    }
+
+    #[test]
+    fn recipes_read_the_address_a_pattern_locates() {
+        let (code, at) = sample();
+        let image = Image::x86_64_for_tests(&code, BASE, &[], &at[..3]);
+        let mut entries: Vec<Entry> = [("Caller", r#"{ calls = "Pinned" }"#)]
+            .iter()
+            .map(|&(name, locate)| Entry {
+                module: "steamclient".to_owned(),
+                name: name.to_owned(),
+                locate: parse_locate(locate).unwrap(),
+            })
+            .collect();
+        entries.push(Entry {
+            module: "steamclient".to_owned(),
+            name: "Pinned".to_owned(),
+            locate: Locate::Pattern,
+        });
+        let table = Table::new(entries, &VOCABULARY).unwrap();
+        let check = |_: &str, _: u64| Ok(());
+        let patterns = |name: &str| match name {
+            "Pinned" => Ok(at[1]),
+            _ => Err(format!("{name} has no pattern")),
+        };
+        let located = locate(&image, &table, "steamclient", &check, &patterns);
+        assert_eq!(
+            located,
+            [
+                ("Pinned".to_owned(), Ok(at[1])),
+                ("Caller".to_owned(), Ok(at[2]))
+            ]
+        );
+        // The pattern's address passes the target's check too.
+        let check = |name: &str, _: u64| match name {
+            "Pinned" => Err("missing evidence".to_owned()),
+            _ => Ok(()),
+        };
+        let located = locate(&image, &table, "steamclient", &check, &patterns);
+        assert!(located[0].1.is_err());
+        assert!(located[1]
+            .1
+            .as_ref()
+            .unwrap_err()
+            .contains("Pinned is unresolved"));
     }
 
     /// Functions calling the given labels in order, each ending in `ret`,

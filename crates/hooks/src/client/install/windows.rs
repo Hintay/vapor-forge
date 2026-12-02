@@ -60,8 +60,8 @@ pub(super) fn do_install() {
 
     let targets = match Analysis::new(&image) {
         Ok(analysis) => {
-            let overrides = super::windows_hotfix::overrides("steamclient", &analysis);
-            analysis.resolve(&overrides)
+            let registry = super::windows_hotfix::registry("steamclient", &analysis);
+            analysis.resolve(&registry)
         }
         Err(error) => {
             error!(%error, "hook-install: steamclient64.dll targets did not resolve");

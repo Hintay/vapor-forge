@@ -5,8 +5,7 @@
 # structural anchors: strings, RTTI, IPC interface names and the calls between
 # targets (grammar in crates/patterns/src/recipe/syntax.rs). The predicate
 # "validated" keeps the candidates the target's semantic validator accepts;
-# every located address must pass that validator however it was found. A
-# hotfix `pattern` may replace a recipe's address.
+# every located address must pass that validator however it was found.
 #
 # `pick = "lowest"` takes the lowest of several candidates, for helpers Vapor
 # Forge calls but never hooks whose template the build instantiates more than
@@ -28,7 +27,15 @@
 # a family with tagged shapes uses those alone. A family picks between at most
 # two shapes, and only when the calling convention changed between builds.
 #
-# Served as the online hotfix by the default runtime.targets_url.
+# Served as the online hotfix by the default runtime.targets_url. A hotfix has
+# this file's form and [hotfix] header and may name any target declared here;
+# each of its entries replaces this file's entry for that target: a `pattern`
+# or a `locate` recipe where the target is a function address, the same
+# decoder with other inputs where a decoder yields the target. The table with
+# the hotfix entries in place must still check (declared names, no cycles,
+# known predicates, relations and decoders), and every target the hotfix
+# changes must resolve in the running module and pass its semantic check, or
+# the hotfix is not used. A hotfix without entries withdraws earlier ones.
 [hotfix]
 format = 1
 platform = "linux"

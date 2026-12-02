@@ -1,5 +1,5 @@
-//! Semantic checks a Windows target's address must pass, whether the resolver
-//! located it or a hotfix pattern did. A check reads the function's own code
+//! Semantic checks a Windows target's address must pass, whether a recipe or
+//! a hotfix pattern located it. A check reads the function's own code
 //! and never the anchor the resolver finds it by, so it still holds when that
 //! anchor changes.
 

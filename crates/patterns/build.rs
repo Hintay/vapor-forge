@@ -71,10 +71,6 @@ fn main() {
                 "pub const EMBEDDED_SOURCE: &str = include_str!({:?});\n\n",
                 toml_path.canonicalize().unwrap().display().to_string()
             ));
-            code.push_str("/// Patterns for the architecture this build targets.\n");
-            code.push_str(&format!(
-                "pub const EMBEDDED_PATTERNS: &[crate::registry::PatternDef] = {table};\n\n"
-            ));
         }
     }
 
