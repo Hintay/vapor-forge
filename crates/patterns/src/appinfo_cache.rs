@@ -2,7 +2,7 @@
 
 //! Steam's app-info cache lookup. 32-bit Linux builds read it from the
 //! license cache rebuild; 64-bit builds from `MarkUnknownEntries`
-//! ([`locate_by_scopes`]).
+//! ([`locate_by_scopes`], [`arm64::locate_by_scopes`]).
 //!
 //! `CUser::RemoveSiteLicenses` ends with `RebuildLicensesCache(this)` followed
 //! by the license notice call and `return 1`. The rebuild looks each licensed
@@ -443,7 +443,7 @@ fn direct_call_target(instruction: &Instruction) -> Option<usize> {
         .then(|| instruction.near_branch_target() as usize)
 }
 
-/// Scope names `MarkUnknownEntries` and its lookup open in 64-bit Linux builds.
+/// Scope names `MarkUnknownEntries` and its lookup open in 64-bit builds.
 pub const MARK_UNKNOWN_SCOPE: &str = "MarkUnknownEntries";
 pub const GET_OR_ADD_SCOPE: &str = "GetOrAddAppData";
 /// The flag store follows the lookup within this many instructions.
@@ -460,7 +460,7 @@ enum Held {
     Cache(u64, u64),
 }
 
-/// Locate the app-info cache in a 64-bit ELF module through
+/// Locate the app-info cache in an x86-64 ELF module through
 /// `MarkUnknownEntries`. For each app the server reports unknown it calls
 /// `GetOrAddAppData(cache, app_id)`, with the cache at `*engine_slot +
 /// cache_offset`, and sets the unknown flag byte in the record returned. Both
@@ -672,18 +672,20 @@ fn decode_window(
     )
 }
 
-/// arm64 form of [`decode`]. `CUser::RemoveSiteLicenses` ends with the
-/// rebuild and the notice call on `this` before returning whether anything
-/// changed; the rebuild passes `engine + cache` (the engine read from its
-/// global) to `GetAppInfo`.
+/// arm64 form of [`locate_by_scopes`]. The scope names are found through
+/// ADRP-based string addresses and function bounds through the image's
+/// function starts. GCC reaches the engine slot through the GOT; clang
+/// addresses it directly.
 pub mod arm64 {
     use super::{
-        AppInfoLookup, TreeLayout, MAX_CACHE_OFFSET, MIN_CACHE_OFFSET, REBUILD_WINDOW,
-        SITE_LICENSE_WINDOW,
+        AppInfoLookup, TreeLayout, FLAG_STORE_WINDOW, GET_OR_ADD_SCOPE, MARK_UNKNOWN_SCOPE,
+        MAX_CACHE_OFFSET, MAX_FIELD_OFFSET, MIN_CACHE_OFFSET,
     };
     use crate::arm64::{decode as decode_insn, trace, GotReader, Insn, Origin, ZR_OR_SP};
 
-    const LOOKUP_WINDOW: usize = 0x100;
+    /// An ADRP is followed by the ADD that completes a string address within
+    /// this many instructions.
+    const ADRP_REACH: usize = 64;
 
     fn insn_at(code: &[u8], offset: usize) -> Option<Insn> {
         let bytes = code.get(offset..offset.checked_add(4)?)?;
@@ -693,25 +695,77 @@ pub mod arm64 {
         ))
     }
 
-    /// The first of the last two calls on `this`: rebuild, then notice.
-    fn rebuild_call(code: &[u8], entry: usize) -> Result<usize, &'static str> {
-        let mut calls = Vec::new();
-        for step in trace(code, entry, SITE_LICENSE_WINDOW)
-            .iter()
-            .filter(|step| step.reachable)
-        {
-            match step.insn {
-                Insn::Bl { target } if step.origin(0) == Some(Origin::Argument(0)) => {
-                    calls.push(usize::try_from(target).map_err(|_| "call outside the code")?);
+    /// Offsets of `text` stored as a whole NUL-terminated string.
+    fn string_offsets(code: &[u8], text: &str) -> Vec<usize> {
+        let needle = text.as_bytes();
+        let mut found = Vec::new();
+        let mut from = 0;
+        while let Some(position) = memchr::memmem::find(&code[from..], needle) {
+            let at = from + position;
+            let starts = at == 0 || code[at - 1] == 0;
+            if starts && code.get(at + needle.len()) == Some(&0) {
+                found.push(at);
+            }
+            from = at + 1;
+        }
+        found
+    }
+
+    /// Offsets of the ADDs completing an `adrp; add` address of one of
+    /// `targets`.
+    fn address_references(code: &[u8], targets: &[usize]) -> Vec<usize> {
+        let mut found = Vec::new();
+        for offset in (0..code.len().saturating_sub(3)).step_by(4) {
+            let word = u32::from_le_bytes([
+                code[offset],
+                code[offset + 1],
+                code[offset + 2],
+                code[offset + 3],
+            ]);
+            if word & 0x9F00_0000 != 0x9000_0000 {
+                continue;
+            }
+            let Some(Insn::Adrp { rd, page }) = insn_at(code, offset) else {
+                continue;
+            };
+            if !targets.iter().any(|&target| target as i64 & !0xFFF == page) {
+                continue;
+            }
+            for next in (1..=ADRP_REACH).map(|step| offset + step * 4) {
+                let Some(insn) = insn_at(code, next) else {
+                    break;
+                };
+                if let Insn::AddImm { rn, imm, .. } = insn {
+                    if rn == rd && targets.contains(&(page.wrapping_add(imm as i64) as usize)) {
+                        found.push(next);
+                        break;
+                    }
                 }
-                Insn::Ret => break,
-                _ => {}
+                if insn.written().contains(&Some(rd)) {
+                    break;
+                }
             }
         }
-        match calls[..] {
-            [.., rebuild, notify] if rebuild != notify => Ok(rebuild),
-            _ => Err("site-license removal has no rebuild and notice calls"),
-        }
+        found
+    }
+
+    /// Start and end of the function holding `offset`.
+    fn containing(starts: &[usize], end: usize, offset: usize) -> Option<(usize, usize)> {
+        let index = starts
+            .partition_point(|&start| start <= offset)
+            .checked_sub(1)?;
+        Some((starts[index], starts.get(index + 1).copied().unwrap_or(end)))
+    }
+
+    /// Functions opening each scope, by the scope name's references.
+    fn opening(code: &[u8], starts: &[usize], scope: &str) -> Vec<(usize, usize)> {
+        let mut found: Vec<_> = address_references(code, &string_offsets(code, scope))
+            .into_iter()
+            .filter_map(|reference| containing(starts, code.len(), reference))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -723,18 +777,28 @@ pub mod arm64 {
         Field(u64, u64),
     }
 
-    /// Calls in the rebuild whose first argument is `global + offset`, with
-    /// the global slot and the offset. A linear walk: the loop reloads the
-    /// engine right before each lookup.
-    fn engine_member_calls(
+    /// A call whose first argument is `global + field`.
+    #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+    struct MemberCall {
+        target: usize,
+        slot: u64,
+        field: u64,
+    }
+
+    /// Calls in `start..end` whose first argument is `global + field`, each
+    /// with the byte offset of `strb #1` into the returned record that
+    /// follows it. A linear walk: the loop reloads the engine right before
+    /// each lookup.
+    fn flagged_member_calls(
         code: &[u8],
-        rebuild: usize,
+        start: usize,
+        end: usize,
         got: GotReader<'_>,
-    ) -> Vec<(usize, u64, u64)> {
+    ) -> Vec<(MemberCall, usize)> {
         let mut registers: [Option<Value>; 32] = [None; 32];
-        let mut calls = Vec::new();
-        let end = code.len().min(rebuild.saturating_add(REBUILD_WINDOW));
-        for offset in (rebuild..end).step_by(4) {
+        let mut pending: Option<(MemberCall, usize)> = None;
+        let mut flagged = Vec::new();
+        for offset in (start..end.min(code.len())).step_by(4) {
             let Some(insn) = insn_at(code, offset) else {
                 break;
             };
@@ -743,17 +807,46 @@ pub mod arm64 {
                     .then(|| registers[usize::from(register)])
                     .flatten()
             };
+            if let Some((call, remaining)) = pending.take() {
+                match insn {
+                    Insn::Store {
+                        rt,
+                        rn: 0,
+                        offset,
+                        size: 1,
+                        simd: false,
+                    } if get(rt) == Some(Value::Constant(1)) => {
+                        if let Some(flag) = usize::try_from(offset)
+                            .ok()
+                            .filter(|&flag| flag < MAX_FIELD_OFFSET)
+                        {
+                            flagged.push((call, flag));
+                        }
+                    }
+                    Insn::Bl { .. } | Insn::Blr { .. } | Insn::Ret | Insn::B { .. } => {}
+                    _ if insn.written().contains(&Some(0)) => {}
+                    _ if remaining > 1 => pending = Some((call, remaining - 1)),
+                    _ => {}
+                }
+            }
             let update = match insn {
                 Insn::Bl { target } => {
                     if let (Some(Value::Field(slot, field)), Ok(target)) =
                         (get(0), usize::try_from(target))
                     {
-                        calls.push((target, slot, field));
+                        pending = Some((
+                            MemberCall {
+                                target,
+                                slot,
+                                field,
+                            },
+                            FLAG_STORE_WINDOW,
+                        ));
                     }
                     registers[..=18].fill(None);
                     continue;
                 }
-                // GCC places early exits before later blocks of the body.
+                // Early exits sit before later blocks of the body.
                 Insn::Ret => {
                     registers = [None; 32];
                     continue;
@@ -825,15 +918,15 @@ pub mod arm64 {
                 }
             }
         }
-        calls
+        flagged
     }
 
-    /// `GetAppInfo(cache, app_id)`: the root index (compared with -1) and the
-    /// node array are cache fields; nodes are walked with a shifted index,
-    /// keyed by a dword compared with the app ID, and hold the record
-    /// pointer, whose first byte test is the unknown-app flag.
-    fn decode_lookup(code: &[u8], entry: usize) -> Option<(TreeLayout, usize)> {
-        let steps = trace(code, entry, LOOKUP_WINDOW);
+    /// The tree search of `GetOrAddAppData(cache, app_id)`: the root index
+    /// (compared with -1) and the node array are cache fields; nodes are
+    /// walked with a shifted index, keyed by a dword compared with the app
+    /// ID, and hold the record pointer.
+    fn decode_tree(code: &[u8], entry: usize, length: usize) -> Option<TreeLayout> {
+        let steps = trace(code, entry, length);
         let steps = steps
             .iter()
             .filter(|step| step.reachable)
@@ -909,32 +1002,16 @@ pub mod arm64 {
         if !compares_app || !right_child || !child_load {
             return None;
         }
-        let (value_index, value) =
-            steps
-                .iter()
-                .enumerate()
-                .skip(key_index + 1)
-                .find_map(|(index, step)| match step.insn {
-                    Insn::Load {
-                        offset,
-                        size: 8,
-                        simd: false,
-                        ..
-                    } if offset >= key + 4 && (offset as usize) + 8 <= stride => {
-                        Some((index, offset as usize))
-                    }
-                    _ => None,
-                })?;
-        let unknown_flag = steps
+        let value = steps
             .iter()
-            .skip(value_index + 1)
+            .skip(key_index + 1)
             .find_map(|step| match step.insn {
                 Insn::Load {
                     offset,
-                    size: 1,
+                    size: 8,
                     simd: false,
                     ..
-                } => usize::try_from(offset).ok(),
+                } if offset >= key + 4 && (offset as usize) + 8 <= stride => Some(offset as usize),
                 _ => None,
             })?;
         let (root, nodes, key) = (
@@ -942,46 +1019,71 @@ pub mod arm64 {
             usize::try_from(nodes).ok()?,
             usize::try_from(key).ok()?,
         );
-        (root != nodes && stride >= key + 4).then_some((
-            TreeLayout {
-                root,
-                nodes,
-                stride,
-                key,
-                value,
-            },
-            unknown_flag,
-        ))
+        (root != nodes && stride >= key + 4).then_some(TreeLayout {
+            root,
+            nodes,
+            stride,
+            key,
+            value,
+        })
     }
 
-    pub fn decode(
+    /// Locate the app-info cache through `MarkUnknownEntries`, as
+    /// [`super::locate_by_scopes`] does on x86-64. `function_starts` are
+    /// offsets into `code`, which starts on a page boundary so ADRP pages
+    /// line up with offsets into it.
+    pub fn locate_by_scopes(
         code_base: usize,
         code: &[u8],
-        remove_site_licenses: usize,
+        function_starts: &[usize],
         got: GotReader<'_>,
-    ) -> Result<AppInfoLookup, &'static str> {
-        let entry = remove_site_licenses
-            .checked_sub(code_base)
-            .ok_or("site-license removal precedes the code region")?;
-        let rebuild = rebuild_call(code, entry)?;
-        for (target, slot, cache_offset) in engine_member_calls(code, rebuild, got) {
-            if !(MIN_CACHE_OFFSET as u64..MAX_CACHE_OFFSET as u64).contains(&cache_offset) {
-                continue;
+    ) -> Result<AppInfoLookup, String> {
+        let mut starts = function_starts.to_vec();
+        starts.sort_unstable();
+        starts.dedup();
+        let (mark, mark_end) = match opening(code, &starts, MARK_UNKNOWN_SCOPE)[..] {
+            [function] => function,
+            ref found => {
+                return Err(format!(
+                    "{} functions open the {MARK_UNKNOWN_SCOPE} scope",
+                    found.len()
+                ))
             }
-            let Some((tree, unknown_flag)) = decode_lookup(code, target) else {
-                continue;
-            };
-            return Ok(AppInfoLookup {
-                rebuild: code_base + rebuild,
-                get_app_info: code_base + target,
-                cache_offset: cache_offset as usize,
-                engine_slot: Some(code_base.wrapping_add(slot as usize)),
-                tree,
-                unknown_flag,
-            });
-        }
-        Err("license cache rebuild makes no app-info lookup")
+        };
+        let lookups = opening(code, &starts, GET_OR_ADD_SCOPE);
+        let mut sites: Vec<((usize, usize), MemberCall, usize)> =
+            flagged_member_calls(code, mark, mark_end, got)
+                .into_iter()
+                .filter(|(call, _)| {
+                    (MIN_CACHE_OFFSET as u64..MAX_CACHE_OFFSET as u64).contains(&call.field)
+                })
+                .filter_map(|(call, flag)| {
+                    let lookup = lookups
+                        .iter()
+                        .copied()
+                        .find(|&(start, _)| start == call.target)?;
+                    Some((lookup, call, flag))
+                })
+                .collect();
+        sites.sort_unstable();
+        sites.dedup();
+        let ((lookup, lookup_end), call, unknown_flag) = match sites[..] {
+            [site] => site,
+            [] => return Err("MarkUnknownEntries flags no looked-up record".to_owned()),
+            _ => return Err("MarkUnknownEntries flags records of different lookups".to_owned()),
+        };
+        let tree = decode_tree(code, lookup, lookup_end - lookup)
+            .ok_or("GetOrAddAppData has no tree search")?;
+        Ok(AppInfoLookup {
+            rebuild: code_base + mark,
+            get_app_info: code_base + lookup,
+            cache_offset: call.field as usize,
+            engine_slot: Some(code_base.wrapping_add(call.slot as usize)),
+            tree,
+            unknown_flag,
+        })
     }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -995,32 +1097,34 @@ pub mod arm64 {
             words.iter().flat_map(|word| word.to_le_bytes()).collect()
         }
 
-        #[test]
-        fn decodes_the_lookup_through_the_rebuild() {
-            let mut words = vec![
-                0xAA00_03F3, // mov x19, x0
-                0xAA13_03E0, // mov x0, x19
-                bl(8, 0x40),
-                0xAA13_03E0, // mov x0, x19
-                bl(16, 0x80),
-                0xD65F_03C0, // ret
-            ];
-            words.resize(0x10, 0xD503_201F);
-            // Rebuild: engine + 0x15c8 into the lookup.
+        /// `MarkUnknownEntries` at 0x40 and `GetOrAddAppData` at 0xc0, with
+        /// their scope names at 0x1000 and 0x1020. `engine` builds the cache
+        /// pointer in x27 + x24 from the engine slot.
+        fn image(engine: &[u32]) -> (Vec<u8>, Vec<usize>) {
+            let mut words = vec![0xD503_201F; 0x10];
+            // MarkUnknownEntries.
             words.extend([
-                0xB000_0019, // adrp x25, +0x1000
-                0x9132_A339, // add x25, x25, #0xca8
-                0xF940_0336, // ldr x22, [x25]
-                0x5282_B91B, // mov w27, #0x15c8
-                0x8B1B_02C0, // add x0, x22, x27
-                bl(0x54, 0xC0),
+                0xB000_0000, // adrp x0, +0x1000
+                0x9100_0000, // add x0, x0, #0
+                0x5280_0039, // mov w25, #1
+            ]);
+            words.extend_from_slice(engine);
+            let call = (words.len() + 2) * 4;
+            words.extend([
+                0x8B18_0360, // add x0, x27, x24
+                0x2A15_03E1, // mov w1, w21
+                bl(call, 0xC0),
+                0xB400_0060, // cbz x0, +0xc
+                0xB940_0288, // ldr w8, [x20]
+                0x3900_5019, // strb w25, [x0, #0x14]
                 0xD65F_03C0, // ret
             ]);
-            words.resize(0x20, 0xD503_201F);
-            words.push(0xD65F_03C0); // notice: ret
+            assert!(words.len() <= 0x30);
             words.resize(0x30, 0xD503_201F);
-            // GetAppInfo(cache, app_id).
+            // GetOrAddAppData(cache, app_id).
             words.extend([
+                0xB000_0008, // adrp x8, +0x1000
+                0x9100_8108, // add x8, x8, #0x20
                 0xB940_280A, // ldr w10, [x0, #0x28]
                 0x3100_055F, // cmn w10, #1
                 0x5400_0140, // b.eq +0x28
@@ -1030,26 +1134,78 @@ pub mod arm64 {
                 0xB940_116D, // ldr w13, [x11, #0x10]
                 0x6B01_01BF, // cmp w13, w1
                 0xB86A_698A, // ldr w10, [x12, x10]
-                0xF940_0D68, // ldr x8, [x11, #0x18]
-                0x3940_5109, // ldrb w9, [x8, #0x14]
+                0xF940_0D60, // ldr x0, [x11, #0x18]
                 0xD65F_03C0, // ret
             ]);
-            let lookup = decode(0, &bytes(&words), 0, &|_| None).unwrap();
-            assert_eq!(lookup.rebuild, 0x40);
-            assert_eq!(lookup.get_app_info, 0xC0);
+            let mut code = bytes(&words);
+            code.resize(0x1000, 0);
+            code.extend(b"MarkUnknownEntries\0");
+            code.resize(0x1020, 0);
+            code.extend(b"GetOrAddAppData\0");
+            code.resize(0x2000, 0);
+            (code, vec![0, 0x40, 0xC0, 0x100])
+        }
+
+        const TREE: TreeLayout = TreeLayout {
+            root: 0x28,
+            nodes: 0x40,
+            stride: 0x20,
+            key: 0x10,
+            value: 0x18,
+        };
+
+        #[test]
+        fn locates_a_directly_addressed_engine() {
+            let (code, starts) = image(&[
+                0xB000_0016, // adrp x22, +0x1000
+                0x9132_A2D6, // add x22, x22, #0xca8
+                0x5282_B918, // mov w24, #0x15c8
+                0xF940_02DB, // ldr x27, [x22]
+            ]);
+            let lookup = locate_by_scopes(0x10_0000, &code, &starts, &|_| None).unwrap();
+            assert_eq!(lookup.rebuild, 0x10_0040);
+            assert_eq!(lookup.get_app_info, 0x10_00C0);
             assert_eq!(lookup.cache_offset, 0x15c8);
-            assert_eq!(lookup.engine_slot, Some(0x1ca8));
-            assert_eq!(
-                lookup.tree,
-                TreeLayout {
-                    root: 0x28,
-                    nodes: 0x40,
-                    stride: 0x20,
-                    key: 0x10,
-                    value: 0x18,
-                }
-            );
+            assert_eq!(lookup.engine_slot, Some(0x10_1CA8));
+            assert_eq!(lookup.tree, TREE);
             assert_eq!(lookup.unknown_flag, 0x14);
+        }
+
+        #[test]
+        fn locates_an_engine_reached_through_the_got() {
+            let (code, starts) = image(&[
+                0xB000_0016, // adrp x22, +0x1000
+                0xF947_FED6, // ldr x22, [x22, #0xff8]
+                0xD282_8B18, // mov x24, #0x1458
+                0xF940_02DB, // ldr x27, [x22]
+            ]);
+            let got = |entry: usize| (entry == 0x1FF8).then_some(0x1CA8);
+            let lookup = locate_by_scopes(0, &code, &starts, &got).unwrap();
+            assert_eq!(lookup.cache_offset, 0x1458);
+            assert_eq!(lookup.engine_slot, Some(0x1CA8));
+            assert_eq!(lookup.tree, TREE);
+            assert_eq!(lookup.unknown_flag, 0x14);
+        }
+
+        #[test]
+        fn requires_the_flag_store() {
+            let (mut code, starts) = image(&[
+                0xB000_0016, // adrp x22, +0x1000
+                0x9132_A2D6, // add x22, x22, #0xca8
+                0x5282_B918, // mov w24, #0x15c8
+                0xF940_02DB, // ldr x27, [x22]
+            ]);
+            // strb w25 -> strb wzr.
+            let store = code
+                .chunks(4)
+                .position(|word| word == &0x3900_5019u32.to_le_bytes()[..])
+                .unwrap()
+                * 4;
+            code[store..store + 4].copy_from_slice(&0x3900_501Fu32.to_le_bytes());
+            assert_eq!(
+                locate_by_scopes(0, &code, &starts, &|_| None).unwrap_err(),
+                "MarkUnknownEntries flags no looked-up record"
+            );
         }
     }
 }

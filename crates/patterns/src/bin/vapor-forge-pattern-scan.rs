@@ -594,27 +594,24 @@ fn scan_arm64_steamclient_layouts(
                 .map_err(str::to_owned),
         );
     }
-    if let Some(remove) = resolved_at("CUser::RemoveSiteLicenses") {
-        report(
-            "app info cache lookup",
-            appinfo_cache::arm64::decode(base, bytes, remove, got)
-                .map(|lookup| {
-                    format!(
-                        "rebuild=0x{:x} get=0x{:x} cache=0x{:x} root=0x{:x} nodes=0x{:x} stride=0x{:x}",
-                        lookup.rebuild,
-                        lookup.get_app_info,
-                        lookup.cache_offset,
-                        lookup.tree.root,
-                        lookup.tree.nodes,
-                        lookup.tree.stride
-                    )
-                })
-                .map_err(str::to_owned),
-        );
-    }
+    let engine = engine_work_item_site::arm64::discover(base, bytes, got);
+    report(
+        "app-info lookup (MarkUnknownEntries)",
+        appinfo_cache::arm64::locate_by_scopes(base, bytes, &code.function_starts, got).and_then(
+            |lookup| {
+                if engine.as_ref().ok().map(|found| found.site.engine_slot) != lookup.engine_slot {
+                    return Err("the cache is not on the work-item engine slot".to_owned());
+                }
+                Ok(format!(
+                    "lookup=0x{:x} cache=0x{:x} flag=0x{:x} tree={:?}",
+                    lookup.get_app_info, lookup.cache_offset, lookup.unknown_flag, lookup.tree
+                ))
+            },
+        ),
+    );
     report(
         "CSteamEngine work-item queue and allocator",
-        engine_work_item_site::arm64::discover(base, bytes, got)
+        engine
             .map(|discovered| {
                 let site = discovered.site;
                 format!(

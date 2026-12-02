@@ -660,7 +660,7 @@ fn resolve_appinfo_lookup(code: &CodeRegion) {
     let _ = APPINFO_LOOKUP.set(lookup);
 }
 
-/// 64-bit Linux builds: through `MarkUnknownEntries`, found by its profiling
+/// x86-64 Linux builds: through `MarkUnknownEntries`, found by its profiling
 /// scope name in the mapped module.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
@@ -668,20 +668,16 @@ fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
     vapor_forge_patterns::appinfo_cache::locate_by_scopes(&module)
 }
 
-/// arm64 builds: from the license cache rebuild `RemoveSiteLicenses` ends
-/// with, reading GOT-indirect globals through the loader's relocations.
+/// arm64 builds: through `MarkUnknownEntries`, found by its profiling scope
+/// name, reading GOT-indirect globals through the loader's relocations.
 #[cfg(target_arch = "aarch64")]
 fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
-    // SAFETY: written during install and read-only afterward.
-    let remove = unsafe { *std::ptr::addr_of!(FN_REMOVE_SITE_LICENSES) }
-        .ok_or("RemoveSiteLicenses is unresolved")?;
-    vapor_forge_patterns::appinfo_cache::arm64::decode(
+    vapor_forge_patterns::appinfo_cache::arm64::locate_by_scopes(
         code.base,
         code.bytes,
-        remove as usize,
+        &crate::pattern_resolver::function_starts_of(code),
         &crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
     )
-    .map_err(str::to_owned)
 }
 
 /// 32-bit Linux builds, which no longer change: from the license cache

@@ -116,7 +116,7 @@ pub(crate) fn loaded_image_code(name: &str) -> Option<CodeRegion> {
 
 /// Function entries of `code`, as offsets from its base.
 #[cfg(target_os = "macos")]
-fn function_starts_of(code: &CodeRegion) -> Vec<usize> {
+pub(crate) fn function_starts_of(code: &CodeRegion) -> Vec<usize> {
     function_starts(code.base).to_vec()
 }
 
@@ -125,7 +125,7 @@ fn function_starts_of(code: &CodeRegion) -> Vec<usize> {
 /// in one segment from file offset 0), so the `.eh_frame_hdr` search table is
 /// read from memory.
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn function_starts_of(code: &CodeRegion) -> Vec<usize> {
+pub(crate) fn function_starts_of(code: &CodeRegion) -> Vec<usize> {
     use std::collections::HashMap;
     use std::sync::Mutex;
     static CACHE: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
