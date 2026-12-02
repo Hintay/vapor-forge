@@ -137,24 +137,16 @@ fn print_patterns(
     bytes: &[u8],
     patterns: &std::path::Path,
 ) -> Result<(), String> {
-    use vapor_forge_patterns::msvc_vtable::{rtti_vtables, PeImage};
+    use vapor_forge_patterns::msvc_vtable::PeImage;
     use vapor_forge_patterns::registry::{
         PatternArchitecture, PatternRegistry, PatternTarget, SteamBinaryFamily,
     };
-    use vapor_forge_patterns::win_targets::{
-        locate_patterns, resolve, resolve_steamui, APP_CONTROLLER_TYPE,
-    };
+    use vapor_forge_patterns::win_targets::Analysis;
 
     let image =
         PeImage::from_file(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
-    let module = if rtti_vtables(&image)
-        .iter()
-        .any(|vtable| vtable.type_name == APP_CONTROLLER_TYPE)
-    {
-        "steamui"
-    } else {
-        "steamclient"
-    };
+    let analysis = Analysis::new(&image)?;
+    let module = module_of(&analysis);
     let registry = PatternRegistry::with_hotfix(
         patterns,
         PatternTarget {
@@ -162,7 +154,8 @@ fn print_patterns(
             binary_family: SteamBinaryFamily::Ordinary,
         },
     )?;
-    let located = locate_patterns(&image, module, &registry)
+    let located = analysis
+        .locate_patterns(module, &registry)
         .map_err(|error| format!("{}: {error}", path.display()))?;
     println!("{}: {module} hotfix {}", path.display(), patterns.display());
     if located.is_empty() {
@@ -173,9 +166,9 @@ fn print_patterns(
         println!("  OK   {name:58} 0x{rva:x}");
     }
     let resolved = if module == "steamui" {
-        format!("{:?}", resolve_steamui(&image, &located)?)
+        format!("{:?}", analysis.resolve_steamui(&located))
     } else {
-        format!("{:?}", resolve(&image, &located)?)
+        format!("{:?}", analysis.resolve(&located))
     };
     for (name, rva) in located.iter() {
         let rva_text = rva.to_string();
@@ -195,26 +188,20 @@ fn print_patterns(
 /// For each target a Windows hotfix may locate in this DLL, the functions its
 /// semantic check accepts; a specific check accepts exactly one.
 fn print_checks(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    use vapor_forge_patterns::msvc_vtable::{rtti_vtables, PeImage};
+    use vapor_forge_patterns::msvc_vtable::PeImage;
     use vapor_forge_patterns::registry::WINDOWS_OVERRIDABLE;
-    use vapor_forge_patterns::win_targets::{accepted_functions, APP_CONTROLLER_TYPE};
+    use vapor_forge_patterns::win_targets::Analysis;
 
     let image =
         PeImage::from_file(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
-    let module = if rtti_vtables(&image)
-        .iter()
-        .any(|vtable| vtable.type_name == APP_CONTROLLER_TYPE)
-    {
-        "steamui"
-    } else {
-        "steamclient"
-    };
+    let analysis = Analysis::new(&image)?;
+    let module = module_of(&analysis);
     println!("{}: {module} checks", path.display());
     for &(_, name) in WINDOWS_OVERRIDABLE
         .iter()
         .filter(|(target_module, _)| *target_module == module)
     {
-        match accepted_functions(&image, name) {
+        match analysis.accepted_functions(name) {
             Ok(accepted) => {
                 let status = if accepted.len() == 1 { "OK  " } else { "FAIL" };
                 let listed: Vec<String> = accepted
@@ -241,21 +228,19 @@ fn print_pe(
     bytes: &[u8],
     interfaces: Option<&[String]>,
 ) -> Result<(), String> {
-    use vapor_forge_patterns::msvc_vtable::{
-        base_class_offset, interface_layout, rtti_vtables, PeImage,
-    };
+    use vapor_forge_patterns::msvc_vtable::{base_class_offset, interface_layout, PeImage};
+    use vapor_forge_patterns::win_targets::Analysis;
 
     let image =
         PeImage::from_file(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
-    let vtables = rtti_vtables(&image);
+    let analysis = Analysis::new(&image)?;
+    let vtables = analysis.vtables();
     println!("{}: PE64 vtables={}", path.display(), vtables.len());
-    if vtables
-        .iter()
-        .any(|vtable| vtable.type_name == vapor_forge_patterns::win_targets::APP_CONTROLLER_TYPE)
-    {
-        return print_steamui(&image);
+    if module_of(&analysis) == "steamui" {
+        print_steamui(&analysis);
+        return Ok(());
     }
-    let targets = vapor_forge_patterns::win_targets::resolve(&image, &Default::default())?;
+    let targets = analysis.resolve(&Default::default());
     let show = |name: &str, value: Result<String, &String>| match value {
         Ok(text) => println!("  target {name:28} {text}"),
         Err(error) => println!("  target {name:28} unresolved: {error}"),
@@ -423,7 +408,7 @@ fn print_pe(
             .collect(),
     };
     for name in names {
-        let Some(layout) = interface_layout(&image, &vtables, &name) else {
+        let Some(layout) = interface_layout(&image, vtables, &name) else {
             println!("  {name} not found");
             continue;
         };
@@ -463,8 +448,22 @@ fn print_pe(
     Ok(())
 }
 
-fn print_steamui(image: &vapor_forge_patterns::msvc_vtable::PeImage<'_>) -> Result<(), String> {
-    let targets = vapor_forge_patterns::win_targets::resolve_steamui(image, &Default::default())?;
+/// "steamui" for SteamUI.dll, else "steamclient".
+fn module_of(analysis: &vapor_forge_patterns::win_targets::Analysis<'_>) -> &'static str {
+    let app_controller = vapor_forge_patterns::win_targets::APP_CONTROLLER_TYPE;
+    if analysis
+        .vtables()
+        .iter()
+        .any(|vtable| vtable.type_name == app_controller)
+    {
+        "steamui"
+    } else {
+        "steamclient"
+    }
+}
+
+fn print_steamui(analysis: &vapor_forge_patterns::win_targets::Analysis<'_>) {
+    let targets = analysis.resolve_steamui(&Default::default());
     let show = |name: &str, value: &Result<u32, String>| match value {
         Ok(rva) => println!("  target {name:40} 0x{rva:x}"),
         Err(error) => println!("  target {name:40} unresolved: {error}"),
@@ -503,7 +502,6 @@ fn print_steamui(image: &vapor_forge_patterns::msvc_vtable::PeImage<'_>) -> Resu
         ),
         Err(error) => println!("  target {:40} unresolved: {error}", "CHTMLWindow"),
     }
-    Ok(())
 }
 
 fn print_text(reports: &[vapor_forge_patterns::vtable_scan::VtableScanReport]) {

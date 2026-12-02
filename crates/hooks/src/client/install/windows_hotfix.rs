@@ -40,7 +40,7 @@ pub(crate) fn overrides(module: &str, image: &PeImage<'_>) -> Overrides {
             info!(
                 path = %path.display(),
                 module,
-                targets = located.iter().count(),
+                targets = located.len(),
                 "patterns: validated active hotfix"
             );
             for (name, rva) in located.iter() {

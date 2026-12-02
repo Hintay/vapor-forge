@@ -124,22 +124,10 @@ impl<'a> PeImage<'a> {
         Some(u64::from_le_bytes(bytes.try_into().ok()?))
     }
 
-    /// Convert an absolute pointer stored in the image to an RVA.
-    fn pointer_rva(&self, pointer: u64) -> Option<u32> {
-        let rva = pointer.checked_sub(self.base)?;
-        u32::try_from(rva)
-            .ok()
-            .filter(|&rva| self.section_of(rva).is_some())
-    }
-
     fn cstring(&self, rva: u32, max: usize) -> Option<&'a str> {
         let bytes = self.slice(rva, max + 1)?;
         let end = bytes.iter().position(|&b| b == 0)?;
         std::str::from_utf8(&bytes[..end]).ok()
-    }
-
-    fn is_code(&self, rva: u32) -> bool {
-        self.section(".text").is_some_and(|text| text.contains(rva))
     }
 }
 
@@ -229,33 +217,96 @@ impl<'a> PeImage<'a> {
         out
     }
 
-    /// Addresses of RIP-relative `lea` instructions in `.text` whose operand is
-    /// one of `targets`.
-    pub fn lea_references(&self, targets: &[u32]) -> Vec<u32> {
-        let Some(text) = self.section(".text").copied() else {
-            return Vec::new();
+    /// Every RIP-relative `lea` and `call rel32` site in `.text`, indexed by
+    /// target. Each byte offset is tried, so sites inside other instructions
+    /// are included and lookups must filter by the function they land in.
+    pub fn code_references(&self) -> CodeReferences {
+        let text = self.section(".text").copied();
+        let code = text.and_then(|text| self.slice(text.rva, text.virtual_size as usize));
+        let (Some(text), Some(code)) = (text, code) else {
+            return CodeReferences {
+                leas: Vec::new(),
+                calls: Vec::new(),
+            };
         };
-        let Some(code) = self.slice(text.rva, text.virtual_size as usize) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for at in 0..code.len().saturating_sub(7) {
-            // REX.W (+R) 8D /r with mod=00 rm=101: lea r64, [rip + disp32].
-            if !matches!(code[at], 0x48 | 0x4c)
-                || code[at + 1] != 0x8d
-                || code[at + 2] & 0xc7 != 0x05
-            {
-                continue;
-            }
-            let displacement =
-                i32::from_le_bytes([code[at + 3], code[at + 4], code[at + 5], code[at + 6]]);
-            let rva = text.rva + at as u32;
-            let target = i64::from(rva) + 7 + i64::from(displacement);
-            if u32::try_from(target).is_ok_and(|target| targets.contains(&target)) {
-                out.push(rva);
+        // Counted first so the index holds no spare capacity.
+        let (mut lea_count, mut call_count) = (0, 0);
+        code_sites(code, text.rva, |is_call, _, _| match is_call {
+            true => call_count += 1,
+            false => lea_count += 1,
+        });
+        let mut leas = Vec::with_capacity(lea_count);
+        let mut calls = Vec::with_capacity(call_count);
+        code_sites(code, text.rva, |is_call, target, site| match is_call {
+            true => calls.push((target, site)),
+            false => leas.push((target, site)),
+        });
+        leas.sort_unstable();
+        calls.sort_unstable();
+        CodeReferences { leas, calls }
+    }
+}
+
+/// Visit every RIP-relative `lea` (`is_call` false) and `call rel32` in
+/// `code` mapped at `base`, as `(is_call, target, site)`.
+fn code_sites(code: &[u8], base: u32, mut visit: impl FnMut(bool, u32, u32)) {
+    let rel32 = |at: usize| {
+        i64::from(i32::from_le_bytes([
+            code[at],
+            code[at + 1],
+            code[at + 2],
+            code[at + 3],
+        ]))
+    };
+    for at in 0..code.len().saturating_sub(5) {
+        let rva = base + at as u32;
+        // REX.W (+R) 8D /r with mod=00 rm=101: lea r64, [rip + disp32].
+        if at < code.len().saturating_sub(7)
+            && matches!(code[at], 0x48 | 0x4c)
+            && code[at + 1] == 0x8d
+            && code[at + 2] & 0xc7 == 0x05
+        {
+            if let Ok(target) = u32::try_from(i64::from(rva) + 7 + rel32(at + 3)) {
+                visit(false, target, rva);
             }
         }
-        out
+        if code[at] == 0xe8 {
+            if let Ok(target) = u32::try_from(i64::from(rva) + 5 + rel32(at + 1)) {
+                visit(true, target, rva);
+            }
+        }
+    }
+}
+
+/// `(target, site)` pairs of `.text` code references, sorted by target.
+/// Eight bytes per site: a few MB for steamclient64.dll.
+pub struct CodeReferences {
+    leas: Vec<(u32, u32)>,
+    calls: Vec<(u32, u32)>,
+}
+
+impl CodeReferences {
+    /// Sites of RIP-relative `lea` instructions loading one of `targets`, in
+    /// address order.
+    pub fn lea_sites(&self, targets: &[u32]) -> Vec<u32> {
+        let mut sites: Vec<u32> = targets
+            .iter()
+            .flat_map(|&target| Self::sites(&self.leas, target))
+            .collect();
+        sites.sort_unstable();
+        sites.dedup();
+        sites
+    }
+
+    /// Sites of `call rel32` instructions to `target`, in address order.
+    pub fn call_sites(&self, target: u32) -> impl ExactSizeIterator<Item = u32> + '_ {
+        Self::sites(&self.calls, target)
+    }
+
+    fn sites(pairs: &[(u32, u32)], target: u32) -> impl ExactSizeIterator<Item = u32> + '_ {
+        let start = pairs.partition_point(|&(entry, _)| entry < target);
+        let end = start + pairs[start..].partition_point(|&(entry, _)| entry == target);
+        pairs[start..end].iter().map(|&(_, site)| site)
     }
 }
 
@@ -384,16 +435,28 @@ pub fn rtti_vtables(image: &PeImage<'_>) -> Vec<RttiVtable> {
     let Some(rdata) = image.section(".rdata").copied() else {
         return Vec::new();
     };
+    let Some(rdata_bytes) = image.slice(rdata.rva, rdata.virtual_size as usize) else {
+        return Vec::new();
+    };
+    let text = image.section(".text").copied();
+    // Words inside `.rdata` come from its bytes; a table running past its
+    // end is read through the image.
+    let word = |rva: u32| -> Option<u64> {
+        let at = rva.checked_sub(rdata.rva)? as usize;
+        match rdata_bytes.get(at..at + 8) {
+            Some(bytes) => Some(u64::from_le_bytes(bytes.try_into().ok()?)),
+            None => image.u64_at(rva),
+        }
+    };
+    let image_rva = |pointer: u64| u32::try_from(pointer.checked_sub(image.base)?).ok();
     let mut out = Vec::new();
     let mut rva = rdata.rva;
     let end = rdata.rva + rdata.virtual_size;
     while rva + 16 <= end {
         let entry = rva;
         rva += 8;
-        let Some(col) = image
-            .u64_at(entry)
-            .and_then(|pointer| image.pointer_rva(pointer))
-        else {
+        // The locator reads fail for an RVA outside every section.
+        let Some(col) = word(entry).and_then(image_rva) else {
             continue;
         };
         let Some(locator) = complete_object_locator(image, col) else {
@@ -401,10 +464,9 @@ pub fn rtti_vtables(image: &PeImage<'_>) -> Vec<RttiVtable> {
         };
         let vtable_rva = entry + 8;
         let mut slots = Vec::new();
-        while let Some(target) = image
-            .u64_at(vtable_rva + 8 * slots.len() as u32)
-            .and_then(|pointer| image.pointer_rva(pointer))
-            .filter(|&target| image.is_code(target))
+        while let Some(target) = word(vtable_rva + 8 * slots.len() as u32)
+            .and_then(image_rva)
+            .filter(|&target| text.is_some_and(|text| text.contains(target)))
         {
             slots.push(target);
         }

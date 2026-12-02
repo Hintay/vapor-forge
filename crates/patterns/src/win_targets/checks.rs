@@ -5,51 +5,44 @@
 
 use iced_x86::{FlowControl, Instruction, Mnemonic, OpKind, Register};
 
-use super::{Abi, Context, Value, FILE_WRITE_LIMIT, PACKAGE_INFO_ALLOCATION};
-use crate::{cnet_packet, depot_key_loader};
+use super::{names, Abi, Analysis, Value, FILE_WRITE_LIMIT, PACKAGE_INFO_ALLOCATION};
+use crate::cnet_packet::{self, PacketFields};
+use crate::depot_key_loader;
 
-impl Context<'_, '_> {
+impl Analysis<'_> {
     /// Check that `function` is the target `name`.
     pub(super) fn check(&self, name: &str, function: u32) -> Result<(), String> {
-        if self.functions.function_containing(self.image, function) != Some(function) {
-            return Err(format!("0x{function:x} is not a function entry"));
-        }
+        self.check_entry(function)?;
         let accepted = match name {
-            "CUser::RemoveSiteLicenses" => self.is_remove_site_licenses(function),
-            "CNetPacket::Init" => self.is_packet_init(function),
-            "LoadDepotDecryptionKey" => self.is_depot_key_loader(function),
-            "CPackageInfo::GetPackageInfo" => self.is_package_lookup(function),
-            "CUtlVector<uint32>::GrowVector" => self.is_grow_vector_u32(function),
-            "CConfigStore::WriteVdfFile" => self.is_file_write(function),
-            "CSteamUIAppController::BuildCompleteAppOverviewChange" => {
-                self.is_build_complete(function)
-            }
-            "google::protobuf::RepeatedField<uint32>::Add" => {
-                self.repeated_field_add_shape(function).is_some()
-            }
-            "CWebSocketConnection::BBuildAndAsyncSendFrame" => self.is_send_frame(function),
-            "CUserInterface::Init" => self.is_user_interface_init(function),
-            "CUser::MarkLicenseAsChanged" => self.is_mark_license_as_changed(function),
-            "CUser::CheckAppOwnership" => self.is_check_app_ownership(function),
-            "CUser::GetSubscribedApps" => self.is_get_subscribed_apps(function),
-            "CCMConnection::RecvPkt" => self.is_recv_pkt(function),
-            "BuildDepotDependency" => self.is_build_depot_dependency(function),
-            "CUser::RunFrame" => self.is_user_run_frame(function),
-            "CSteamEngine::RegisterInternalCallback" => {
-                self.is_register_internal_callback(function)
-            }
-            "CUserInterface::~CUserInterface" => self.is_user_interface_destructor(function),
-            "CSteamEngine::SetAPICallResult" => self.is_set_api_call_result(function),
-            "CShaderCacheManager::GetShaderCacheDepot" => self.is_get_shader_cache_depot(function),
-            "CFamilySharing::GetLockingAccount" => self.is_get_locking_account(function),
-            "CHTTPRequestJob::Start" => self.is_http_start(function),
-            "CUser::SpawnProcess" => self.is_spawn_process(function),
-            "CIPCServer::ProcessMessage" => self.is_ipc_dispatch(function),
-            "CSteamApp::IsVisibleInGamesList" => self.is_visible_in_games_list_shape(function),
-            "CSteamUIAppController::FillInAppOverview" => self.is_fill_in_app_overview(function),
-            "CSteamUIAppController::GetAppByID" => self.is_get_app_by_id(function),
-            "CSteamUIAppController::RunFrame" => self.is_app_controller_run_frame(function),
-            "CUpdateManager::MarkAppChange" => self.is_mark_app_change(function),
+            names::REMOVE_SITE_LICENSES => self.is_remove_site_licenses(function),
+            names::CNET_PACKET_INIT => self.packet_init_fields(function).is_some(),
+            names::LOAD_DEPOT_KEY => self.depot_key_calls(function).is_some(),
+            names::GET_PACKAGE_INFO => self.is_package_lookup(function),
+            names::GROW_VECTOR_U32 => self.is_grow_vector_u32(function),
+            names::WRITE_VDF_FILE => self.is_file_write(function),
+            names::BUILD_COMPLETE => self.is_build_complete(function),
+            names::REPEATED_FIELD_ADD => self.repeated_field_add_shape(function).is_some(),
+            names::SEND_FRAME => self.is_send_frame(function),
+            names::USER_INTERFACE_INIT => self.is_user_interface_init(function),
+            names::MARK_LICENSE_AS_CHANGED => self.is_mark_license_as_changed(function),
+            names::CHECK_APP_OWNERSHIP => self.is_check_app_ownership(function),
+            names::GET_SUBSCRIBED_APPS => self.is_get_subscribed_apps(function),
+            names::RECV_PKT => self.is_recv_pkt(function),
+            names::BUILD_DEPOT_DEPENDENCY => self.is_build_depot_dependency(function),
+            names::USER_RUN_FRAME => self.is_user_run_frame(function),
+            names::REGISTER_INTERNAL_CALLBACK => self.is_register_internal_callback(function),
+            names::USER_INTERFACE_DESTRUCTOR => self.is_user_interface_destructor(function),
+            names::SET_API_CALL_RESULT => self.is_set_api_call_result(function),
+            names::GET_SHADER_CACHE_DEPOT => self.is_get_shader_cache_depot(function),
+            names::GET_LOCKING_ACCOUNT => self.is_get_locking_account(function),
+            names::HTTP_START => self.is_http_start(function),
+            names::SPAWN_PROCESS => self.is_spawn_process(function),
+            names::IPC_DISPATCH => self.is_ipc_dispatch(function),
+            names::IS_VISIBLE_IN_GAMES_LIST => self.is_visible_in_games_list_shape(function),
+            names::FILL_IN_APP_OVERVIEW => self.is_fill_in_app_overview(function),
+            names::GET_APP_BY_ID => self.is_get_app_by_id(function),
+            names::UI_RUN_FRAME => self.is_app_controller_run_frame(function),
+            names::MARK_APP_CHANGE => self.is_mark_app_change(function),
             _ => return Err(format!("{name} has no check")),
         };
         if accepted {
@@ -74,19 +67,24 @@ impl Context<'_, '_> {
         site_license_filter && Self::rebuilds_and_notifies(&body)
     }
 
-    /// `CNetPacket::Init` stores its arguments as the packet fields.
-    fn is_packet_init(&self, function: u32) -> bool {
-        self.text.offset(function).is_some_and(|offset| {
-            cnet_packet::decode_init_with(Abi::Win64, self.text.bytes, offset).is_ok()
-        })
+    /// `function` is a function entry, as every target is.
+    pub(super) fn check_entry(&self, function: u32) -> Result<(), String> {
+        if self.functions.function_containing(self.image, function) == Some(function) {
+            Ok(())
+        } else {
+            Err(format!("0x{function:x} is not a function entry"))
+        }
+    }
+
+    /// `CNetPacket::Init` stores its arguments as the packet fields; returns
+    /// their offsets.
+    pub(super) fn packet_init_fields(&self, function: u32) -> Option<PacketFields> {
+        let offset = self.text.offset(function)?;
+        cnet_packet::decode_init_with(Abi::Win64, self.text.bytes, offset).ok()
     }
 
     /// The loader reserves its third argument and fills it through the
     /// config-store read and put-position sequence.
-    pub(super) fn is_depot_key_loader(&self, function: u32) -> bool {
-        self.depot_key_calls(function).is_some()
-    }
-
     pub(super) fn depot_key_calls(
         &self,
         function: u32,
