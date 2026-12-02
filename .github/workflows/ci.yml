@@ -368,6 +368,8 @@ jobs:
     needs: [version, build, build-macos, build-windows]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
+    # The signing key is an environment secret released only to v* tags.
+    environment: release
     permissions:
       contents: write
     steps:
@@ -393,6 +395,36 @@ jobs:
           cp "artifacts/${ARTIFACT}-macos/${ARTIFACT}-macos-arm64.zip" "${root}-macos-arm64.zip"
           cp "artifacts/${ARTIFACT}-windows/${ARTIFACT}-windows-x64.zip" "${root}-windows-x64.zip"
 
+      # The in-client updater replaces single files, so each one is published on
+      # its own and listed with its hash in a manifest signed with Ed25519. The
+      # key must match the public key compiled in from res/release-signing.pub.
+      - name: Updater manifest
+        env:
+          ARTIFACT: ${{ needs.version.outputs.artifact }}
+          SIGNING_KEY: ${{ secrets.VF_RELEASE_SIGNING_KEY }}
+        run: |
+          set -eu
+          test -n "$SIGNING_KEY"
+          unzip -q "artifacts/${ARTIFACT}-macos/${ARTIFACT}-macos-arm64.zip" -d unpack-macos
+          unzip -q "artifacts/${ARTIFACT}-windows/${ARTIFACT}-windows-x64.zip" -d unpack-windows
+          linux="artifacts/${ARTIFACT}-linux"
+          app="unpack-macos/${ARTIFACT}-macos-arm64/Vapor Forge Steam.app"
+          python3 scripts/release-manifest.py \
+            --version "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --out updater \
+            "linux:i686/libvapor_forge.so:${linux}/i686/libvapor_forge.so" \
+            "linux:i686/libvapor_forge_proton_inject.so:${linux}/x86_64/libvapor_forge_proton_inject.so" \
+            "linux:x86_64/libvapor_forge.so:${linux}/x86_64/libvapor_forge.so" \
+            "linux:x86_64/libvapor_forge_proton_inject.so:${linux}/x86_64/libvapor_forge_proton_inject.so" \
+            "macos-arm64:Contents/Resources/libvapor_forge.dylib:${app}/Contents/Resources/libvapor_forge.dylib" \
+            "windows-x86_64:version.dll:unpack-windows/${ARTIFACT}-windows-x64/version.dll"
+          key="${RUNNER_TEMP}/release-signing.pem"
+          (umask 077 && printf '%s\n' "$SIGNING_KEY" >"$key")
+          public="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | xxd -p -c 64)"
+          test "$public" = "$(tr -d '[:space:]' <res/release-signing.pub)"
+          openssl pkeyutl -sign -rawin -inkey "$key" \
+            -in updater/vapor-forge-manifest.toml -out updater/vapor-forge-manifest.toml.sig
+          rm -f "$key"
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
@@ -401,5 +433,6 @@ jobs:
             vapor-forge-*-linux.tar.gz
             vapor-forge-*-macos-arm64.zip
             vapor-forge-*-windows-x64.zip
+            updater/*
           generate_release_notes: true
           draft: true
