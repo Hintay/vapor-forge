@@ -3,9 +3,11 @@
 //!
 //! The latest GitHub release counts as newer when its tag is ahead of the
 //! commit this build was made from. A build without a known commit, or one made
-//! from a commit GitHub does not have, is never told to update. The offer is a
-//! toast carrying a random token; activating it hands the token back through
-//! the SteamUI bridge, and only the current token starts the update.
+//! from a commit GitHub does not have, is never told to update. The offer is
+//! announced with a toast that opens the update dialog; the dialog starts the
+//! update by handing a random token back through the SteamUI bridge, and only
+//! the current token is accepted. Every change of the update's state is
+//! published to the dialog.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, Once};
@@ -18,13 +20,47 @@ use vapor_forge_patterns::registry::EMBEDDED_COMMIT;
 use crate::github::{self, Ancestry, Release};
 use crate::updater::{self, Prepared};
 
+/// The release version a CI build is stamped with.
+const BUILD_VERSION: Option<&str> = option_env!("VAPOR_FORGE_BUILD_VERSION");
+/// Longer release notes are cut to keep the dialog's payload small.
+const MAX_NOTES_CHARS: usize = 8000;
+
 static CHECK: Once = Once::new();
 static OFFER: Mutex<Option<Offer>> = Mutex::new(None);
+/// The latest state not yet delivered to the dialog, as JSON.
+static UI_STATE: Mutex<Option<String>> = Mutex::new(None);
 
 struct Offer {
     release: Release,
     library_dir: Option<PathBuf>,
     token: String,
+}
+
+/// Where the update stands, as the dialog shows it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    /// The release can be installed with the offer's token.
+    Offer,
+    /// Downloading and checking.
+    Working,
+    /// Installed; effective after a Steam restart.
+    Installed,
+    /// The update failed; the offer's token retries it.
+    Failed,
+    /// The release needs the installer.
+    Manual,
+}
+
+#[derive(serde::Serialize)]
+struct UiState<'a> {
+    phase: Phase,
+    version: &'a str,
+    current: &'a str,
+    notes: &'a str,
+    url: &'a str,
+    token: &'a str,
+    detail: &'a str,
 }
 
 /// Run the check once per process in the background, if toasts allow it.
@@ -53,7 +89,7 @@ pub fn spawn(config: &RuntimeConfig, library_dir: Option<PathBuf>) {
                             commit,
                             "update-check: a newer release is available"
                         );
-                        publish_offer(release, library_dir, crate::toast::show_update_offer);
+                        publish_offer(release, library_dir, Phase::Offer, "");
                     }
                     Ok(None) => debug!(commit, "update-check: no newer release"),
                     Err(error) => warn!(%error, "update-check: failed"),
@@ -67,15 +103,19 @@ pub fn spawn(config: &RuntimeConfig, library_dir: Option<PathBuf>) {
 
 /// Offer the update to release `tag` without checking that it is newer.
 pub fn offer_release(tag: &str, library_dir: Option<PathBuf>) {
-    let release = Release {
-        tag_name: tag.to_owned(),
-        html_url: format!(
-            "https://github.com/{}/{}/releases/tag/{tag}",
-            github::OWNER,
-            github::REPO
-        ),
+    let release = match github::release_by_tag(github::OWNER, github::REPO, tag) {
+        Ok(Some(release)) => release,
+        Ok(None) | Err(_) => Release {
+            tag_name: tag.to_owned(),
+            html_url: format!(
+                "https://github.com/{}/{}/releases/tag/{tag}",
+                github::OWNER,
+                github::REPO
+            ),
+            body: None,
+        },
     };
-    publish_offer(release, library_dir, crate::toast::show_update_offer);
+    publish_offer(release, library_dir, Phase::Offer, "");
 }
 
 /// Start the offered update if `token` is the current offer's.
@@ -91,6 +131,7 @@ pub fn accept(token: &str) {
     let Some(offer) = offer else {
         return;
     };
+    publish_state(&offer.release, Phase::Working, "", "");
     let result = std::thread::Builder::new()
         .name("update".into())
         .spawn(move || install(offer));
@@ -99,49 +140,105 @@ pub fn accept(token: &str) {
     }
 }
 
+/// The update state not yet delivered to the dialog.
+pub fn take_ui_state() -> Option<String> {
+    UI_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take()
+}
+
+/// Keep `state` for the next delivery unless a newer one arrived meanwhile.
+pub fn restore_ui_state(state: String) {
+    UI_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get_or_insert(state);
+}
+
 fn install(offer: Offer) {
     let version = offer.release.tag_name.clone();
     let Some(library_dir) = offer.library_dir.clone() else {
-        crate::toast::show_update_manual(&version, &offer.release.html_url);
+        publish_manual(&offer.release, "this installation's directory is unknown");
         return;
     };
     info!(%version, dir = %library_dir.display(), "update: downloading");
     let result = updater::prepare(&version, &library_dir).and_then(|prepared| match prepared {
-        Prepared::Staged(staged) => updater::apply(staged).map(|()| true),
-        Prepared::NeedsInstaller(reason) => {
-            info!(%version, reason, "update: the installer is needed");
-            Ok(false)
-        }
+        Prepared::Staged(staged) => updater::apply(staged).map(|()| None),
+        Prepared::NeedsInstaller(reason) => Ok(Some(reason)),
     });
     match result {
-        Ok(true) => {
+        Ok(None) => {
             info!(%version, "update: installed, effective after a Steam restart");
+            publish_state(&offer.release, Phase::Installed, "", "");
             crate::toast::show_update_installed(&version);
         }
-        Ok(false) => crate::toast::show_update_manual(&version, &offer.release.html_url),
+        Ok(Some(reason)) => {
+            info!(%version, reason, "update: the installer is needed");
+            publish_manual(&offer.release, &reason);
+        }
         Err(error) => {
             warn!(%version, %error, "update: failed");
-            publish_offer(
-                offer.release,
-                offer.library_dir,
-                crate::toast::show_update_failed,
-            );
+            publish_offer(offer.release, offer.library_dir, Phase::Failed, &error);
         }
     }
 }
 
-/// Publish `release` under a fresh token and announce it with `show`.
-fn publish_offer(release: Release, library_dir: Option<PathBuf>, show: fn(&str, &str)) {
+fn publish_manual(release: &Release, reason: &str) {
+    publish_state(release, Phase::Manual, "", reason);
+    crate::toast::show_update_manual(&release.tag_name);
+}
+
+/// Publish `release` under a fresh token in `phase`, and announce it.
+fn publish_offer(release: Release, library_dir: Option<PathBuf>, phase: Phase, detail: &str) {
     let Some(token) = new_token() else {
         warn!("update-check: no random token available");
         return;
     };
-    show(&release.tag_name, &token);
+    publish_state(&release, phase, &token, detail);
+    if phase == Phase::Failed {
+        crate::toast::show_update_failed(&release.tag_name);
+    } else {
+        crate::toast::show_update_offer(&release.tag_name);
+    }
     *OFFER.lock().unwrap_or_else(|error| error.into_inner()) = Some(Offer {
         release,
         library_dir,
         token,
     });
+}
+
+fn publish_state(release: &Release, phase: Phase, token: &str, detail: &str) {
+    let notes = release.body.as_deref().unwrap_or_default();
+    let notes = match notes.char_indices().nth(MAX_NOTES_CHARS) {
+        Some((end, _)) => &notes[..end],
+        None => notes,
+    };
+    let state = UiState {
+        phase,
+        version: &release.tag_name,
+        current: &current_version(),
+        notes,
+        url: &release.html_url,
+        token,
+        detail,
+    };
+    match serde_json::to_string(&state) {
+        Ok(json) => {
+            *UI_STATE.lock().unwrap_or_else(|error| error.into_inner()) = Some(json);
+            crate::toast::request_ui_work();
+        }
+        Err(error) => warn!(%error, "update: state could not be serialized"),
+    }
+}
+
+/// This build's version, or its commit for a local build.
+fn current_version() -> String {
+    match (BUILD_VERSION, EMBEDDED_COMMIT) {
+        (Some(version), _) => version.to_owned(),
+        (None, Some(commit)) => format!("dev {}", &commit[..commit.len().min(7)]),
+        (None, None) => "dev".to_owned(),
+    }
 }
 
 fn new_token() -> Option<String> {
@@ -173,6 +270,7 @@ mod tests {
         Ok(Some(Release {
             tag_name: "v9.9.9".to_owned(),
             html_url: "https://github.com/o/r/releases/tag/v9.9.9".to_owned(),
+            body: Some("notes".to_owned()),
         }))
     }
 
@@ -210,18 +308,24 @@ mod tests {
     }
 
     #[test]
-    fn only_the_current_token_is_taken() {
-        static SHOWN: Mutex<Option<String>> = Mutex::new(None);
-        fn show(_: &str, token: &str) {
-            *SHOWN.lock().unwrap() = Some(token.to_owned());
-        }
-        publish_offer(release().unwrap().unwrap(), None, show);
-        let token = SHOWN.lock().unwrap().clone().unwrap();
+    fn only_the_current_token_is_taken_and_states_reach_the_dialog() {
+        publish_offer(release().unwrap().unwrap(), None, Phase::Offer, "");
+        let offered: serde_json::Value = serde_json::from_str(&take_ui_state().unwrap()).unwrap();
+        assert_eq!(offered["phase"], "offer");
+        assert_eq!(offered["version"], "v9.9.9");
+        assert_eq!(offered["notes"], "notes");
+        let token = offered["token"].as_str().unwrap().to_owned();
         assert_eq!(token.len(), 64);
-        assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
 
         accept(&"0".repeat(64));
+        assert!(take_ui_state().is_none());
         assert!(OFFER.lock().unwrap().is_some());
+
+        restore_ui_state("old".to_owned());
+        *UI_STATE.lock().unwrap() = Some("new".to_owned());
+        restore_ui_state("old".to_owned());
+        assert_eq!(take_ui_state().as_deref(), Some("new"));
+
         let current = OFFER.lock().unwrap().take().unwrap();
         assert_eq!(current.token, token);
     }

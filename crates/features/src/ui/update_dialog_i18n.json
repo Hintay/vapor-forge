@@ -1,0 +1,62 @@
+{
+  "english": {
+    "title": "Vapor Forge update",
+    "versions": "{current} → {version}",
+    "no_notes": "This release has no notes.",
+    "working": "Downloading and verifying…",
+    "installed": "Installed. It takes effect after Steam restarts.",
+    "failed": "The update failed: {detail}",
+    "manual": "This release needs the installer: {detail}",
+    "later": "Later",
+    "close": "Close",
+    "release_page": "Release page",
+    "update": "Update",
+    "retry": "Retry",
+    "restart": "Restart Steam"
+  },
+  "schinese": {
+    "title": "Vapor Forge 更新",
+    "versions": "{current} → {version}",
+    "no_notes": "此版本没有更新说明。",
+    "working": "正在下载并校验…",
+    "installed": "已安装，重启 Steam 后生效。",
+    "failed": "更新失败：{detail}",
+    "manual": "此版本需要用安装程序更新：{detail}",
+    "later": "稍后",
+    "close": "关闭",
+    "release_page": "发布页面",
+    "update": "更新",
+    "retry": "重试",
+    "restart": "重启 Steam"
+  },
+  "tchinese": {
+    "title": "Vapor Forge 更新",
+    "versions": "{current} → {version}",
+    "no_notes": "此版本沒有更新說明。",
+    "working": "正在下載並驗證…",
+    "installed": "已安裝，重新啟動 Steam 後生效。",
+    "failed": "更新失敗：{detail}",
+    "manual": "此版本需要使用安裝程式更新：{detail}",
+    "later": "稍後",
+    "close": "關閉",
+    "release_page": "發佈頁面",
+    "update": "更新",
+    "retry": "重試",
+    "restart": "重新啟動 Steam"
+  },
+  "japanese": {
+    "title": "Vapor Forge の更新",
+    "versions": "{current} → {version}",
+    "no_notes": "このリリースには説明がありません。",
+    "working": "ダウンロードして検証しています…",
+    "installed": "インストールしました。Steam の再起動後に反映されます。",
+    "failed": "更新に失敗しました：{detail}",
+    "manual": "このリリースはインストーラーでの更新が必要です：{detail}",
+    "later": "後で",
+    "close": "閉じる",
+    "release_page": "リリースページ",
+    "update": "更新",
+    "retry": "再試行",
+    "restart": "Steam を再起動"
+  }
+}

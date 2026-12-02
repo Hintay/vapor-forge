@@ -31,6 +31,13 @@ pub(super) fn drain() {
     }
     pump_cloud_conflicts(&windows, &callbacks);
 
+    if let Some(update) = vapor_forge_features::update_check::take_ui_state() {
+        let script = update_state_script(&update);
+        if execute_on_windows(&windows, &script) != ExecutionResult::Executed {
+            vapor_forge_features::update_check::restore_ui_state(update);
+        }
+    }
+
     let toasts = vapor_forge_features::toast::take_pending();
     for (index, toast) in toasts.iter().enumerate() {
         let script = vapor_forge_features::toast::toast_script(toast);
@@ -196,6 +203,12 @@ fn execute_conflict_update(
 fn conflict_update_script(dialogs: &str, acks: &str) -> String {
     format!(
         "(function(){{var a=({acks});var d=({dialogs});var r=function(v){{try{{window.SteamClient.Apps.VaporForgeRetryCloudConflict(v.token);}}catch(_){{}}}};var q=function(v){{r({{token:v.cancel_token}});}};try{{var b=window.VaporForgeUIBridge||window.VaporForgeToastBridge;a.forEach(function(v){{try{{if(!b||typeof b.ackCloudConflict!=='function'||!b.ackCloudConflict(v))r(v);}}catch(_){{r(v);}}}});d.forEach(function(v){{try{{if(!b||typeof b.showCloudConflict!=='function'||!b.showCloudConflict(v))q(v);}}catch(e){{q(v);try{{console.log('[VaporForgeUI] cloud conflict dialog failed: '+e);}}catch(_){{}}}}}});}}catch(e){{a.forEach(r);d.forEach(q);try{{console.log('[VaporForgeUI] conflict update failed: '+e);}}catch(_){{}}}}}})();"
+    )
+}
+
+fn update_state_script(state: &str) -> String {
+    format!(
+        "(function(){{try{{var b=window.VaporForgeUIBridge;if(b&&typeof b.setUpdateState==='function')b.setUpdateState({state});}}catch(e){{try{{console.log('[VaporForgeUI] update state failed: '+e);}}catch(_){{}}}}}})();"
     )
 }
 

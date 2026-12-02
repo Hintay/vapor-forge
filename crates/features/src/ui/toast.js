@@ -661,26 +661,12 @@
           state.pendingDeckyRoute = { target: target, notification: notification };
           return 'pending';
         }
-        if (action.kind === 'vf-update' || action.kind === 'steam-restart') {
-          try {
-            var steam = window.SteamClient;
-            if (action.kind === 'vf-update') {
-              if (!/^[0-9a-f]{64}$/.test(target) || !steam || !steam.Apps ||
-                  typeof steam.Apps.VaporForgeUpdate !== 'function') {
-                return 'rejected';
-              }
-              steam.Apps.VaporForgeUpdate(target);
-            } else {
-              if (!steam || !steam.User || typeof steam.User.StartRestart !== 'function') {
-                return 'rejected';
-              }
-              steam.User.StartRestart(false);
-            }
-            return 'complete';
-          } catch (error) {
-            bridge.log('notification action error: ' + error);
-            return 'rejected';
-          }
+        if (action.kind === 'vf-update-dialog') {
+          // The dialog owns the entry from here: it stays in the bell until
+          // the dialog finishes with it.
+          return typeof bridge.openUpdateDialog === 'function' && bridge.openUpdateDialog()
+            ? 'opened'
+            : 'rejected';
         }
         if (action.kind !== 'steam-url') return 'rejected';
         if (target.indexOf('steam://') !== 0) return 'rejected';
@@ -704,8 +690,10 @@
           return false;
         }
         if (result === 'pending') return false;
-        dismissTrayNotification(notification);
-        if (data && data.bellKey) removeBellEntry(data.bellKey);
+        if (result !== 'opened') {
+          dismissTrayNotification(notification);
+          if (data && data.bellKey) removeBellEntry(data.bellKey);
+        }
         var navigation = state.navigation;
         if (navigation && typeof navigation.CloseSideMenus === 'function') {
           navigation.CloseSideMenus();
@@ -1809,7 +1797,12 @@
             continue;
           }
           if (flushedKey) state.seen[flushedKey] = true;
-          processNotification(toast, toastData, true, toast.playSound !== false, !toast.bellKey);
+          // An open update dialog already shows what the toast would say.
+          var quiet = toast.bellKey === 'update' &&
+            typeof bridge.isUpdateDialogOpen === 'function' && bridge.isUpdateDialogOpen();
+          if (!quiet) {
+            processNotification(toast, toastData, true, toast.playSound !== false, !toast.bellKey);
+          }
           if (toast.bellKey) putBellEntry(toast);
           bridge.log('toast delivered id=' + id);
         }
@@ -1860,6 +1853,7 @@
 
       bridge.showToast = showToast;
       bridge.flush = flush;
+      bridge.removeBellEntry = removeBellEntry;
       return { tryReady: tryReady, flush: flush, showToast: showToast };
     });
   } catch (error) {

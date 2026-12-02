@@ -39,6 +39,9 @@ pub(crate) enum Ancestry {
 pub(crate) struct Release {
     pub tag_name: String,
     pub html_url: String,
+    /// The release notes, in Markdown.
+    #[serde(default)]
+    pub body: Option<String>,
 }
 
 /// Ask GitHub where `head` stands relative to `base`.
@@ -79,6 +82,17 @@ pub(crate) fn download(url: &str, limit: u64) -> Result<Vec<u8>, String> {
         .limit(limit)
         .read_to_vec()
         .map_err(|error| format!("read failed: {error}"))
+}
+
+/// The release tagged `tag`, or `None` when there is none.
+pub(crate) fn release_by_tag(
+    owner: &str,
+    repo: &str,
+    tag: &str,
+) -> Result<Option<Release>, String> {
+    let url = format!("{API}/repos/{owner}/{repo}/releases/tags/{tag}");
+    get_json(&url, MAX_RELEASE_BYTES)
+        .map_err(|error| format!("GitHub release query failed: {error}"))
 }
 
 /// GET a JSON document; a 404 is `None`.

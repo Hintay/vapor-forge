@@ -16,6 +16,8 @@ const TOAST_JS: &str = include_str!("ui/toast.js");
 const TOAST_I18N: &str = include_str!("ui/toast_i18n.json");
 const CLOUD_CONFLICT_JS: &str = include_str!("ui/cloud_conflict.js");
 const CLOUD_CONFLICT_I18N: &str = include_str!("ui/cloud_conflict_i18n.json");
+const UPDATE_DIALOG_JS: &str = include_str!("ui/update_dialog.js");
+const UPDATE_DIALOG_I18N: &str = include_str!("ui/update_dialog_i18n.json");
 
 #[derive(Clone, Debug)]
 pub struct ToastRequest {
@@ -53,9 +55,8 @@ pub enum ToastAction {
     Dismiss,
     OpenSteamUrl(String),
     OpenDeckyRoute(String),
-    /// Accept the update offered under this token.
-    Update(String),
-    RestartSteam,
+    /// Open the update dialog.
+    UpdateDialog,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -155,17 +156,14 @@ impl ToastAction {
             Self::Dismiss => "dismiss",
             Self::OpenSteamUrl(_) => "steam-url",
             Self::OpenDeckyRoute(_) => "decky-route",
-            Self::Update(_) => "vf-update",
-            Self::RestartSteam => "steam-restart",
+            Self::UpdateDialog => "vf-update-dialog",
         }
     }
 
     fn target(&self) -> &str {
         match self {
-            Self::Dismiss | Self::RestartSteam => "",
-            Self::OpenSteamUrl(target) | Self::OpenDeckyRoute(target) | Self::Update(target) => {
-                target
-            }
+            Self::Dismiss | Self::UpdateDialog => "",
+            Self::OpenSteamUrl(target) | Self::OpenDeckyRoute(target) => target,
         }
     }
 }
@@ -270,15 +268,14 @@ pub fn show_init_toast(config: &RuntimeConfig) {
     }
 }
 
-/// Announce a published release newer than this build; activating the toast
-/// accepts the update offered under `token`.
-pub fn show_update_offer(version: &str, token: &str) {
+/// Announce a published release newer than this build. Every update toast
+/// opens the update dialog, which shows the current state.
+pub fn show_update_offer(version: &str) {
     show_update_toast(
         ToastKind::Info,
         "update_available",
         &format!("Version {version} is available. Click to update."),
         version,
-        ToastAction::Update(token.to_owned()),
     );
 }
 
@@ -287,42 +284,32 @@ pub fn show_update_installed(version: &str) {
     show_update_toast(
         ToastKind::Info,
         "update_installed",
-        &format!("Version {version} is installed. Click to restart Steam."),
+        &format!("Version {version} is installed. Restart Steam to finish."),
         version,
-        ToastAction::RestartSteam,
     );
 }
 
-/// The release cannot be installed in place; activating the toast opens its
-/// release page.
-pub fn show_update_manual(version: &str, release_url: &str) {
+/// The release cannot be installed in place.
+pub fn show_update_manual(version: &str) {
     show_update_toast(
         ToastKind::Warning,
         "update_manual",
-        &format!("Version {version} needs the installer. Click to open the release page."),
+        &format!("Version {version} needs the installer. Click for details."),
         version,
-        ToastAction::OpenSteamUrl(format!("steam://openurl/{release_url}")),
     );
 }
 
-/// The update failed; activating the toast retries it under `token`.
-pub fn show_update_failed(version: &str, token: &str) {
+/// The update failed.
+pub fn show_update_failed(version: &str) {
     show_update_toast(
         ToastKind::Error,
         "update_failed",
-        &format!("Updating to {version} failed. Click to retry."),
+        &format!("Updating to {version} failed. Click for details."),
         version,
-        ToastAction::Update(token.to_owned()),
     );
 }
 
-fn show_update_toast(
-    kind: ToastKind,
-    message_key: &str,
-    body: &str,
-    version: &str,
-    action: ToastAction,
-) {
+fn show_update_toast(kind: ToastKind, message_key: &str, body: &str, version: &str) {
     enqueue_toast(
         ToastRequest::new(
             kind,
@@ -331,7 +318,7 @@ fn show_update_toast(
             body,
             ToastLogo::Default,
             UPDATE_DURATION_MS,
-            action,
+            ToastAction::UpdateDialog,
         )
         .with_message_key(message_key)
         .with_param("version", version)
@@ -446,6 +433,8 @@ pub fn bridge_script() -> &'static str {
             + TOAST_I18N.len()
             + CLOUD_CONFLICT_JS.len()
             + CLOUD_CONFLICT_I18N.len()
+            + UPDATE_DIALOG_JS.len()
+            + UPDATE_DIALOG_I18N.len()
             + 256;
         let mut script = String::with_capacity(capacity);
         script.push_str(STEAMUI_BRIDGE_JS);
@@ -454,6 +443,8 @@ pub fn bridge_script() -> &'static str {
         script.push_str(TOAST_I18N);
         script.push_str(";bridge.resources.cloudConflictLocales=");
         script.push_str(CLOUD_CONFLICT_I18N);
+        script.push_str(";bridge.resources.updateDialogLocales=");
+        script.push_str(UPDATE_DIALOG_I18N);
         script.push_str(
             ";}}catch(error){try{console.log('[VaporForgeUI] locale install error: '+error);}",
         );
@@ -461,6 +452,8 @@ pub fn bridge_script() -> &'static str {
         script.push_str(TOAST_JS);
         script.push('\n');
         script.push_str(CLOUD_CONFLICT_JS);
+        script.push('\n');
+        script.push_str(UPDATE_DIALOG_JS);
         script
     })
 }
