@@ -27,8 +27,9 @@ pub use proc_maps::{
     current_process_context, current_process_range_has_permissions,
     current_process_range_is_readonly_data, current_process_ranges_match,
     current_process_readable_end, find_proc_self_maps_targets, find_proc_self_module_data,
-    read_self_maps, summarize_proc_maps_targets, summarize_proc_self_maps_targets, ModuleRange,
-    ProcMapsEntry, ProcMapsModuleInventory, ProcessContext, ProcessRangeQuery,
+    read_self_maps, read_self_maps_entries, summarize_proc_maps_targets,
+    summarize_proc_self_maps_targets, ModuleRange, ProcMapsEntry, ProcMapsModuleInventory,
+    ProcessContext, ProcessRangeQuery,
 };
 pub use sampling::{
     sample_mapped_target_module_bytes, MappedByteSample, MappedByteSampleSkip,

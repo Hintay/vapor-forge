@@ -96,6 +96,14 @@ pub fn current_process_range_has_permissions(
 
 /// End of the readable memory around `address`: the end of the readable
 /// mapping that contains it, extended over adjacent readable mappings.
+/// Every mapping of this process, anonymous ones included.
+pub fn read_self_maps_entries() -> Result<Vec<ProcMapsEntry>> {
+    Ok(read_self_maps()?
+        .lines()
+        .filter_map(parse_proc_maps_entry)
+        .collect())
+}
+
 pub fn current_process_readable_end(address: usize) -> Result<Option<usize>> {
     let maps = read_self_maps()?;
     Ok(readable_end_in_text(&maps, address))

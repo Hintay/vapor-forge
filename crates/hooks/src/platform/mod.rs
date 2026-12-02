@@ -29,6 +29,30 @@ pub(crate) fn read_memory(address: usize, out: &mut [u8]) -> usize {
     imp::read_memory(address, out)
 }
 
+/// Plain values for which every bit pattern is valid.
+pub(crate) trait PlainValue: Copy {}
+impl PlainValue for u8 {}
+impl PlainValue for i32 {}
+impl PlainValue for u32 {}
+impl PlainValue for isize {}
+impl PlainValue for usize {}
+impl PlainValue for [usize; 2] {}
+
+/// A `T` read from this process at `address`, if all of it is readable.
+pub(crate) fn read_value<T: PlainValue>(address: usize) -> Option<T> {
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    // SAFETY: the storage is exactly size_of::<T>() bytes and only written.
+    let bytes = unsafe {
+        std::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), std::mem::size_of::<T>())
+    };
+    if read_memory(address, bytes) != bytes.len() {
+        return None;
+    }
+    // SAFETY: an exact read initialized every byte, and any bit pattern is a
+    // valid `T`.
+    Some(unsafe { value.assume_init() })
+}
+
 /// Real user ID of this process; names the macOS debug socket directory.
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub(crate) fn user_id() -> u32 {

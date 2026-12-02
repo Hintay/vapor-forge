@@ -241,22 +241,14 @@ mod lookup {
         if !is_readable_range(addr, std::mem::size_of::<usize>(), maps) {
             return None;
         }
-        let mut bytes = [0u8; std::mem::size_of::<usize>()];
-        if !read_process_bytes(addr, &mut bytes) {
-            return None;
-        }
-        Some(read_usize_from_bytes(&bytes))
+        crate::platform::read_value(addr)
     }
 
     fn read_isize(addr: usize, maps: &[MapsEntry]) -> Option<isize> {
         if !is_readable_range(addr, std::mem::size_of::<isize>(), maps) {
             return None;
         }
-        let mut bytes = [0u8; std::mem::size_of::<isize>()];
-        if !read_process_bytes(addr, &mut bytes) {
-            return None;
-        }
-        Some(isize::from_ne_bytes(bytes))
+        crate::platform::read_value(addr)
     }
 
     fn read_usize_from_bytes(bytes: &[u8]) -> usize {
@@ -285,34 +277,18 @@ mod lookup {
     }
 
     fn read_maps() -> Option<Vec<MapsEntry>> {
-        let text = vapor_forge_memory::read_self_maps().ok()?;
-        Some(text.lines().filter_map(parse_maps_line).collect())
-    }
-
-    /// The path is the rest of the line, so a directory with spaces survives.
-    fn parse_maps_line(line: &str) -> Option<MapsEntry> {
-        let mut rest = line.trim_start();
-        let mut field = || {
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let (value, tail) = rest.split_at(end);
-            rest = tail.trim_start();
-            Some(value).filter(|value| !value.is_empty())
-        };
-        let range = field()?;
-        let perms = field()?.to_owned();
-        field()?;
-        field()?;
-        field()?;
-        let path = rest.trim_end().to_owned();
-        let mut bounds = range.splitn(2, '-');
-        let start = usize::from_str_radix(bounds.next()?, 16).ok()?;
-        let end = usize::from_str_radix(bounds.next()?, 16).ok()?;
-        Some(MapsEntry {
-            start,
-            end,
-            perms,
-            path,
-        })
+        let entries = vapor_forge_memory::read_self_maps_entries().ok()?;
+        Some(
+            entries
+                .into_iter()
+                .map(|entry| MapsEntry {
+                    start: entry.range.base.0,
+                    end: entry.range.end.0,
+                    perms: entry.permissions,
+                    path: entry.path,
+                })
+                .collect(),
+        )
     }
 
     fn align_up(value: usize, align: usize) -> usize {
@@ -322,19 +298,6 @@ mod lookup {
     #[cfg(test)]
     mod tests {
         use super::*;
-
-        #[test]
-        fn parse_maps_line_reads_path() {
-            let line = "1000-2000 rw-p 00000000 08:01 42 /tmp/steamui.so";
-            let entry = parse_maps_line(line).expect("entry");
-            assert_eq!(entry.start, 0x1000);
-            assert_eq!(entry.end, 0x2000);
-            assert_eq!(entry.perms, "rw-p");
-            assert_eq!(entry.path, "/tmp/steamui.so");
-            let line = "1000-2000 r-xp 00000000 00:00 0 /Users/u/Application Support/steamui.dylib";
-            let entry = parse_maps_line(line).expect("entry");
-            assert_eq!(entry.path, "/Users/u/Application Support/steamui.dylib");
-        }
 
         #[test]
         fn primary_vtable_uses_pointer_sized_itanium_slots() {

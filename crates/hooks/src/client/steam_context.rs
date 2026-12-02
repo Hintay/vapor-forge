@@ -422,11 +422,7 @@ fn write_context(update: impl FnOnce(&mut ContextValues)) -> bool {
 fn find_owner_member(owner: *mut c_void, expected_vtable: usize) -> Option<(usize, *mut c_void)> {
     let owner = owner as usize;
     let word = std::mem::size_of::<usize>();
-    let read_word = |address: usize| {
-        let mut bytes = [0u8; std::mem::size_of::<usize>()];
-        (crate::platform::read_memory(address, &mut bytes) == bytes.len())
-            .then(|| usize::from_ne_bytes(bytes))
-    };
+    let read_word = crate::platform::read_value::<usize>;
     let mut matched = None;
     for index in 0..OWNER_INTERFACE_SLOTS {
         let offset = index.checked_mul(word)?;

@@ -17,8 +17,7 @@ use crate::mach as sys;
 const BRANCH_REACH: u64 = (128 << 20) - 0x4000;
 
 pub(crate) fn page_size() -> u64 {
-    // SAFETY: sysconf is thread-safe and does not retain pointers.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 }
+    crate::os_mem::page_size() as u64
 }
 
 struct Region {

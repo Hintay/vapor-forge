@@ -16,7 +16,6 @@
 //! already receives as its third argument, and `+0x54` holds the response.
 
 use core::ffi::c_void;
-use std::mem::MaybeUninit;
 
 use tracing::{info, warn};
 use vapor_forge_hook_engine::detour::Detour;
@@ -263,12 +262,12 @@ unsafe fn probe_request_identity(
     let host_field = base.checked_add(layout.request_host)?;
     let (host, path) = if layout.request_path == layout.request_host + std::mem::size_of::<usize>()
     {
-        let pointers: [usize; 2] = read_process_value(host_field)?;
+        let pointers: [usize; 2] = crate::platform::read_value(host_field)?;
         (pointers[0], pointers[1])
     } else {
         (
-            read_process_value(host_field)?,
-            read_process_value(base.checked_add(layout.request_path)?)?,
+            crate::platform::read_value(host_field)?,
+            crate::platform::read_value(base.checked_add(layout.request_path)?)?,
         )
     };
     Some(RequestIdentity {
@@ -280,8 +279,8 @@ unsafe fn probe_request_identity(
 unsafe fn probe_request(request: *mut c_void, layout: &HttpLayout) -> Option<RequestProbe> {
     let base = request as usize;
     Some(RequestProbe {
-        body_data: read_process_value(base.checked_add(layout.request_body_data)?)?,
-        body_size: read_process_value(base.checked_add(layout.request_body_size)?)?,
+        body_data: crate::platform::read_value(base.checked_add(layout.request_body_data)?)?,
+        body_size: crate::platform::read_value(base.checked_add(layout.request_body_size)?)?,
     })
 }
 
@@ -311,7 +310,7 @@ unsafe fn admit_local_transfer(
             (read_process_bytes(probe.body_data, size)?, None)
         }
         vapor_forge_cloud_local::LocalTransferContract::Download => {
-            let download_handler: usize = read_process_value(
+            let download_handler: usize = crate::platform::read_value(
                 (request as usize).checked_add(layout.request_download_handler)?,
             )?;
             if probe.body_size != 0 || download_handler == 0 {
@@ -356,10 +355,10 @@ fn prepare_download_handler(layout: &HttpLayout, handler: usize) -> Option<Downl
         return None;
     }
     let pointer_size = std::mem::size_of::<usize>();
-    let vtable: usize = read_process_value(handler)?;
+    let vtable: usize = crate::platform::read_value(handler)?;
     let vtable_len = layout.download_body_vtable.checked_add(pointer_size)?;
     let body_slot = vtable.checked_add(layout.download_body_vtable)?;
-    let body_address: usize = read_process_value(body_slot)?;
+    let body_address: usize = crate::platform::read_value(body_slot)?;
     let valid = ranges_match(&[
         vapor_forge_memory::ProcessRangeQuery {
             address: handler,
@@ -484,7 +483,7 @@ unsafe fn log_handle_layout(job: *mut c_void, request: *mut c_void, layout: &Htt
     // size at both call sites of Start.
     let Some(handle) = (0..words)
         .map(|index| {
-            read_process_value::<u32>((job as usize).checked_add(index * 4)?)
+            crate::platform::read_value::<u32>((job as usize).checked_add(index * 4)?)
                 .map(|value| format!("{index:02x}:{value:08x}"))
         })
         .collect::<Option<Vec<_>>>()
@@ -501,7 +500,7 @@ unsafe fn log_handle_layout(job: *mut c_void, request: *mut c_void, layout: &Htt
         let Some(address) = (job as usize).checked_add(offset) else {
             continue;
         };
-        let Some(slot) = read_process_value::<usize>(address) else {
+        let Some(slot) = crate::platform::read_value::<usize>(address) else {
             continue;
         };
         if slot < 0x1000 {
@@ -511,7 +510,7 @@ unsafe fn log_handle_layout(job: *mut c_void, request: *mut c_void, layout: &Htt
         // offsets are larger than the window read here.
         let Some(fields) = (0..8)
             .map(|index| {
-                read_process_value::<u32>(slot.checked_add(index * 4)?)
+                crate::platform::read_value::<u32>(slot.checked_add(index * 4)?)
                     .map(|value| format!("{:02x}:{value:08x}", index * 4))
             })
             .collect::<Option<Vec<_>>>()
@@ -551,24 +550,24 @@ unsafe fn unset_response_status(
         return None;
     }
     let base = job as usize;
-    let owned_request: usize = read_process_value(base.checked_add(layout.job_request)?)?;
+    let owned_request: usize = crate::platform::read_value(base.checked_add(layout.job_request)?)?;
     if owned_request != request as usize {
         warn!("cloud-http: request handle layout mismatch, declining to intercept");
         return None;
     }
-    let complete: u8 = read_process_value(base.checked_add(layout.job_complete)?)?;
-    let success: u8 = read_process_value(base.checked_add(layout.job_success)?)?;
+    let complete: u8 = crate::platform::read_value(base.checked_add(layout.job_complete)?)?;
+    let success: u8 = crate::platform::read_value(base.checked_add(layout.job_success)?)?;
     if complete > 1 || success > 1 {
         warn!("cloud-http: request flags are invalid, declining to intercept");
         return None;
     }
-    let response: usize = read_process_value(base.checked_add(layout.job_response)?)?;
+    let response: usize = crate::platform::read_value(base.checked_add(layout.job_response)?)?;
     if response == 0 {
         warn!("cloud-http: request handle carries no response, declining to intercept");
         return None;
     }
     let status_address = response.checked_add(layout.response_status)?;
-    let current: i32 = read_process_value(status_address)?;
+    let current: i32 = crate::platform::read_value(status_address)?;
     if !RESPONSE_STATUS_RANGE.contains(&current) {
         warn!(
             current,
@@ -646,26 +645,6 @@ fn read_string(address: usize) -> Option<String> {
     let read = read_process_into(address, &mut bytes)?;
     let end = bytes[..read].iter().position(|byte| *byte == 0)?;
     std::str::from_utf8(&bytes[..end]).ok().map(str::to_owned)
-}
-
-trait ProcessValue: Copy {}
-impl ProcessValue for u8 {}
-impl ProcessValue for i32 {}
-impl ProcessValue for u32 {}
-impl ProcessValue for usize {}
-impl ProcessValue for [usize; 2] {}
-
-fn read_process_value<T: ProcessValue>(address: usize) -> Option<T> {
-    let mut value = MaybeUninit::<T>::uninit();
-    // SAFETY: the storage is exactly size_of::<T>() bytes and only written.
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), std::mem::size_of::<T>())
-    };
-    if crate::platform::read_memory(address, bytes) != bytes.len() {
-        return None;
-    }
-    // SAFETY: an exact read initialized every byte of T and T: Copy.
-    Some(unsafe { value.assume_init() })
 }
 
 fn read_process_bytes(address: usize, len: usize) -> Option<Vec<u8>> {

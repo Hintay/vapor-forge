@@ -123,9 +123,9 @@ fn handshake_pid(read: *mut c_void) -> Option<u32> {
         return None;
     }
     let base = read as usize;
-    let data = read_value::<usize>(base)?;
-    let get = usize::try_from(read_value::<i32>(base + UTL_BUFFER_GET)?).ok()?;
-    let put = usize::try_from(read_value::<i32>(base + UTL_BUFFER_PUT)?).ok()?;
+    let data = crate::platform::read_value::<usize>(base)?;
+    let get = usize::try_from(crate::platform::read_value::<i32>(base + UTL_BUFFER_GET)?).ok()?;
+    let put = usize::try_from(crate::platform::read_value::<i32>(base + UTL_BUFFER_PUT)?).ok()?;
     if data == 0 || put < get + HANDSHAKE_LEN {
         return None;
     }
@@ -138,15 +138,6 @@ fn handshake_pid(read: *mut c_void) -> Option<u32> {
     Some(u32::from_le_bytes([
         message[5], message[6], message[7], message[8],
     ]))
-}
-
-fn read_value<T: Copy + Default>(address: usize) -> Option<T> {
-    let mut value = T::default();
-    // SAFETY: the byte view covers exactly `value`, a plain integer.
-    let bytes = unsafe {
-        std::slice::from_raw_parts_mut((&mut value as *mut T).cast::<u8>(), size_of::<T>())
-    };
-    (crate::platform::read_memory(address, bytes) == size_of::<T>()).then_some(value)
 }
 
 fn on_handshake(pid: u32) {

@@ -28,11 +28,6 @@ extern "C" {
     fn _dyld_get_image_name(index: u32) -> *const std::ffi::c_char;
 }
 
-fn page_size() -> usize {
-    // SAFETY: sysconf is thread-safe and does not retain pointers.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
-}
-
 fn read_exact(address: usize, out: &mut [u8]) -> bool {
     let mut copied = 0u64;
     // SAFETY: `mach_task_self_` is set by libSystem before any code runs.
@@ -57,7 +52,7 @@ pub(super) fn read_memory(address: usize, out: &mut [u8]) -> usize {
     }
     // The whole range is not readable: copy page by page up to the first
     // hole, as a short read.
-    let page = page_size();
+    let page = vapor_forge_hook_engine::os_mem::page_size();
     let mut done = 0;
     while done < out.len() {
         let start = address + done;

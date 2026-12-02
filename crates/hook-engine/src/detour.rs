@@ -120,7 +120,7 @@ fn set_trampoline_pages_protection(writable: bool, label: &str) {
     if pages.is_empty() {
         return;
     }
-    let page_size = page_size();
+    let page_size = crate::os_mem::page_size();
     let mut failures = 0usize;
     for &page_start in pages.iter() {
         // SAFETY: page_start values are page-aligned trampoline pages that
@@ -238,7 +238,7 @@ fn repair_pic_thunk(tramp_addr: usize, callee_addr: usize, original_prologue: &[
 
     // SAFETY: making the trampoline writable for PIC repair.
     unsafe {
-        let page_size = page_size();
+        let page_size = crate::os_mem::page_size();
         let page_start = trampoline_page_start(tramp_addr);
         if !crate::os_mem::set_rwx(page_start, page_size) {
             error!("PIC thunk repair: making the trampoline page RWX failed");
@@ -308,12 +308,8 @@ fn remember_trampoline_page(page_start: usize) {
 }
 
 fn trampoline_page_start(addr: usize) -> usize {
-    let page_size = page_size();
+    let page_size = crate::os_mem::page_size();
     addr & !(page_size - 1)
-}
-
-fn page_size() -> usize {
-    crate::os_mem::page_size()
 }
 
 #[cfg(test)]
