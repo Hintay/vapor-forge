@@ -10,47 +10,64 @@ use crate::cnet_packet::{self, PacketFields};
 use crate::depot_key_loader;
 use crate::x86::{has_immediate, near_call_target};
 
+/// The frame builder checks the connection state within this many bytes of
+/// its entry.
+const ENTRY_WINDOW: usize = 0x100;
+
 impl Analysis<'_> {
     /// Check that `function` is the target `name`.
     pub(super) fn check(&self, name: &str, function: u32) -> Result<(), String> {
-        self.check_entry(function)?;
-        let accepted = match name {
-            names::REMOVE_SITE_LICENSES => self.is_remove_site_licenses(function),
-            names::CNET_PACKET_INIT => self.packet_init_fields(function).is_some(),
-            names::LOAD_DEPOT_KEY => self.depot_key_calls(function).is_some(),
-            names::GET_PACKAGE_INFO => self.is_package_lookup(function),
-            names::GROW_VECTOR_U32 => self.is_grow_vector_u32(function),
-            names::WRITE_VDF_FILE => self.is_file_write(function),
-            names::BUILD_COMPLETE => self.is_build_complete(function),
-            names::REPEATED_FIELD_ADD => self.repeated_field_add_shape(function).is_some(),
-            names::SEND_FRAME => self.is_send_frame(function),
-            names::USER_INTERFACE_INIT => self.is_user_interface_init(function),
-            names::MARK_LICENSE_AS_CHANGED => self.is_mark_license_as_changed(function),
-            names::CHECK_APP_OWNERSHIP => self.is_check_app_ownership(function),
-            names::GET_SUBSCRIBED_APPS => self.is_get_subscribed_apps(function),
-            names::RECV_PKT => self.is_recv_pkt(function),
-            names::BUILD_DEPOT_DEPENDENCY => self.is_build_depot_dependency(function),
-            names::USER_RUN_FRAME => self.is_user_run_frame(function),
-            names::REGISTER_INTERNAL_CALLBACK => self.is_register_internal_callback(function),
-            names::USER_INTERFACE_DESTRUCTOR => self.is_user_interface_destructor(function),
-            names::SET_API_CALL_RESULT => self.is_set_api_call_result(function),
-            names::GET_SHADER_CACHE_DEPOT => self.is_get_shader_cache_depot(function),
-            names::GET_LOCKING_ACCOUNT => self.is_get_locking_account(function),
-            names::HTTP_START => self.is_http_start(function),
-            names::SPAWN_PROCESS => self.is_spawn_process(function),
-            names::IPC_DISPATCH => self.is_ipc_dispatch(function),
-            names::IS_VISIBLE_IN_GAMES_LIST => self.is_visible_in_games_list_shape(function),
-            names::FILL_IN_APP_OVERVIEW => self.is_fill_in_app_overview(function),
-            names::GET_APP_BY_ID => self.is_get_app_by_id(function),
-            names::UI_RUN_FRAME => self.is_app_controller_run_frame(function),
-            names::MARK_APP_CHANGE => self.is_mark_app_change(function),
-            _ => return Err(format!("{name} has no check")),
+        self.checked(name, function)
+            .unwrap_or_else(|| Err(format!("{name} has no check")))
+    }
+
+    /// [`Self::check`] for a target that has a check; `None` otherwise.
+    pub(super) fn checked(&self, name: &str, function: u32) -> Option<Result<(), String>> {
+        let shape: fn(&Self, u32) -> bool = match name {
+            names::REMOVE_SITE_LICENSES => Self::is_remove_site_licenses,
+            names::CNET_PACKET_INIT => {
+                |analysis, function| analysis.packet_init_fields(function).is_some()
+            }
+            names::LOAD_DEPOT_KEY => {
+                |analysis, function| analysis.depot_key_calls(function).is_some()
+            }
+            names::GET_PACKAGE_INFO => Self::is_package_lookup,
+            names::GROW_VECTOR_U32 => Self::is_grow_vector_u32,
+            names::WRITE_VDF_FILE => Self::is_file_write,
+            names::BUILD_COMPLETE => Self::is_build_complete,
+            names::REPEATED_FIELD_ADD => {
+                |analysis, function| analysis.repeated_field_add_shape(function).is_some()
+            }
+            names::SEND_FRAME => Self::is_send_frame,
+            names::USER_INTERFACE_INIT => Self::is_user_interface_init,
+            names::MARK_LICENSE_AS_CHANGED => Self::is_mark_license_as_changed,
+            names::CHECK_APP_OWNERSHIP => Self::is_check_app_ownership,
+            names::GET_SUBSCRIBED_APPS => Self::is_get_subscribed_apps,
+            names::RECV_PKT => Self::is_recv_pkt,
+            names::BUILD_DEPOT_DEPENDENCY => Self::is_build_depot_dependency,
+            names::USER_RUN_FRAME => Self::is_user_run_frame,
+            names::REGISTER_INTERNAL_CALLBACK => Self::is_register_internal_callback,
+            names::USER_INTERFACE_DESTRUCTOR => Self::is_user_interface_destructor,
+            names::SET_API_CALL_RESULT => Self::is_set_api_call_result,
+            names::GET_SHADER_CACHE_DEPOT => Self::is_get_shader_cache_depot,
+            names::GET_LOCKING_ACCOUNT => Self::is_get_locking_account,
+            names::HTTP_START => Self::is_http_start,
+            names::SPAWN_PROCESS => Self::is_spawn_process,
+            names::IPC_DISPATCH => Self::is_ipc_dispatch,
+            names::IS_VISIBLE_IN_GAMES_LIST => Self::is_visible_in_games_list_shape,
+            names::FILL_IN_APP_OVERVIEW => Self::is_fill_in_app_overview,
+            names::GET_APP_BY_ID => Self::is_get_app_by_id,
+            names::UI_RUN_FRAME => Self::is_app_controller_run_frame,
+            names::MARK_APP_CHANGE => Self::is_mark_app_change,
+            _ => return None,
         };
-        if accepted {
-            Ok(())
-        } else {
-            Err(format!("0x{function:x} is not {name}"))
-        }
+        Some(self.check_entry(function).and_then(|()| {
+            if shape(self, function) {
+                Ok(())
+            } else {
+                Err(format!("0x{function:x} is not {name}"))
+            }
+        }))
     }
 
     /// `RemoveSiteLicenses` marks each site license (payment method 0x50 at
@@ -269,7 +286,7 @@ impl Analysis<'_> {
             && header
             && self
                 .text
-                .decode(function, super::SCOPE_NAME_WINDOW as usize)
+                .decode(function, ENTRY_WINDOW)
                 .iter()
                 .any(|instruction| {
                     instruction.mnemonic() == Mnemonic::Cmp
@@ -310,7 +327,7 @@ impl Analysis<'_> {
         self.text.decode(function, length)
     }
 
-    fn reads_arguments(&self, function: u32, arguments: &[u8]) -> bool {
+    pub(super) fn reads_arguments(&self, function: u32, arguments: &[u8]) -> bool {
         self.text.trace(function).is_some_and(|trace| {
             arguments
                 .iter()
@@ -617,7 +634,7 @@ impl Analysis<'_> {
 
     /// The lock owner lookup: a tree of 0x38-byte nodes keyed by AppID at
     /// +0x10, whose result is cleared when it is this account.
-    fn is_get_locking_account(&self, function: u32) -> bool {
+    pub(super) fn is_get_locking_account(&self, function: u32) -> bool {
         let Ok(account_member) = self.account_member() else {
             return false;
         };

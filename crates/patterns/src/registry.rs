@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::recipe::{self, syntax};
 use crate::Pattern;
 
 const HOTFIX_FORMAT: u32 = 1;
@@ -179,6 +180,15 @@ pub struct PatternDef {
     pub module: &'static str,
 }
 
+/// A target a shipped file locates with a recipe or a decoder; `locate` is
+/// the text of its `locate` value, checked by the build.
+#[derive(Clone, Copy, Debug)]
+pub struct RecipeDef {
+    pub module: &'static str,
+    pub name: &'static str,
+    pub locate: &'static str,
+}
+
 // Generated at compile time from res/targets
 include!(concat!(env!("OUT_DIR"), "/patterns_generated.rs"));
 
@@ -190,6 +200,17 @@ pub fn embedded_patterns(architecture: PatternArchitecture) -> &'static [Pattern
         PatternArchitecture::MacosArm64 => EMBEDDED_MACOS_ARM64,
         PatternArchitecture::LinuxArm64 => EMBEDDED_LINUX_ARM64,
         PatternArchitecture::Win64 => EMBEDDED_WIN64,
+    }
+}
+
+/// The recipe entries of the shipped file for one architecture.
+pub fn embedded_recipes(architecture: PatternArchitecture) -> &'static [RecipeDef] {
+    match architecture {
+        PatternArchitecture::X86 => EMBEDDED_X86_RECIPES,
+        PatternArchitecture::X86_64 => EMBEDDED_X86_64_RECIPES,
+        PatternArchitecture::MacosArm64 => EMBEDDED_MACOS_ARM64_RECIPES,
+        PatternArchitecture::LinuxArm64 => EMBEDDED_LINUX_ARM64_RECIPES,
+        PatternArchitecture::Win64 => EMBEDDED_WIN64_RECIPES,
     }
 }
 
@@ -255,6 +276,7 @@ impl PatternRegistry {
             ));
         }
         validate_hotfix_entries(&parsed.overrides, expected, parsed.binary_family)?;
+        validate_hotfix_recipes(&parsed.recipes, expected.architecture)?;
         Ok(Self {
             overrides: parsed.overrides,
             target: Some(expected),
@@ -349,7 +371,13 @@ impl PatternRegistry {
 /// A leading `[hotfix]` block is read past; only the patterns are returned.
 pub fn parse_toml_patterns(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, String> {
     let (_, patterns) = split_hotfix(text)?;
-    parse_toml_entries(&patterns)
+    parse_toml_entries(&patterns).map(|entries| entries.patterns)
+}
+
+/// The `locate` entries of a complete target file.
+pub fn parse_toml_recipes(text: &str) -> Result<Vec<recipe::Entry>, String> {
+    let (_, patterns) = split_hotfix(text)?;
+    parse_toml_entries(&patterns).map(|entries| entries.recipes)
 }
 
 /// A looked-up pattern group from either embedded or runtime data.
@@ -421,12 +449,19 @@ impl<'a> PatternVariantLookup<'a> {
 }
 
 /// Parse TOML overrides (same format as res/targets/linux-x86.toml).
+#[cfg(test)]
 fn parse_toml_overrides(text: &str) -> Result<HashMap<String, Vec<RuntimePatternEntry>>, String> {
+    Ok(group_patterns(parse_toml_entries(text)?.patterns))
+}
+
+fn group_patterns(
+    patterns: Vec<(String, RuntimePatternEntry)>,
+) -> HashMap<String, Vec<RuntimePatternEntry>> {
     let mut result = HashMap::new();
-    for (name, entry) in parse_toml_entries(text)? {
+    for (name, entry) in patterns {
         result.entry(name).or_insert_with(Vec::new).push(entry);
     }
-    Ok(result)
+    result
 }
 
 struct ParsedHotfix {
@@ -436,6 +471,7 @@ struct ParsedHotfix {
     /// Orders copies from a source that publishes one; optional.
     revision: Option<u64>,
     overrides: HashMap<String, Vec<RuntimePatternEntry>>,
+    recipes: Vec<recipe::Entry>,
 }
 
 /// The `[hotfix]` block that heads a target file served as a hotfix.
@@ -551,11 +587,13 @@ fn parse_hotfix(text: &str) -> Result<ParsedHotfix, String> {
     let arch = envelope
         .arch
         .ok_or_else(|| "missing hotfix arch".to_owned())?;
+    let entries = parse_toml_entries(&patterns)?;
     Ok(ParsedHotfix {
         architecture: PatternArchitecture::from_parts(&platform, &arch)?,
         binary_family: envelope.binary_family,
         revision: envelope.revision,
-        overrides: parse_toml_overrides(&patterns)?,
+        overrides: group_patterns(entries.patterns),
+        recipes: entries.recipes,
     })
 }
 
@@ -678,6 +716,27 @@ fn validate_hotfix_entries(
     Ok(())
 }
 
+/// A hotfix's `locate` entries must each name a target the shipped file of
+/// its architecture locates with a recipe or decoder. Only pattern entries
+/// override located addresses.
+fn validate_hotfix_recipes(
+    recipes: &[recipe::Entry],
+    architecture: PatternArchitecture,
+) -> Result<(), String> {
+    for entry in recipes {
+        let declared = embedded_recipes(architecture)
+            .iter()
+            .any(|definition| definition.module == entry.module && definition.name == entry.name);
+        if !declared {
+            return Err(format!(
+                "hotfix recipe {:?} is not registered for module {:?}",
+                entry.name, entry.module
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Windows targets a hotfix may locate, by module and name. Each has a semantic
 /// check in `win_targets` that a located address must pass. Names follow the
 /// Linux pattern names where the function is the same.
@@ -782,74 +841,36 @@ pub fn select_variants<T>(
         .collect()
 }
 
-fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, String> {
-    // Minimal manual TOML parsing to avoid serde at runtime.
-    // Format: [steamclient."FunctionName"] or [steamui."FunctionName"]
-    let mut result = Vec::new();
-    let mut defaults: HashMap<(String, String), RuntimePatternEntry> = HashMap::new();
-    let mut current_name: Option<String> = None;
-    let mut current_module: Option<String> = None;
-    let mut current_is_variant = false;
-    let mut current_family: Option<SteamBinaryFamily> = None;
-    let mut current_start_line = 0usize;
-    let mut current_pattern: Option<String> = None;
-    let mut current_follow: Option<FollowMode> = None;
-    let mut current_callee_pattern: Option<String> = None;
+/// Pattern and recipe entries of a target file, in file order.
+struct ParsedEntries {
+    patterns: Vec<(String, RuntimePatternEntry)>,
+    recipes: Vec<recipe::Entry>,
+}
 
-    let flush = |result: &mut Vec<(String, RuntimePatternEntry)>,
-                 defaults: &mut HashMap<(String, String), RuntimePatternEntry>,
-                 name: Option<String>,
-                 module: Option<String>,
-                 is_variant: bool,
-                 start_line: usize,
-                 pattern: Option<String>,
-                 follow: Option<FollowMode>,
-                 callee_pattern: Option<String>,
-                 family: Option<SteamBinaryFamily>|
-     -> Result<(), String> {
-        let Some(name) = name else {
-            return Ok(());
-        };
-        let Some(module) = module else {
-            return Err(format!(
-                "line {start_line}: missing module for section {name:?}"
-            ));
-        };
-        let Some(pattern) = pattern else {
-            return Err(format!(
-                "line {start_line}: missing required pattern for {name:?}"
-            ));
-        };
-        let inherited = is_variant
-            .then(|| defaults.get(&(module.clone(), name.clone())))
-            .flatten();
-        let entry = RuntimePatternEntry {
-            pattern,
-            follow: follow
-                .unwrap_or_else(|| inherited.map_or(FollowMode::None, |entry| entry.follow)),
-            callee_pattern: callee_pattern
-                .or_else(|| inherited.and_then(|entry| entry.callee_pattern.clone())),
-            family,
-            module: module.clone(),
-        };
-        if entry.callee_pattern.is_some() && entry.follow != FollowMode::Call {
-            return Err(format!(
-                "line {start_line}: callee_pattern for {name:?} needs follow = \"call\""
-            ));
-        }
-        if !is_variant
-            && defaults
-                .insert((module, name.clone()), entry.clone())
-                .is_some()
-        {
-            return Err(format!(
-                "line {start_line}: duplicate primary pattern section for {name:?}"
-            ));
-        }
-        result.push((name, entry));
+/// The keys of one section, before it is turned into an entry.
+#[derive(Default)]
+struct Section {
+    name: String,
+    module: String,
+    is_variant: bool,
+    start_line: usize,
+    pattern: Option<String>,
+    follow: Option<FollowMode>,
+    callee_pattern: Option<String>,
+    family: Option<SteamBinaryFamily>,
+    locate: Option<recipe::Locate>,
+}
 
-        Ok(())
+fn parse_toml_entries(text: &str) -> Result<ParsedEntries, String> {
+    // A line parser for the subset of TOML target files use, so the runtime
+    // needs no TOML dependency. Sections are [module."Name"] and
+    // [[module."Name".variants]].
+    let mut parsed = ParsedEntries {
+        patterns: Vec::new(),
+        recipes: Vec::new(),
     };
+    let mut primaries: HashMap<(String, String), RuntimePatternEntry> = HashMap::new();
+    let mut section: Option<Section> = None;
 
     for (line_idx, line) in text.lines().enumerate() {
         let line_no = line_idx + 1;
@@ -860,51 +881,51 @@ fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, 
 
         if line.starts_with('[') {
             let (module, name, is_variant) = parse_section_header(line, line_no)?;
-            flush(
-                &mut result,
-                &mut defaults,
-                current_name.take(),
-                current_module.take(),
-                current_is_variant,
-                current_start_line,
-                current_pattern.take(),
-                current_follow,
-                current_callee_pattern.take(),
-                current_family,
-            )?;
-            current_follow = None;
-            current_callee_pattern = None;
-            current_family = None;
-            current_module = Some(module);
-            current_name = Some(name);
-            current_is_variant = is_variant;
-            current_start_line = line_no;
-        } else if let Some((key, value)) = line.split_once('=') {
-            if current_name.is_none() {
-                return Err(format!("line {line_no}: key outside a pattern section"));
+            if let Some(done) = section.take() {
+                finish_section(done, &mut parsed, &mut primaries)?;
             }
+            section = Some(Section {
+                name,
+                module,
+                is_variant,
+                start_line: line_no,
+                ..Section::default()
+            });
+        } else if let Some((key, value)) = line.split_once('=') {
+            let Some(current) = section.as_mut() else {
+                return Err(format!("line {line_no}: key outside a pattern section"));
+            };
             let key = key.trim();
             let value = value.trim();
             match key {
-                "pattern" => current_pattern = Some(parse_quoted_string(value, line_no, key)?),
+                "pattern" => current.pattern = Some(parse_quoted_string(value, line_no, key)?),
                 "follow" => {
-                    current_follow = Some(
+                    current.follow = Some(
                         FollowMode::parse(&parse_quoted_string(value, line_no, key)?)
                             .map_err(|error| format!("line {line_no}: {error}"))?,
                     );
                 }
                 "callee_pattern" => {
-                    current_callee_pattern = Some(parse_quoted_string(value, line_no, key)?)
+                    current.callee_pattern = Some(parse_quoted_string(value, line_no, key)?)
                 }
-                "family" if current_is_variant => {
+                "family" if current.is_variant => {
                     let value = parse_quoted_string(value, line_no, key)?;
-                    current_family = Some(
+                    current.family = Some(
                         SteamBinaryFamily::parse(&value)
                             .map_err(|error| format!("line {line_no}: {error}"))?,
                     );
                 }
                 "family" => {
                     return Err(format!("line {line_no}: family applies only to a variant"));
+                }
+                "locate" if current.is_variant => {
+                    return Err(format!("line {line_no}: a variant cannot carry a recipe"));
+                }
+                "locate" => {
+                    current.locate = Some(
+                        syntax::parse_locate(value)
+                            .map_err(|error| format!("line {line_no}: locate: {error}"))?,
+                    );
                 }
                 _ => return Err(format!("line {line_no}: unknown key {key:?}")),
             }
@@ -914,34 +935,97 @@ fn parse_toml_entries(text: &str) -> Result<Vec<(String, RuntimePatternEntry)>, 
             ));
         }
     }
+    if let Some(done) = section {
+        finish_section(done, &mut parsed, &mut primaries)?;
+    }
+    Ok(parsed)
+}
 
-    // Flush last entry
-    flush(
-        &mut result,
-        &mut defaults,
-        current_name,
-        current_module,
-        current_is_variant,
-        current_start_line,
-        current_pattern,
-        current_follow,
-        current_callee_pattern,
-        current_family,
-    )?;
+fn finish_section(
+    section: Section,
+    parsed: &mut ParsedEntries,
+    primaries: &mut HashMap<(String, String), RuntimePatternEntry>,
+) -> Result<(), String> {
+    let Section {
+        name,
+        module,
+        is_variant,
+        start_line,
+        pattern,
+        follow,
+        callee_pattern,
+        family,
+        locate,
+    } = section;
+    let key = (module.clone(), name.clone());
+    let declared = primaries.contains_key(&key)
+        || parsed
+            .recipes
+            .iter()
+            .any(|entry| entry.module == module && entry.name == name);
 
-    Ok(result)
+    if let Some(locate) = locate {
+        if pattern.is_some() || follow.is_some() || callee_pattern.is_some() {
+            return Err(format!(
+                "line {start_line}: {name:?} has both a recipe and a pattern"
+            ));
+        }
+        if declared {
+            return Err(format!(
+                "line {start_line}: duplicate primary pattern section for {name:?}"
+            ));
+        }
+        parsed.recipes.push(recipe::Entry {
+            module,
+            name,
+            locate,
+        });
+        return Ok(());
+    }
+
+    let Some(pattern) = pattern else {
+        return Err(format!(
+            "line {start_line}: missing required pattern for {name:?}"
+        ));
+    };
+    if is_variant
+        && parsed
+            .recipes
+            .iter()
+            .any(|entry| entry.module == module && entry.name == name)
+    {
+        return Err(format!(
+            "line {start_line}: {name:?} is located by a recipe and has no variants"
+        ));
+    }
+    let inherited = is_variant.then(|| primaries.get(&key)).flatten();
+    let entry = RuntimePatternEntry {
+        pattern,
+        follow: follow.unwrap_or_else(|| inherited.map_or(FollowMode::None, |entry| entry.follow)),
+        callee_pattern: callee_pattern
+            .or_else(|| inherited.and_then(|entry| entry.callee_pattern.clone())),
+        family,
+        module,
+    };
+    if entry.callee_pattern.is_some() && entry.follow != FollowMode::Call {
+        return Err(format!(
+            "line {start_line}: callee_pattern for {name:?} needs follow = \"call\""
+        ));
+    }
+    if !is_variant {
+        if declared {
+            return Err(format!(
+                "line {start_line}: duplicate primary pattern section for {name:?}"
+            ));
+        }
+        primaries.insert(key, entry.clone());
+    }
+    parsed.patterns.push((name, entry));
+    Ok(())
 }
 
 fn strip_inline_comment(line: &str) -> &str {
-    let mut in_string = false;
-    for (idx, ch) in line.char_indices() {
-        if ch == '"' {
-            in_string = !in_string;
-        } else if ch == '#' && !in_string {
-            return &line[..idx];
-        }
-    }
-    line
+    syntax::strip_inline_comment(line)
 }
 
 fn parse_section_header(line: &str, line_no: usize) -> Result<(String, String, bool), String> {
@@ -976,11 +1060,12 @@ fn parse_section_header(line: &str, line_no: usize) -> Result<(String, String, b
     Ok((module.to_owned(), name, is_variant))
 }
 
+/// A TOML string value: basic (with escapes) or literal.
 fn parse_quoted_string(value: &str, line_no: usize, key: &str) -> Result<String, String> {
-    if !value.starts_with('"') || !value.ends_with('"') || value.len() < 2 {
-        return Err(format!("line {line_no}: {key} must be a quoted string"));
+    match syntax::parse_value(value) {
+        Ok(syntax::Value::String(text)) => Ok(text),
+        _ => Err(format!("line {line_no}: {key} must be a quoted string")),
     }
-    Ok(value[1..value.len() - 1].to_owned())
 }
 
 #[cfg(test)]
@@ -1274,6 +1359,19 @@ pattern = "AA ? CC"
         let text = include_str!("../../../res/targets/windows-x86_64.toml");
         let parsed = parse_hotfix(text).unwrap();
         assert_eq!(parsed.architecture, PatternArchitecture::Win64);
+        // The runtime parser reads the same recipes the build embedded.
+        let embedded = embedded_recipes(PatternArchitecture::Win64);
+        assert_eq!(parsed.recipes.len(), embedded.len());
+        for (entry, definition) in parsed.recipes.iter().zip(embedded) {
+            assert_eq!(
+                (entry.module.as_str(), entry.name.as_str()),
+                (definition.module, definition.name)
+            );
+            assert_eq!(
+                entry.locate,
+                syntax::parse_locate(definition.locate).unwrap()
+            );
+        }
         assert!(parsed.overrides.keys().all(|name| WINDOWS_OVERRIDABLE
             .iter()
             .any(|&(_, target)| target == name)));
@@ -1300,6 +1398,97 @@ pattern = "AA ? CC"
             .err()
             .unwrap();
         assert!(error.contains("no pattern entries"), "{error}");
+    }
+
+    #[test]
+    fn recipe_entries_parse_beside_patterns() {
+        let toml = r#"
+[steamclient."A"]
+locate = { scope = "A # not a comment", reads_args = [1] } # comment
+
+[steamclient."B"]
+pattern = "AA BB"
+
+[steamui."C"]
+locate = { decoder = "layout", inputs = [] }
+"#;
+        let entries = parse_toml_entries(toml).unwrap();
+        assert_eq!(entries.patterns.len(), 1);
+        let names: Vec<(&str, &str)> = entries
+            .recipes
+            .iter()
+            .map(|entry| (entry.module.as_str(), entry.name.as_str()))
+            .collect();
+        assert_eq!(names, [("steamclient", "A"), ("steamui", "C")]);
+        assert_eq!(
+            entries.recipes[0].locate,
+            syntax::parse_locate(r#"{ scope = "A # not a comment", reads_args = [1] }"#).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_target_has_either_a_recipe_or_patterns() {
+        for (toml, expected) in [
+            (
+                "[steamclient.\"A\"]\nlocate = { scope = \"A\" }\npattern = \"AA\"\n",
+                "both a recipe and a pattern",
+            ),
+            (
+                "[steamclient.\"A\"]\nlocate = { scope = \"A\" }\nfollow = \"branch\"\n",
+                "both a recipe and a pattern",
+            ),
+            (
+                "[steamclient.\"A\"]\nlocate = { scope = \"A\" }\n\n[[steamclient.\"A\".variants]]\npattern = \"AA\"\n",
+                "has no variants",
+            ),
+            (
+                "[steamclient.\"A\"]\npattern = \"AA\"\n\n[[steamclient.\"A\".variants]]\nlocate = { scope = \"A\" }\n",
+                "a variant cannot carry a recipe",
+            ),
+            (
+                "[steamclient.\"A\"]\nlocate = { scope = \"A\" }\n\n[steamclient.\"A\"]\npattern = \"AA\"\n",
+                "duplicate primary",
+            ),
+            (
+                "[steamclient.\"A\"]\nlocate = { scope = 1 }\n",
+                "line 2: locate: scope must be a string",
+            ),
+        ] {
+            let error = parse_toml_entries(toml).err().unwrap();
+            assert!(error.contains(expected), "{toml}: {error}");
+        }
+    }
+
+    #[test]
+    fn hotfix_recipes_must_name_a_shipped_recipe_target() {
+        let hotfix = |architecture: PatternArchitecture, body: &str| {
+            format!(
+                "[hotfix]\nformat = 1\nplatform = \"{}\"\narch = \"{}\"\n\n{body}",
+                architecture.platform(),
+                architecture.arch()
+            )
+        };
+        let shipped =
+            "[steamclient.\"CUser::RunFrame\"]\nlocate = { scope = \"User().RunFrame()\" }\n";
+        PatternRegistry::from_hotfix_text(&hotfix(PatternArchitecture::Win64, shipped), WIN64)
+            .unwrap();
+        let unknown = "[steamclient.\"CUser::Unknown\"]\nlocate = { scope = \"X\" }\n";
+        let error =
+            PatternRegistry::from_hotfix_text(&hotfix(PatternArchitecture::Win64, unknown), WIN64)
+                .err()
+                .unwrap();
+        assert!(error.contains("hotfix recipe"), "{error}");
+        let x86_64 = PatternTarget {
+            architecture: PatternArchitecture::X86_64,
+            binary_family: SteamBinaryFamily::Ordinary,
+        };
+        let linux =
+            format!("{shipped}\n[steamclient.\"CUser::CheckAppOwnership\"]\npattern = \"AA\"\n");
+        let error =
+            PatternRegistry::from_hotfix_text(&hotfix(PatternArchitecture::X86_64, &linux), x86_64)
+                .err()
+                .unwrap();
+        assert!(error.contains("is not registered"), "{error}");
     }
 
     #[test]

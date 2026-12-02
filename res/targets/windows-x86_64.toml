@@ -1,13 +1,203 @@
-# Hook target overrides for 64-bit Windows steamclient64.dll and SteamUI.dll.
+# Hook targets for 64-bit Windows steamclient64.dll and SteamUI.dll.
 #
 # Windows targets are located without patterns, from RTTI, IPC interface names,
-# profiling scope names and the calls between targets. An entry here replaces
-# the located address of the target it names, once the address passes that
-# target's semantic check on the running build. Only the targets listed in
-# vapor_forge_patterns::registry::WINDOWS_OVERRIDABLE can be named.
+# profiling scope names and the calls between targets. Each entry carries a
+# `locate` recipe or names the decoder that locates it in code; the grammar is
+# described in crates/patterns/src/recipe/syntax.rs. A target that has a
+# semantic check must pass it however it was located.
 #
-# Served as the online hotfix by the default runtime.targets_url.
+# Served as the online hotfix by the default runtime.targets_url. A hotfix entry
+# with a `pattern` replaces the located address of the target it names, once
+# the address passes that target's check; only the targets listed in
+# vapor_forge_patterns::registry::WINDOWS_OVERRIDABLE can be named.
 [hotfix]
 format = 1
 platform = "windows"
 arch = "x86_64"
+
+# Ownership and licenses
+
+# GetAppOwnershipInfo moves this back to CUser and hands the AppID on as its
+# first call.
+[steamclient."CUser::CheckAppOwnership"]
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "GetAppOwnershipInfo", adjusts_this = true }, nth_call = 0 }
+
+[steamclient."CUser::GetSubscribedApps"]
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "GetSubscribedApps" }, reads_args = [1, 2, 3] }
+
+# The tree lookup GetSubscribedApps resolves every license through.
+[steamclient."CPackageInfo::GetPackageInfo"]
+locate = { callee_of = "CUser::GetSubscribedApps", predicate = "package_lookup" }
+
+[steamclient."BuildDepotDependency"]
+locate = { scope = "CUserAppManager::BuildDepotDependency", calls = "CUser::CheckAppOwnership" }
+
+# BUpdateLicenses passes its own this to MarkLicenseAsChanged only.
+[steamclient."CUser::MarkLicenseAsChanged"]
+locate = { scope = "CUser::BUpdateLicenses", via = "callee_given_this", reads_args = [0, 1, 2] }
+
+[steamclient."CUser::RemoveSiteLicenses"]
+locate = { calls = "CUser::MarkLicenseAsChanged", predicate = "site_license_rebuild" }
+
+# The lock owner lookup GetAppStateInfo reaches.
+[steamclient."CFamilySharing::GetLockingAccount"]
+locate = { callee_of = { impl = { class = "CUserAppManager", interface = "IClientAppManager", method = "GetAppStateInfo" } }, depth = 2, predicate = "locking_account_lookup" }
+
+# CUser's IClientUser ticket methods; each receives the interface subobject.
+[steamclient."IClientUser::GetAppOwnershipTicketExtendedData"]
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "GetAppOwnershipTicketExtendedData", adjusts_this = true }, reads_args = [2, 3] }
+
+[steamclient."IClientUser::BUpdateAppOwnershipTicket"]
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "BUpdateAppOwnershipTicket" }, reads_args = [1, 2] }
+
+[steamclient."IClientUser::GetEncryptedAppTicket"]
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "GetEncryptedAppTicket" }, reads_args = [1, 2, 3] }
+
+[steamclient."IClientUser::RequiresLegacyCDKey"]
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "RequiresLegacyCDKey" }, reads_args = [1, 2] }
+
+# The ticket check the IsUserSubscribedAppInTicket adapter forwards to.
+[steamclient."CUser::IsUserSubscribedAppInTicket"]
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "IsUserSubscribedAppInTicket", adjusts_this = true }, via = "ticket_check_forward" }
+
+[steamclient."CUser::GetSteamID"]
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "GetSteamID" }, predicate = "member_copy" }
+
+# Network
+
+# The connection's receive: parses the packet, unpacks a multiplexed message
+# back through itself and hands the rest to CCMInterface::RecvPkt.
+[steamclient."CCMConnection::RecvPkt"]
+locate = { scope = "CCMConnection::RecvPkt() multi", reads_args = [1] }
+
+[steamclient."CWebSocketConnection::BBuildAndAsyncSendFrame"]
+locate = { scope = "CWebSocketConnection::BBuildAndAsyncSendFrame" }
+
+# Init asserts its data pointer and stores its arguments as packet fields.
+[steamclient."CNetPacket::Init"]
+locate = { string_ref = "pubData", predicate = "packet_init_fields" }
+
+[steamclient."NativeDelivery"]
+locate = { decoder = "native_delivery", inputs = ["CNetPacket::Init"] }
+
+# Start marks the handle as waiting on the cache or on threaded work.
+[steamclient."CHTTPRequestJob::Start"]
+locate = { string_ref = ["threaded work (proxy/dns)", "checking cache"], reads_args = [1, 2, 3] }
+
+[steamclient."CloudHttp"]
+locate = { decoder = "cloud_http", inputs = ["CHTTPRequestJob::Start"] }
+
+# Engine and interfaces
+
+[steamclient."CUser::RunFrame"]
+locate = { scope = "User().RunFrame()", virtuals = "CUser" }
+
+# Of the two functions asserting an unregistered handler, registration is the
+# one every internal callback's construction calls.
+[steamclient."CSteamEngine::RegisterInternalCallback"]
+locate = { string_ref = "callback->m_pRegisteredWithMgr == nullptr", pick = "most_callers" }
+
+# Init constructs the user, stats and config store proxies.
+[steamclient."CUserInterface::Init"]
+locate = { calls = [{ vtable_ref = "IClientUserMap" }, { vtable_ref = "IClientUserStatsMap" }, { vtable_ref = "IClientConfigStoreMap" }] }
+
+[steamclient."CUserInterface::~CUserInterface"]
+locate = { string_ref = ["m_cRefCount == 0", { suffix = "\\userinterface.cpp" }] }
+
+# Looks the call up through the same helper as
+# SetAPICallResultWithoutPostingCallback and posts SteamAPICallCompleted_t.
+[steamclient."CSteamEngine::SetAPICallResult"]
+locate = { impl = { class = "CSteamEngine", interface = "IClientUtils", method = "SetAPICallResultWithoutPostingCallback" }, via = "api_call_result_poster" }
+
+[steamclient."CurrentApp"]
+locate = { decoder = "current_app" }
+
+[steamclient."ProxyVtables"]
+locate = { decoder = "proxy_vtables" }
+
+[steamclient."IClientUserMap::GetSteamID"]
+locate = { proxy_method = { interface = "IClientUser", method = "GetSteamID" } }
+
+[steamclient."IClientConfigStoreMap::GetUint64"]
+locate = { proxy_method = { interface = "IClientConfigStore", method = "GetUint64", slot = 3 }, reads_args = [1, 2, 3] }
+
+[steamclient."IClientConfigStoreMap::SetUint64"]
+locate = { proxy_method = { interface = "IClientConfigStore", method = "SetUint64", slot = 11 }, reads_args = [1, 2, 3] }
+
+[steamclient."IClientAppManagerMap::IsAppDlcInstalled"]
+locate = { proxy_method = { interface = "IClientAppManager", method = "IsAppDlcInstalled" }, reads_args = [1, 2] }
+
+[steamclient."IClientAppManagerMap::BIsDlcEnabled"]
+locate = { proxy_method = { interface = "IClientAppManager", method = "BIsDlcEnabled" }, reads_args = [1, 2, 3] }
+
+[steamclient."IClientRemoteStorageMap::IsCloudEnabledForApp"]
+locate = { proxy_method = { interface = "IClientRemoteStorage", method = "IsCloudEnabledForApp" }, reads_args = [1] }
+
+[steamclient."IClientRemoteStorageMap::SetCloudEnabledForApp"]
+locate = { proxy_method = { interface = "IClientRemoteStorage", method = "SetCloudEnabledForApp" }, reads_args = [1, 2] }
+
+[steamclient."IClientRemoteStorageMap::IsCloudEnabledForAccount"]
+locate = { proxy_method = { interface = "IClientRemoteStorage", method = "IsCloudEnabledForAccount" } }
+
+# IPC dispatch: asserts the pipe it serves and reports unknown commands.
+[steamclient."CIPCServer::ProcessMessage"]
+locate = { string_ref = ["hSteamPipe == m_hSteamPipeCurrent", "Unknown IPC command code /+/ %u.  %s"], virtuals = "CIPCServer", reads_args = [1, 2, 3] }
+
+# Apps, depots and storage
+
+[steamclient."CAppInfoCache::GetOrAddAppData"]
+locate = { scope = "CAppInfoCache::GetOrAddAppData" }
+
+[steamclient."CPICSJobRequestProductInfoUpdate::MarkUnknownEntries"]
+locate = { scope = "CPICSJobRequestProductInfoUpdate::MarkUnknownEntries" }
+
+[steamclient."AppInfoLookup"]
+locate = { decoder = "app_info", inputs = ["CAppInfoCache::GetOrAddAppData", "CPICSJobRequestProductInfoUpdate::MarkUnknownEntries"] }
+
+# The loader fills its output buffer through the reserve, config-store read
+# and put-position sequence.
+[steamclient."LoadDepotDecryptionKey"]
+locate = { string_ref = 'Software\Valve\Steam\Depots\%u\DecryptionKey', predicate = "depot_key_calls" }
+
+# The 4-byte element instance of CUtlVector::GrowVector.
+[steamclient."CUtlVector<uint32>::GrowVector"]
+locate = { string_ref = "num > 0", predicate = "grow_vector_u32" }
+
+# CUserRemoteStorage::FileWrite, which Linux names CConfigStore::WriteVdfFile.
+[steamclient."CConfigStore::WriteVdfFile"]
+locate = { impl = { class = "CUserRemoteStorage", interface = "IClientRemoteStorage", method = "FileWrite" } }
+
+[steamclient."CShaderCacheManager::GetShaderCacheDepot"]
+locate = { string_ref = "shadercachedepot" }
+
+# SpawnProcess names its inner scope and reports a failed launch. The GameID
+# arrives on the stack, which the frame-pointer prologue hides from the trace.
+[steamclient."CUser::SpawnProcess"]
+locate = { string_ref = ["SpawnProcessInternal", 'Failed running GameID %s: "%s" (OS Error %u)'], reads_args = [2, 3] }
+
+# SteamUI.dll
+
+[steamui."CSteamUIAppController::GetAppByID"]
+locate = { scope = "CSteamUIAppController::GetAppByID", reads_args = [1, 2] }
+
+# The one CSteamUIAppController virtual that looks apps up by ID.
+[steamui."CSteamUIAppController::RunFrame"]
+locate = { virtuals = "CSteamUIAppController", calls = "CSteamUIAppController::GetAppByID" }
+
+[steamui."CUpdateManager::MarkAppChange"]
+locate = { scope = "CUpdateManager::MarkAppChange", reads_args = [1, 2] }
+
+[steamui."CSteamUIAppController::BuildCompleteAppOverviewChange"]
+locate = { scope = "BuildCompleteAppOverviewChange" }
+
+[steamui."CSteamUIAppController::FillInAppOverview"]
+locate = { scope = "CSteamUIAppController::FillInAppOverview", callee_of = "CSteamUIAppController::BuildCompleteAppOverviewChange", reads_args = [1, 2] }
+
+[steamui."CSteamApp::IsVisibleInGamesList"]
+locate = { scope = "CSteamApp::IsVisibleInGamesList", callee_of = "CSteamUIAppController::FillInAppOverview" }
+
+[steamui."google::protobuf::RepeatedField<uint32>::Add"]
+locate = { all_functions = true, predicate = "repeated_field_add" }
+
+[steamui."CHTMLWindow"]
+locate = { decoder = "html_window" }

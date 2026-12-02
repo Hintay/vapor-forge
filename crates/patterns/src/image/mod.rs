@@ -276,6 +276,30 @@ impl<'a> Image<'a> {
         ))
     }
 
+    /// An x86-64 image of `code` alone, whose functions start at `starts`.
+    #[cfg(test)]
+    pub(crate) fn x86_64_for_tests(code: &'a [u8], address: u64, starts: &[u64]) -> Self {
+        let code = Segment {
+            address,
+            bytes: code,
+            executable: true,
+            writable: false,
+        };
+        let offsets = starts
+            .iter()
+            .map(|&start| (start - address) as usize)
+            .collect::<Vec<_>>();
+        Self::new(
+            Format::Elf,
+            Arch::X86_64,
+            vec![code],
+            code,
+            Functions::Starts(FunctionStarts::from(offsets)),
+            Pointers::Stored,
+            None,
+        )
+    }
+
     fn new(
         format: Format,
         arch: Arch,

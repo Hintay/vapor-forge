@@ -33,6 +33,7 @@ pub mod image;
 pub mod macho;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod msvc_vtable;
+pub mod recipe;
 pub mod semantic;
 #[cfg(feature = "runtime-semantic")]
 pub mod validators;
