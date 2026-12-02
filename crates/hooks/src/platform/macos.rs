@@ -65,7 +65,20 @@ pub(super) fn read_memory(address: usize, out: &mut [u8]) -> usize {
     done
 }
 
-pub(super) fn wait_on(word: &'static AtomicU32, observed: u32) {
+/// End of the readable memory that starts at or contains `address`.
+pub(crate) fn readable_end(address: usize) -> Option<usize> {
+    vapor_forge_memory::current_process_readable_end(address)
+        .ok()
+        .flatten()
+}
+
+/// Whether every query's range is mapped with the asked access.
+pub(crate) fn ranges_match(queries: &[vapor_forge_memory::ProcessRangeQuery]) -> bool {
+    vapor_forge_memory::current_process_ranges_match(queries).unwrap_or(false)
+}
+
+/// Block while `word` still holds `observed`; spurious wakeups are allowed.
+pub(crate) fn wait_on(word: &'static AtomicU32, observed: u32) {
     // SAFETY: the word is aligned and lives for the process.
     unsafe {
         __ulock_wait(
@@ -77,7 +90,8 @@ pub(super) fn wait_on(word: &'static AtomicU32, observed: u32) {
     }
 }
 
-pub(super) fn wake_one(word: &'static AtomicU32) {
+/// Wake one thread blocked in [`wait_on`] for `word`.
+pub(crate) fn wake_one(word: &'static AtomicU32) {
     // SAFETY: waking an address with no waiter is allowed.
     unsafe {
         __ulock_wake(UL_COMPARE_AND_WAIT, word.as_ptr().cast(), 0);
@@ -179,14 +193,14 @@ struct Watched {
 /// directory's own events cover entries appearing, disappearing and being
 /// renamed; each file's events cover writes into it. Which entries changed is
 /// then read by comparing the directory with its last snapshot.
-pub(super) struct DirWatcher {
+pub(crate) struct DirWatcher {
     queue: OwnedFd,
     dirs: HashMap<WatchId, Watched>,
     next: WatchId,
 }
 
 impl DirWatcher {
-    pub(super) fn new() -> std::io::Result<Self> {
+    pub(crate) fn new() -> std::io::Result<Self> {
         // SAFETY: kqueue takes no arguments.
         let queue = unsafe { libc::kqueue() };
         if queue < 0 {
@@ -255,7 +269,7 @@ impl DirWatcher {
         }
     }
 
-    pub(super) fn add(&mut self, dir: &Path) -> std::io::Result<WatchId> {
+    pub(crate) fn add(&mut self, dir: &Path) -> std::io::Result<WatchId> {
         if !dir.is_dir() {
             return Err(std::io::Error::from(std::io::ErrorKind::NotFound));
         }
@@ -277,7 +291,7 @@ impl DirWatcher {
         Ok(id)
     }
 
-    pub(super) fn remove(&mut self, watch: WatchId) {
+    pub(crate) fn remove(&mut self, watch: WatchId) {
         self.dirs.remove(&watch);
     }
 
@@ -312,7 +326,8 @@ impl DirWatcher {
         }
     }
 
-    pub(super) fn wait(&mut self) -> std::io::Result<Vec<DirEvent>> {
+    /// Wait until at least one event is available and return what is queued.
+    pub(crate) fn wait(&mut self) -> std::io::Result<Vec<DirEvent>> {
         loop {
             // Anything already changed since the last call is reported
             // without waiting for another vnode event.
@@ -324,7 +339,8 @@ impl DirWatcher {
         }
     }
 
-    pub(super) fn drain(&mut self) -> std::io::Result<Vec<DirEvent>> {
+    /// Return whatever is queued without blocking.
+    pub(crate) fn drain(&mut self) -> std::io::Result<Vec<DirEvent>> {
         self.collect(false)?;
         let mut events = Vec::new();
         let mut watches = std::mem::take(&mut self.dirs);

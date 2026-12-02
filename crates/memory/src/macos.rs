@@ -4,9 +4,14 @@
 //! loaded image is split at the segment bounds and named with the image path,
 //! so a segment's zero-fill tail is reported as part of its image, the way
 //! callers expect a module's data to be contiguous with it.
+//!
+//! Range and readable-end queries ask the VM map at the address instead of
+//! building the snapshot, and give the answers the snapshot would.
 
 use core::ffi::{c_char, c_void, CStr};
 use std::fmt::Write;
+
+use crate::proc_maps::ProcessRangeQuery;
 
 type KernReturn = i32;
 type MachPort = u32;
@@ -143,55 +148,143 @@ fn push_line(out: &mut String, start: u64, end: u64, protection: i32, offset: u6
 }
 
 fn regions() -> Vec<Region> {
-    // SAFETY: `mach_task_self_` is initialized by libSystem before any image
-    // initializer runs and never changes afterwards.
-    let task = unsafe { mach_task_self_ };
     let mut regions = Vec::new();
     let mut address = 0u64;
     while regions.len() < MAX_REGIONS {
-        let mut size = 0u64;
-        let mut info = VmRegionBasicInfo64::default();
-        let mut count = (core::mem::size_of::<VmRegionBasicInfo64>() / 4) as u32;
-        let mut object = 0;
-        // SAFETY: all out-pointers reference live locals of the expected size.
-        let rc = unsafe {
-            mach_vm_region(
-                task,
-                &mut address,
-                &mut size,
-                VM_REGION_BASIC_INFO_64,
-                (&mut info as *mut VmRegionBasicInfo64).cast(),
-                &mut count,
-                &mut object,
-            )
-        };
-        if rc != KERN_SUCCESS || size == 0 {
+        let Some(region) = region_from(address) else {
             break;
-        }
-        regions.push(Region {
-            start: address,
-            end: address + size,
-            protection: info.protection,
-        });
-        address += size;
+        };
+        address = region.end;
+        regions.push(region);
     }
     regions
 }
 
-/// Segments of every loaded image outside the dyld shared cache, sorted by
-/// address. Shared-cache images belong to the OS and are never hook targets.
-fn image_segments() -> Vec<Segment> {
+/// The VM region containing `address`, or the first one above it.
+fn region_from(address: u64) -> Option<Region> {
+    // SAFETY: `mach_task_self_` is initialized by libSystem before any image
+    // initializer runs and never changes afterwards.
+    let task = unsafe { mach_task_self_ };
+    let mut start = address;
+    let mut size = 0u64;
+    let mut info = VmRegionBasicInfo64::default();
+    let mut count = (core::mem::size_of::<VmRegionBasicInfo64>() / 4) as u32;
+    let mut object = 0;
+    // SAFETY: all out-pointers reference live locals of the expected size.
+    let rc = unsafe {
+        mach_vm_region(
+            task,
+            &mut start,
+            &mut size,
+            VM_REGION_BASIC_INFO_64,
+            (&mut info as *mut VmRegionBasicInfo64).cast(),
+            &mut count,
+            &mut object,
+        )
+    };
+    (rc == KERN_SUCCESS && size != 0).then(|| Region {
+        start,
+        end: start + size,
+        protection: info.protection,
+    })
+}
+
+/// The VM region containing `address`.
+fn region_at(address: u64) -> Option<Region> {
+    region_from(address).filter(|region| region.start <= address)
+}
+
+/// End of the readable memory around `address`, as
+/// [`crate::current_process_readable_end`] reports it.
+pub(crate) fn readable_end(address: usize) -> Option<usize> {
+    let readable = |region: &Region| region.protection & VM_PROT_READ != 0;
+    let mut end = region_at(address as u64).filter(readable)?.end;
+    while let Some(next) = region_from(end).filter(|next| next.start == end && readable(next)) {
+        end = next.end;
+    }
+    Some(end as usize)
+}
+
+/// Whether one snapshot entry holds the whole range with the asked access.
+/// Entries are VM regions split at the segments of loaded images, so a range
+/// must lie within one region and either within one segment or outside all
+/// of them.
+pub(crate) fn range_matches(query: &ProcessRangeQuery) -> bool {
+    if query.len == 0 {
+        return false;
+    }
+    let Some(end) = (query.address as u64).checked_add(query.len as u64) else {
+        return false;
+    };
+    let Some(region) = region_at(query.address as u64).filter(|region| end <= region.end) else {
+        return false;
+    };
+    let has = |bit: i32| region.protection & bit != 0;
+    let access_matches = query
+        .read
+        .is_none_or(|expected| has(VM_PROT_READ) == expected)
+        && query
+            .write
+            .is_none_or(|expected| has(VM_PROT_WRITE) == expected)
+        && query
+            .execute
+            .is_none_or(|expected| has(VM_PROT_EXECUTE) == expected);
+    if !access_matches {
+        return false;
+    }
+    match segment_overlap(query.address as u64, end) {
+        SegmentOverlap::None => !query.file_backed,
+        SegmentOverlap::Within { absolute_path } => !query.file_backed || absolute_path,
+        SegmentOverlap::Across => false,
+    }
+}
+
+/// How the snapshot's image segments meet a range.
+enum SegmentOverlap {
+    None,
+    Within { absolute_path: bool },
+    Across,
+}
+
+fn segment_overlap(start: u64, end: u64) -> SegmentOverlap {
+    for image in loaded_images() {
+        // SAFETY: `header` is the mapped Mach-O header of a loaded image.
+        for segment in unsafe { image_segment_ranges(image.header, image.slide) } {
+            if segment.end <= start || end <= segment.start {
+                continue;
+            }
+            if segment.start <= start && end <= segment.end {
+                // SAFETY: dyld returns a NUL-terminated path owned by the
+                // loader, so its first byte is readable.
+                let first = unsafe { image.name.cast::<u8>().read() };
+                return SegmentOverlap::Within {
+                    absolute_path: first == b'/',
+                };
+            }
+            return SegmentOverlap::Across;
+        }
+    }
+    SegmentOverlap::None
+}
+
+struct LoadedImage {
+    header: *const MachHeader64,
+    slide: isize,
+    name: *const c_char,
+}
+
+/// Loaded images outside the dyld shared cache. Shared-cache images belong
+/// to the OS and are never hook targets.
+fn loaded_images() -> impl Iterator<Item = LoadedImage> {
     let mut cache_len = 0usize;
     // SAFETY: the out-pointer references a live local.
     let cache_start = unsafe { _dyld_get_shared_cache_range(&mut cache_len) } as usize;
-    let in_cache = |address: usize| {
+    let in_cache = move |address: usize| {
         cache_start != 0 && address >= cache_start && address < cache_start + cache_len
     };
-
-    let mut segments = Vec::new();
     // SAFETY: dyld's image list accessors are thread-safe.
     let count = unsafe { _dyld_image_count() };
-    for index in 0..count {
+    (0..count).filter_map(move |index| {
         // SAFETY: `index` is below the image count read above. An image
         // unloaded meanwhile yields null, which is skipped.
         let (header, slide, name) = unsafe {
@@ -201,15 +294,33 @@ fn image_segments() -> Vec<Segment> {
                 _dyld_get_image_name(index),
             )
         };
-        if header.is_null() || name.is_null() || in_cache(header as usize) {
-            continue;
-        }
+        (!header.is_null() && !name.is_null() && !in_cache(header as usize)).then_some(
+            LoadedImage {
+                header,
+                slide,
+                name,
+            },
+        )
+    })
+}
+
+/// Segments of every loaded image outside the dyld shared cache, sorted by
+/// address.
+fn image_segments() -> Vec<Segment> {
+    let mut segments = Vec::new();
+    for image in loaded_images() {
         // SAFETY: dyld returns a NUL-terminated path owned by the loader.
-        let path = unsafe { CStr::from_ptr(name) }
+        let path = unsafe { CStr::from_ptr(image.name) }
             .to_string_lossy()
             .into_owned();
         // SAFETY: `header` is the mapped Mach-O header of a loaded image.
-        unsafe { collect_segments(header, slide, &path, &mut segments) };
+        let ranges = unsafe { image_segment_ranges(image.header, image.slide) };
+        segments.extend(ranges.map(|range| Segment {
+            start: range.start,
+            end: range.end,
+            file_offset: range.file_offset,
+            path: path.clone(),
+        }));
     }
     segments.sort_by_key(|segment| segment.start);
     segments
@@ -256,31 +367,39 @@ unsafe fn load_commands(header: *const MachHeader64) -> impl Iterator<Item = (u3
     })
 }
 
+struct SegmentRange {
+    start: u64,
+    end: u64,
+    file_offset: u64,
+}
+
+/// Mapped segments of a loaded image, skipping empty and inaccessible ones.
+///
 /// # Safety
-/// `header` must point to the mapped header of a loaded image.
-unsafe fn collect_segments(
+/// `header` must point to the mapped header of a loaded image, which must
+/// stay mapped while the iterator is used.
+unsafe fn image_segment_ranges(
     header: *const MachHeader64,
     slide: isize,
-    path: &str,
-    out: &mut Vec<Segment>,
-) {
+) -> impl Iterator<Item = SegmentRange> {
     // SAFETY: caller guarantees a mapped header.
-    for (cmd, command) in unsafe { load_commands(header) } {
+    let commands = unsafe { load_commands(header) };
+    commands.filter_map(move |(cmd, command)| {
         if cmd != LC_SEGMENT_64 {
-            continue;
+            return None;
         }
         // SAFETY: an LC_SEGMENT_64 command holds a `segment_command_64`.
         let segment = unsafe { command.cast::<SegmentCommand64>().read_unaligned() };
-        if segment.vmsize != 0 && segment.initprot != 0 {
-            let start = segment.vmaddr.wrapping_add_signed(slide as i64);
-            out.push(Segment {
-                start,
-                end: start + segment.vmsize,
-                file_offset: segment.fileoff,
-                path: path.to_owned(),
-            });
+        if segment.vmsize == 0 || segment.initprot == 0 {
+            return None;
         }
-    }
+        let start = segment.vmaddr.wrapping_add_signed(slide as i64);
+        Some(SegmentRange {
+            start,
+            end: start + segment.vmsize,
+            file_offset: segment.fileoff,
+        })
+    })
 }
 
 /// The `__TEXT` segment of a loaded image and its function entries.
@@ -385,7 +504,203 @@ unsafe fn image_text(
 
 #[cfg(test)]
 mod tests {
-    use crate::proc_maps::parse_proc_maps_entry;
+    use crate::proc_maps::{
+        parse_proc_maps_entry, ranges_match_in_text, readable_end_in_text, ProcessRangeQuery,
+    };
+
+    /// Four fresh pages: no access, read-write, read-only, no access.
+    struct GuardedPages(usize);
+
+    impl GuardedPages {
+        fn new() -> Self {
+            let page = page_size();
+            // SAFETY: a fresh anonymous mapping, unmapped in Drop.
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4 * page,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(base, libc::MAP_FAILED);
+            let base = base as usize;
+            // SAFETY: both pages belong to the mapping above.
+            unsafe {
+                assert_eq!(
+                    libc::mprotect(
+                        (base + page) as *mut _,
+                        page,
+                        libc::PROT_READ | libc::PROT_WRITE
+                    ),
+                    0
+                );
+                assert_eq!(
+                    libc::mprotect((base + 2 * page) as *mut _, page, libc::PROT_READ),
+                    0
+                );
+            }
+            Self(base)
+        }
+
+        fn page(&self, index: usize) -> usize {
+            self.0 + index * page_size()
+        }
+    }
+
+    impl Drop for GuardedPages {
+        fn drop(&mut self) {
+            // SAFETY: unmaps exactly the mapping made in `new`.
+            unsafe { libc::munmap(self.0 as *mut _, 4 * page_size()) };
+        }
+    }
+
+    fn page_size() -> usize {
+        // SAFETY: sysconf has no preconditions.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+    }
+
+    fn query(address: usize, len: usize) -> ProcessRangeQuery {
+        ProcessRangeQuery {
+            address,
+            len,
+            read: None,
+            write: None,
+            execute: None,
+            file_backed: false,
+        }
+    }
+
+    /// Every access combination of a query over `[address, address + len)`.
+    fn queries(address: usize, len: usize) -> Vec<ProcessRangeQuery> {
+        let choices = [None, Some(false), Some(true)];
+        let mut out = Vec::new();
+        for read in choices {
+            for write in choices {
+                for execute in choices {
+                    for file_backed in [false, true] {
+                        out.push(ProcessRangeQuery {
+                            read,
+                            write,
+                            execute,
+                            file_backed,
+                            ..query(address, len)
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn direct_queries_read_fresh_pages() {
+        let pages = GuardedPages::new();
+        let page = page_size();
+        assert_eq!(super::readable_end(pages.page(0)), None);
+        assert_eq!(super::readable_end(pages.page(1) + 8), Some(pages.page(3)));
+        assert_eq!(super::readable_end(pages.page(2)), Some(pages.page(3)));
+        assert_eq!(super::readable_end(pages.page(3)), None);
+
+        let writable = ProcessRangeQuery {
+            read: Some(true),
+            write: Some(true),
+            execute: Some(false),
+            ..query(pages.page(1), page)
+        };
+        assert!(super::range_matches(&writable));
+        assert!(!super::range_matches(&ProcessRangeQuery {
+            file_backed: true,
+            ..writable
+        }));
+        assert!(!super::range_matches(&ProcessRangeQuery {
+            write: Some(false),
+            ..writable
+        }));
+        assert!(!super::range_matches(&query(pages.page(1), page + 1)));
+        assert!(!super::range_matches(&query(pages.page(1), 0)));
+        assert!(!super::range_matches(&ProcessRangeQuery {
+            read: Some(true),
+            ..query(pages.page(0), 1)
+        }));
+        assert!(super::range_matches(&ProcessRangeQuery {
+            read: Some(false),
+            write: Some(false),
+            ..query(pages.page(0), 1)
+        }));
+    }
+
+    #[test]
+    fn direct_queries_read_stack_and_heap() {
+        let local = [0u8; 16];
+        let heap = Box::new([0u8; 64]);
+        for address in [local.as_ptr() as usize, heap.as_ptr() as usize] {
+            assert!(super::readable_end(address).is_some_and(|end| end > address));
+            assert!(super::range_matches(&ProcessRangeQuery {
+                read: Some(true),
+                write: Some(true),
+                execute: Some(false),
+                ..query(address, 16)
+            }));
+        }
+    }
+
+    #[test]
+    fn direct_queries_agree_with_the_snapshot() {
+        static ZERO: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static TABLE: [usize; 4] = [1, 2, 3, 4];
+        let pages = GuardedPages::new();
+        let code = direct_queries_agree_with_the_snapshot as fn() as usize;
+        let data = &ZERO as *const _ as usize;
+        let constant = TABLE.as_ptr() as usize;
+        let maps = super::self_maps();
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.to_str().unwrap();
+        // Ranges across the bounds of this executable's segments.
+        let bounds = maps
+            .lines()
+            .filter_map(parse_proc_maps_entry)
+            .filter(|entry| entry.path == exe)
+            .map(|entry| entry.range.end.0)
+            .collect::<Vec<_>>();
+        assert!(!bounds.is_empty(), "{maps}");
+        assert!(super::range_matches(&ProcessRangeQuery {
+            read: Some(true),
+            write: Some(false),
+            execute: Some(true),
+            file_backed: true,
+            ..query(code, 1)
+        }));
+
+        let mut addresses = vec![
+            code,
+            data,
+            constant,
+            pages.page(0),
+            pages.page(1),
+            pages.page(2) - 8,
+            pages.page(3),
+        ];
+        addresses.extend(bounds.iter().map(|end| end - 8));
+        for address in addresses {
+            assert_eq!(
+                super::readable_end(address),
+                readable_end_in_text(&maps, address),
+                "{address:#x}\n{maps}"
+            );
+            for len in [1, 8, 16, page_size()] {
+                for query in queries(address, len) {
+                    assert_eq!(
+                        super::range_matches(&query),
+                        ranges_match_in_text(&maps, &[query]),
+                        "{query:?}\n{maps}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn snapshot_names_this_executable_and_its_data() {

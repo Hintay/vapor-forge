@@ -94,8 +94,6 @@ pub fn current_process_range_has_permissions(
     }))
 }
 
-/// End of the readable memory around `address`: the end of the readable
-/// mapping that contains it, extended over adjacent readable mappings.
 /// Every mapping of this process, anonymous ones included.
 pub fn read_self_maps_entries() -> Result<Vec<ProcMapsEntry>> {
     Ok(read_self_maps()?
@@ -104,11 +102,22 @@ pub fn read_self_maps_entries() -> Result<Vec<ProcMapsEntry>> {
         .collect())
 }
 
+/// End of the readable memory around `address`: the end of the readable
+/// mapping that contains it, extended over adjacent readable mappings.
+#[cfg(target_os = "macos")]
+pub fn current_process_readable_end(address: usize) -> Result<Option<usize>> {
+    Ok(crate::macos::readable_end(address))
+}
+
+/// End of the readable memory around `address`: the end of the readable
+/// mapping that contains it, extended over adjacent readable mappings.
+#[cfg(not(target_os = "macos"))]
 pub fn current_process_readable_end(address: usize) -> Result<Option<usize>> {
     let maps = read_self_maps()?;
     Ok(readable_end_in_text(&maps, address))
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn readable_end_in_text(maps: &str, address: usize) -> Option<usize> {
     let mut end: Option<usize> = None;
     for entry in maps.lines().filter_map(parse_proc_maps_entry) {
@@ -140,14 +149,27 @@ pub fn current_process_range_is_readonly_data(address: usize, len: usize) -> Res
     }))
 }
 
-/// Validate several mappings against one `/proc/self/maps` snapshot.
+/// Whether every query's range lies in one mapping with the asked access.
+#[cfg(target_os = "macos")]
+pub fn current_process_ranges_match(queries: &[ProcessRangeQuery]) -> Result<bool> {
+    Ok(queries.iter().all(crate::macos::range_matches))
+}
+
+/// Whether every query's range lies in one mapping with the asked access,
+/// checked against one `/proc/self/maps` snapshot.
+#[cfg(not(target_os = "macos"))]
 pub fn current_process_ranges_match(queries: &[ProcessRangeQuery]) -> Result<bool> {
     let maps = read_self_maps()?;
+    Ok(ranges_match_in_text(&maps, queries))
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) fn ranges_match_in_text(maps: &str, queries: &[ProcessRangeQuery]) -> bool {
     let entries = maps
         .lines()
         .filter_map(parse_proc_maps_entry)
         .collect::<Vec<_>>();
-    Ok(queries.iter().all(|query| {
+    queries.iter().all(|query| {
         entries.iter().any(|entry| {
             range_is_contained_in_entry(entry, query.address, query.len)
                 && query.read.is_none_or(|expected| {
@@ -161,7 +183,7 @@ pub fn current_process_ranges_match(queries: &[ProcessRangeQuery]) -> Result<boo
                 })
                 && (!query.file_backed || entry.path.starts_with('/'))
         })
-    }))
+    })
 }
 
 pub fn summarize_proc_self_maps_targets(

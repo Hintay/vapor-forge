@@ -359,7 +359,7 @@ fn prepare_download_handler(layout: &HttpLayout, handler: usize) -> Option<Downl
     let vtable_len = layout.download_body_vtable.checked_add(pointer_size)?;
     let body_slot = vtable.checked_add(layout.download_body_vtable)?;
     let body_address: usize = crate::platform::read_value(body_slot)?;
-    let valid = ranges_match(&[
+    let valid = crate::platform::ranges_match(&[
         vapor_forge_memory::ProcessRangeQuery {
             address: handler,
             len: pointer_size,
@@ -575,7 +575,7 @@ unsafe fn unset_response_status(
         );
         return None;
     }
-    ranges_match(&[
+    crate::platform::ranges_match(&[
         vapor_forge_memory::ProcessRangeQuery {
             address: base.checked_add(layout.job_complete)?,
             len: layout.job_success - layout.job_complete + 1,
@@ -613,27 +613,6 @@ unsafe fn complete_job(job: *mut c_void, layout: &HttpLayout, status: *mut i32, 
             .add(layout.job_success)
             .write(u8::from(success));
         job.cast::<u8>().add(layout.job_complete).write(1);
-    }
-}
-
-/// Every query's range is mapped with the asked access.
-fn ranges_match(queries: &[vapor_forge_memory::ProcessRangeQuery]) -> bool {
-    #[cfg(not(windows))]
-    {
-        vapor_forge_memory::current_process_ranges_match(queries).unwrap_or(false)
-    }
-    #[cfg(windows)]
-    {
-        queries.iter().all(|query| {
-            crate::platform::range_access(query.address, query.len).is_some_and(|access| {
-                query.read.is_none_or(|expected| access.read == expected)
-                    && query.write.is_none_or(|expected| access.write == expected)
-                    && query
-                        .execute
-                        .is_none_or(|expected| access.execute == expected)
-                    && (!query.file_backed || access.file_backed)
-            })
-        })
     }
 }
 

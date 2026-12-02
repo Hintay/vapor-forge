@@ -60,10 +60,20 @@ fn query(address: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BA
     (written != 0).then(|| unsafe { info.assume_init() })
 }
 
+/// What a committed mapping allows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RangeAccess {
+    read: bool,
+    write: bool,
+    execute: bool,
+    /// Backed by a loaded image or a mapped file.
+    file_backed: bool,
+}
+
 /// Access of a committed, accessible region; `None` otherwise.
 fn region_access(
     info: &windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION,
-) -> Option<super::RangeAccess> {
+) -> Option<RangeAccess> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, PAGE_GUARD, PAGE_NOACCESS,
     };
@@ -71,7 +81,7 @@ fn region_access(
         return None;
     }
     let protect = info.Protect & 0xff;
-    Some(super::RangeAccess {
+    Some(RangeAccess {
         read: matches!(protect, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80),
         write: matches!(protect, 0x04 | 0x08 | 0x40 | 0x80),
         execute: matches!(protect, 0x10 | 0x20 | 0x40 | 0x80),
@@ -79,10 +89,12 @@ fn region_access(
     })
 }
 
-pub(super) fn range_access(address: usize, len: usize) -> Option<super::RangeAccess> {
+/// The access of `[address, address + len)`, or `None` when part of it is
+/// not committed or its parts differ.
+fn range_access(address: usize, len: usize) -> Option<RangeAccess> {
     let end = address.checked_add(len.max(1))?;
     let mut cursor = address;
-    let mut access: Option<super::RangeAccess> = None;
+    let mut access: Option<RangeAccess> = None;
     while cursor < end {
         let info = query(cursor)?;
         let region = region_access(&info)?;
@@ -95,7 +107,22 @@ pub(super) fn range_access(address: usize, len: usize) -> Option<super::RangeAcc
     access
 }
 
-pub(super) fn readable_end(address: usize) -> Option<usize> {
+/// Whether every query's range is mapped with the asked access.
+pub(crate) fn ranges_match(queries: &[vapor_forge_memory::ProcessRangeQuery]) -> bool {
+    queries.iter().all(|query| {
+        range_access(query.address, query.len).is_some_and(|access| {
+            query.read.is_none_or(|expected| access.read == expected)
+                && query.write.is_none_or(|expected| access.write == expected)
+                && query
+                    .execute
+                    .is_none_or(|expected| access.execute == expected)
+                && (!query.file_backed || access.file_backed)
+        })
+    })
+}
+
+/// End of the readable memory that starts at or contains `address`.
+pub(crate) fn readable_end(address: usize) -> Option<usize> {
     let mut end = address;
     while let Some(info) = query(end) {
         if !region_access(&info).is_some_and(|access| access.read) {
@@ -106,7 +133,8 @@ pub(super) fn readable_end(address: usize) -> Option<usize> {
     (end > address).then_some(end)
 }
 
-pub(super) fn wait_on(word: &'static AtomicU32, observed: u32) {
+/// Block while `word` still holds `observed`; spurious wakeups are allowed.
+pub(crate) fn wait_on(word: &'static AtomicU32, observed: u32) {
     // SAFETY: both pointers are valid for 4 bytes for the duration of the call.
     unsafe {
         WaitOnAddress(
@@ -118,7 +146,8 @@ pub(super) fn wait_on(word: &'static AtomicU32, observed: u32) {
     }
 }
 
-pub(super) fn wake_one(word: &'static AtomicU32) {
+/// Wake one thread blocked in [`wait_on`] for `word`.
+pub(crate) fn wake_one(word: &'static AtomicU32) {
     // SAFETY: waking an address with no waiter is allowed.
     unsafe { WakeByAddressSingle(word.as_ptr().cast::<c_void>()) };
 }
@@ -170,7 +199,7 @@ pub(super) fn symbol(module: *mut c_void, name: &CStr) -> *mut c_void {
 /// signals the worker's stop event. [`DirWatcher::add`] returns only after
 /// the first read is armed, so changes made right after it returns are never
 /// missed.
-pub(super) struct DirWatcher {
+pub(crate) struct DirWatcher {
     sender: std::sync::mpsc::Sender<super::DirEvent>,
     receiver: std::sync::mpsc::Receiver<super::DirEvent>,
     watches: std::collections::HashMap<super::WatchId, DirWatch>,
@@ -225,7 +254,7 @@ const NOTIFY_FILTER: u32 = windows_sys::Win32::Storage::FileSystem::FILE_NOTIFY_
     | windows_sys::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE_SIZE;
 
 impl DirWatcher {
-    pub(super) fn new() -> std::io::Result<Self> {
+    pub(crate) fn new() -> std::io::Result<Self> {
         let (sender, receiver) = std::sync::mpsc::channel();
         Ok(Self {
             sender,
@@ -236,7 +265,7 @@ impl DirWatcher {
         })
     }
 
-    pub(super) fn add(&mut self, dir: &Path) -> std::io::Result<super::WatchId> {
+    pub(crate) fn add(&mut self, dir: &Path) -> std::io::Result<super::WatchId> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::Storage::FileSystem::{
@@ -287,7 +316,7 @@ impl DirWatcher {
         Ok(id)
     }
 
-    pub(super) fn remove(&mut self, watch: super::WatchId) {
+    pub(crate) fn remove(&mut self, watch: super::WatchId) {
         use windows_sys::Win32::System::Threading::SetEvent;
         let Some(entry) = self.watches.remove(&watch) else {
             return;
@@ -298,7 +327,8 @@ impl DirWatcher {
         unsafe { SetEvent(entry.stop.0) };
     }
 
-    pub(super) fn wait(&mut self) -> std::io::Result<Vec<super::DirEvent>> {
+    /// Wait until at least one event is available and return what is queued.
+    pub(crate) fn wait(&mut self) -> std::io::Result<Vec<super::DirEvent>> {
         let first = self
             .receiver
             .recv()
@@ -308,7 +338,8 @@ impl DirWatcher {
         Ok(events)
     }
 
-    pub(super) fn drain(&mut self) -> std::io::Result<Vec<super::DirEvent>> {
+    /// Return whatever is queued without blocking.
+    pub(crate) fn drain(&mut self) -> std::io::Result<Vec<super::DirEvent>> {
         Ok(self.receiver.try_iter().collect())
     }
 }

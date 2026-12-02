@@ -436,11 +436,6 @@ impl AppInfoCache {
         if nodes.is_null() || tree.stride == 0 {
             return None;
         }
-        #[cfg(not(windows))]
-        let readable_end = vapor_forge_memory::current_process_readable_end(nodes as usize)
-            .ok()
-            .flatten()?;
-        #[cfg(windows)]
         let readable_end = crate::platform::readable_end(nodes as usize)?;
         let cache = Self {
             base,

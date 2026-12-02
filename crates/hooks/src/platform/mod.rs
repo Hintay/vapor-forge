@@ -1,6 +1,7 @@
 //! Operating-system services the hooks need, behind one interface per
-//! platform: reading this process's memory without faulting, waiting on a
-//! 32-bit word, finding an already-loaded library, and watching directories.
+//! platform: reading this process's memory without faulting, asking how its
+//! memory is mapped, waiting on a 32-bit word, finding an already-loaded
+//! library, and watching directories.
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -16,8 +17,9 @@ mod windows;
 use self::windows as imp;
 
 use std::ffi::{c_void, CStr, OsString};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU32;
+use std::path::PathBuf;
+
+pub(crate) use imp::{ranges_match, readable_end, wait_on, wake_one, DirWatcher};
 
 /// Copy memory of this process at `address` into `out`, returning how many
 /// leading bytes were readable. An unmapped or protected range is reported
@@ -60,40 +62,6 @@ pub(crate) fn user_id() -> u32 {
     unsafe { libc::getuid() }
 }
 
-/// Block while `word` still holds `observed`; spurious wakeups are allowed.
-pub(crate) fn wait_on(word: &'static AtomicU32, observed: u32) {
-    imp::wait_on(word, observed);
-}
-
-/// Wake one thread blocked in [`wait_on`] for `word`.
-pub(crate) fn wake_one(word: &'static AtomicU32) {
-    imp::wake_one(word);
-}
-
-/// What a committed mapping allows.
-#[cfg(windows)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RangeAccess {
-    pub(crate) read: bool,
-    pub(crate) write: bool,
-    pub(crate) execute: bool,
-    /// Backed by a loaded image or a mapped file.
-    pub(crate) file_backed: bool,
-}
-
-/// The access of `[address, address + len)`, or `None` when part of it is
-/// not committed or its parts differ.
-#[cfg(windows)]
-pub(crate) fn range_access(address: usize, len: usize) -> Option<RangeAccess> {
-    imp::range_access(address, len)
-}
-
-/// End of the readable memory that starts at or contains `address`.
-#[cfg(windows)]
-pub(crate) fn readable_end(address: usize) -> Option<usize> {
-    imp::readable_end(address)
-}
-
 /// An identifier for the calling thread, stable for its lifetime.
 pub(crate) fn current_thread() -> usize {
     #[cfg(unix)]
@@ -120,9 +88,9 @@ pub(crate) fn own_library_dir() -> Option<PathBuf> {
         }
         // SAFETY: successful dladdr returned a non-null loader-owned C string.
         let path = unsafe { CStr::from_ptr(info.dli_fname) };
-        Path::new(path.to_str().ok()?)
+        std::path::Path::new(path.to_str().ok()?)
             .parent()
-            .map(Path::to_path_buf)
+            .map(std::path::Path::to_path_buf)
     }
     #[cfg(windows)]
     {
@@ -209,34 +177,6 @@ pub(crate) enum DirEvent {
     Overflow,
 }
 
-/// Watches directories for entries that are written, created, renamed or
-/// removed.
-pub(crate) struct DirWatcher(imp::DirWatcher);
-
-impl DirWatcher {
-    pub(crate) fn new() -> std::io::Result<Self> {
-        imp::DirWatcher::new().map(Self)
-    }
-
-    pub(crate) fn add(&mut self, dir: &Path) -> std::io::Result<WatchId> {
-        self.0.add(dir)
-    }
-
-    pub(crate) fn remove(&mut self, watch: WatchId) {
-        self.0.remove(watch);
-    }
-
-    /// Wait until at least one event is available and return what is queued.
-    pub(crate) fn wait(&mut self) -> std::io::Result<Vec<DirEvent>> {
-        self.0.wait()
-    }
-
-    /// Return whatever is queued without blocking.
-    pub(crate) fn drain(&mut self) -> std::io::Result<Vec<DirEvent>> {
-        self.0.drain()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -301,6 +241,121 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Four fresh pages: no access, read-write, read-only, no access.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    struct GuardedPages(usize, usize);
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl GuardedPages {
+        fn new() -> Self {
+            // SAFETY: sysconf has no preconditions.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            // SAFETY: a fresh anonymous mapping, unmapped in Drop.
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4 * page,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(base, libc::MAP_FAILED);
+            let base = base as usize;
+            // SAFETY: both pages belong to the mapping above.
+            unsafe {
+                let rw = libc::PROT_READ | libc::PROT_WRITE;
+                assert_eq!(libc::mprotect((base + page) as *mut _, page, rw), 0);
+                assert_eq!(
+                    libc::mprotect((base + 2 * page) as *mut _, page, libc::PROT_READ),
+                    0
+                );
+            }
+            Self(base, page)
+        }
+
+        fn page(&self, index: usize) -> usize {
+            self.0 + index * self.1
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for GuardedPages {
+        fn drop(&mut self) {
+            // SAFETY: unmaps exactly the mapping made in `new`.
+            unsafe { libc::munmap(self.0 as *mut _, 4 * self.1) };
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn query(address: usize, len: usize) -> vapor_forge_memory::ProcessRangeQuery {
+        vapor_forge_memory::ProcessRangeQuery {
+            address,
+            len,
+            read: None,
+            write: None,
+            execute: None,
+            file_backed: false,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn readable_end_stops_at_an_inaccessible_page() {
+        let pages = GuardedPages::new();
+        assert_eq!(super::readable_end(pages.page(0)), None);
+        assert_eq!(super::readable_end(pages.page(1) + 8), Some(pages.page(3)));
+        assert_eq!(super::readable_end(pages.page(2)), Some(pages.page(3)));
+        assert_eq!(super::readable_end(pages.page(3)), None);
+
+        let local = [0u8; 16];
+        let heap = Box::new([0u8; 64]);
+        for address in [local.as_ptr() as usize, heap.as_ptr() as usize] {
+            assert!(super::readable_end(address).is_some_and(|end| end > address));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn ranges_match_checks_access_and_bounds() {
+        use vapor_forge_memory::ProcessRangeQuery;
+
+        let pages = GuardedPages::new();
+        let writable = ProcessRangeQuery {
+            read: Some(true),
+            write: Some(true),
+            execute: Some(false),
+            ..query(pages.page(1), pages.1)
+        };
+        let read_only = ProcessRangeQuery {
+            write: Some(false),
+            ..query(pages.page(2), 8)
+        };
+        assert!(super::ranges_match(&[writable, read_only]));
+        assert!(!super::ranges_match(&[ProcessRangeQuery {
+            file_backed: true,
+            ..writable
+        }]));
+        assert!(!super::ranges_match(&[ProcessRangeQuery {
+            write: Some(false),
+            ..writable
+        }]));
+        // One range across two mappings with different access.
+        assert!(!super::ranges_match(&[query(pages.page(1), pages.1 + 1)]));
+        assert!(!super::ranges_match(&[ProcessRangeQuery {
+            read: Some(true),
+            ..query(pages.page(3), 1)
+        }]));
+
+        let heap = Box::new([0u8; 64]);
+        assert!(super::ranges_match(&[ProcessRangeQuery {
+            read: Some(true),
+            write: Some(true),
+            ..query(heap.as_ptr() as usize, heap.len())
+        }]));
     }
 
     #[test]
