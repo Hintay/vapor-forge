@@ -418,12 +418,12 @@ jobs:
             "macos-arm64:Contents/Resources/libvapor_forge.dylib:${app}/Contents/Resources/libvapor_forge.dylib" \
             "windows-x86_64:version.dll:unpack-windows/${ARTIFACT}-windows-x64/version.dll"
           key="${RUNNER_TEMP}/release-signing.pem"
+          trap 'rm -f "$key"' EXIT
           (umask 077 && printf '%s\n' "$SIGNING_KEY" >"$key")
           public="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | xxd -p -c 64)"
           test "$public" = "$(tr -d '[:space:]' <res/release-signing.pub)"
           openssl pkeyutl -sign -rawin -inkey "$key" \
             -in updater/vapor-forge-manifest.toml -out updater/vapor-forge-manifest.toml.sig
-          rm -f "$key"
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
