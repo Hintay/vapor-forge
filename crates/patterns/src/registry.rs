@@ -355,7 +355,7 @@ impl PatternRegistry {
     pub fn get(&self, name: &str) -> Option<PatternLookup<'_>> {
         if let Some(rt) = self.patterns.get(name) {
             let selected = select_variants(rt, self.family, |entry| entry.family);
-            return Some(PatternLookup {
+            return (!selected.is_empty()).then(|| PatternLookup {
                 variants: selected
                     .into_iter()
                     .map(PatternVariantLookup::Runtime)
@@ -1072,6 +1072,11 @@ fn finish_section(
             "line {start_line}: {name:?} is located by a recipe and has no variants"
         ));
     }
+    if is_variant && !primaries.contains_key(&key) {
+        return Err(format!(
+            "line {start_line}: variant of {name:?} comes before its pattern section"
+        ));
+    }
     let inherited = is_variant.then(|| primaries.get(&key)).flatten();
     let entry = RuntimePatternEntry {
         pattern,
@@ -1526,6 +1531,14 @@ locate = { decoder = "layout", inputs = [] }
             (
                 "[steamclient.\"A\"]\nlocate = { scope = \"A\" }\n\n[steamclient.\"A\"]\npattern = \"AA\"\n",
                 "duplicate primary",
+            ),
+            (
+                "[[steamclient.\"A\".variants]]\npattern = \"AA\"\nfamily = \"ordinary\"\n",
+                "comes before its pattern section",
+            ),
+            (
+                "[[steamclient.\"A\".variants]]\npattern = \"AA\"\n\n[steamclient.\"A\"]\nlocate = { scope = \"A\" }\n",
+                "comes before its pattern section",
             ),
             (
                 "[steamclient.\"A\"]\nlocate = { scope = 1 }\n",
