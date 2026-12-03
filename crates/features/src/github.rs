@@ -5,6 +5,8 @@ use std::time::Duration;
 const API: &str = "https://api.github.com";
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(3000);
 const TOTAL_TIMEOUT: Duration = Duration::from_millis(8000);
+/// A release file is several megabytes, so its download gets its own budget.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// A comparison lists the changed files with their patches, so it can run to a
 /// few megabytes when the head is far ahead.
 const MAX_COMPARE_BYTES: u64 = 16 * 1024 * 1024;
@@ -16,10 +18,14 @@ pub(crate) const REPO: &str = "vapor-forge";
 
 /// HTTPS-only agent with short timeouts.
 pub(crate) fn agent() -> ureq::Agent {
+    agent_with(TOTAL_TIMEOUT)
+}
+
+fn agent_with(total: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(true)
         .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_global(Some(TOTAL_TIMEOUT))
+        .timeout_global(Some(total))
         .build()
         .new_agent()
 }
@@ -35,7 +41,7 @@ pub(crate) enum Ancestry {
 }
 
 /// The latest published release, excluding drafts and prereleases.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize)]
 pub(crate) struct Release {
     pub tag_name: String,
     pub html_url: String,
@@ -72,16 +78,22 @@ pub(crate) fn latest_release(owner: &str, repo: &str) -> Result<Option<Release>,
 
 /// Download a file of at most `limit` bytes.
 pub(crate) fn download(url: &str, limit: u64) -> Result<Vec<u8>, String> {
-    agent()
+    // The reader's limit rejects a body that ends exactly at it, so it is set
+    // one byte higher and the length checked here.
+    let data = agent_with(DOWNLOAD_TIMEOUT)
         .get(url)
         .header("User-Agent", "vapor-forge")
         .call()
         .map_err(|error| error.to_string())?
         .body_mut()
         .with_config()
-        .limit(limit)
+        .limit(limit.saturating_add(1))
         .read_to_vec()
-        .map_err(|error| format!("read failed: {error}"))
+        .map_err(|error| format!("read failed: {error}"))?;
+    if data.len() as u64 > limit {
+        return Err(format!("larger than {limit} bytes"));
+    }
+    Ok(data)
 }
 
 /// The release tagged `tag`, or `None` when there is none.

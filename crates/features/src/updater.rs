@@ -3,8 +3,10 @@
 //! A release publishes every installed file as its own asset next to
 //! `vapor-forge-manifest.toml`, which lists each file's install path, size and
 //! SHA-256, and an Ed25519 signature over that manifest. The manifest is taken
-//! only when the signature verifies against the key compiled into this build
-//! and it names the release being installed. Files are downloaded beside their
+//! only when the signature verifies against the key compiled into this build,
+//! it names the release being installed, and its signed commit is ahead of the
+//! commit this build was made from, so an older release cannot be passed off
+//! under a newer tag. Files are downloaded beside their
 //! targets and checked before anything is replaced; the running process keeps
 //! its mapping, so the update takes effect when Steam next starts.
 
@@ -12,7 +14,9 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::github;
+use vapor_forge_patterns::registry::EMBEDDED_COMMIT;
+
+use crate::github::{self, Ancestry};
 
 /// The install layout this build can update in place. A release with another
 /// layout needs the installer.
@@ -22,6 +26,8 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 1024;
 const STAGED_SUFFIX: &str = ".vf-new";
 const REPLACED_SUFFIX: &str = ".vf-old";
+/// The per-architecture library directories of a Linux installation.
+const LINUX_ARCHES: [&str; 3] = ["i686", "x86_64", "aarch64"];
 const PUBLIC_KEY_HEX: &str = include_str!("../../../res/release-signing.pub");
 
 /// The manifest key for the files this build installs.
@@ -38,6 +44,7 @@ const PLATFORM: &str = "windows-x86_64";
 struct Manifest {
     format: u32,
     version: String,
+    commit: String,
     layout: u32,
     #[serde(default)]
     files: Vec<ManifestFile>,
@@ -86,7 +93,20 @@ impl Drop for Staged {
 /// Download and check release `tag` for the installation whose library lives
 /// in `library_dir`.
 pub fn prepare(tag: &str, library_dir: &Path) -> Result<Prepared, String> {
-    prepare_with(tag, library_dir, &public_key()?, download)
+    if !plain_tag(tag) {
+        return Err(format!("release tag {tag:?} is not a plain name"));
+    }
+    let base = EMBEDDED_COMMIT.ok_or_else(|| "this build's commit is unknown".to_owned())?;
+    prepare_with(
+        tag,
+        library_dir,
+        &public_key()?,
+        |asset, limit| download(tag, asset, limit),
+        |commit| {
+            github::compare(github::OWNER, github::REPO, base, commit)
+                .map(|ancestry| ancestry == Ancestry::Ahead)
+        },
+    )
 }
 
 /// Replace the installed files with the staged ones.
@@ -104,7 +124,24 @@ pub fn apply(mut staged: Staged) -> Result<(), String> {
 
 /// Remove files a previous update left behind.
 pub fn clean_leftovers(library_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(library_dir) else {
+    clean_directory(library_dir);
+    // A Linux update also stages files in the other architecture's directory.
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let Some(root) = install_root(library_dir) else {
+        return;
+    };
+    for arch in LINUX_ARCHES {
+        let directory = root.join(arch);
+        if directory != library_dir {
+            clean_directory(&directory);
+        }
+    }
+}
+
+fn clean_directory(directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
         return;
     };
     for entry in entries.flatten() {
@@ -121,6 +158,7 @@ fn prepare_with(
     library_dir: &Path,
     key: &[u8; 32],
     fetch: impl Fn(&str, u64) -> Result<Vec<u8>, String>,
+    is_newer: impl FnOnce(&str) -> Result<bool, String>,
 ) -> Result<Prepared, String> {
     let manifest = fetch(MANIFEST, MAX_MANIFEST_BYTES)?;
     let signature = fetch(&format!("{MANIFEST}.sig"), MAX_SIGNATURE_BYTES)?;
@@ -138,6 +176,20 @@ fn prepare_with(
         return Err(format!(
             "the manifest is for {}, not {tag}",
             manifest.version
+        ));
+    }
+    if !(manifest.commit.len() == 40
+        && manifest.commit.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return Err(format!(
+            "the manifest commit {:?} is malformed",
+            manifest.commit
+        ));
+    }
+    if !is_newer(&manifest.commit)? {
+        return Err(format!(
+            "{tag} was built from {}, which is not ahead of this build",
+            manifest.commit
         ));
     }
     if manifest.layout != LAYOUT {
@@ -209,12 +261,20 @@ fn parse_key(text: &str) -> Option<[u8; 32]> {
     Some(key)
 }
 
-fn download(asset: &str, limit: u64) -> Result<Vec<u8>, String> {
+/// A tag that can stand in a URL path segment as it is.
+fn plain_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.starts_with('.')
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
+}
+
+fn download(tag: &str, asset: &str, limit: u64) -> Result<Vec<u8>, String> {
     let url = format!(
-        "https://github.com/{}/{}/releases/download/{}",
+        "https://github.com/{}/{}/releases/download/{tag}/{asset}",
         github::OWNER,
         github::REPO,
-        asset
     );
     github::download(&url, limit).map_err(|error| format!("{asset}: {error}"))
 }
@@ -231,9 +291,10 @@ fn install_root(library_dir: &Path) -> Option<PathBuf> {
             .then(|| contents.parent().map(Path::to_path_buf))
             .flatten();
     }
-    // vapor-forge/{i686,x86_64}
+    // vapor-forge/{i686,x86_64,aarch64}
     let arch = library_dir.file_name()?.to_str()?;
-    matches!(arch, "i686" | "x86_64" | "aarch64")
+    LINUX_ARCHES
+        .contains(&arch)
         .then(|| library_dir.parent().map(Path::to_path_buf))
         .flatten()
 }
@@ -335,18 +396,38 @@ mod tests {
         }
 
         fn prepare(&self, tag: &str, library_dir: &Path) -> Result<Prepared, String> {
-            prepare_with(tag, library_dir, &self.key, |asset, limit| {
-                let data = self.assets.get(asset).ok_or(format!("{asset}: 404"))?;
-                (data.len() as u64 <= limit)
-                    .then(|| data.clone())
-                    .ok_or(format!("{asset}: too large"))
-            })
+            self.prepare_from(tag, library_dir, true)
+        }
+
+        fn prepare_from(
+            &self,
+            tag: &str,
+            library_dir: &Path,
+            newer: bool,
+        ) -> Result<Prepared, String> {
+            prepare_with(
+                tag,
+                library_dir,
+                &self.key,
+                |asset, limit| {
+                    let data = self.assets.get(asset).ok_or(format!("{asset}: 404"))?;
+                    (data.len() as u64 <= limit)
+                        .then(|| data.clone())
+                        .ok_or(format!("{asset}: too large"))
+                },
+                |commit| {
+                    assert_eq!(commit, COMMIT);
+                    Ok(newer)
+                },
+            )
         }
     }
 
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
     fn manifest(version: &str, layout: u32, path: &str, data: &[u8]) -> String {
         format!(
-            "format = 1\nversion = \"{version}\"\ncommit = \"c\"\nlayout = {layout}\n\n\
+            "format = 1\nversion = \"{version}\"\ncommit = \"{COMMIT}\"\nlayout = {layout}\n\n\
              [[files]]\nplatform = \"{PLATFORM}\"\npath = \"{path}\"\nasset = \"a\"\n\
              size = {}\nsha256 = \"{}\"\n",
             data.len(),
@@ -429,6 +510,22 @@ mod tests {
         let release = Release::new(&manifest("v1", LAYOUT, &path, b"new"), &[("a", b"new")]);
         let error = release.prepare("v2", &library_dir).unwrap_err();
         assert!(error.contains("for v1"), "{error}");
+    }
+
+    #[test]
+    fn a_release_built_from_an_older_commit_is_rejected() {
+        let (_dir, library_dir, path) = installation();
+        let release = Release::new(&manifest("v2", LAYOUT, &path, b"new"), &[("a", b"new")]);
+        let error = release.prepare_from("v2", &library_dir, false).unwrap_err();
+        assert!(error.contains("not ahead"), "{error}");
+    }
+
+    #[test]
+    fn release_tags_must_be_plain_names() {
+        assert!(plain_tag("v0.2.0"));
+        for tag in ["", "..", "v1/../x", "v1?x", "v1#x", ".hidden"] {
+            assert!(!plain_tag(tag), "{tag}");
+        }
     }
 
     #[test]
