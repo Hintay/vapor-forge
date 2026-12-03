@@ -306,15 +306,7 @@ impl Insn {
             | Self::Cbz { .. }
             | Self::Tbz { .. }
             | Self::BCond { .. } => [None, None, None],
-            Self::Other(word) => {
-                let branch_or_system = word & 0x1C00_0000 == 0x1400_0000;
-                let store = word & 0x0A00_0000 == 0x0800_0000 && word & 0x0040_0000 == 0;
-                // SIMD and floating-point data processing writes a vector
-                // register, whose number is not a general register's.
-                let vector = word & 0x0E00_0000 == 0x0E00_0000;
-                let rt = (!branch_or_system && !store && !vector).then_some((word & 0x1F) as u8);
-                [rt, writeback_imm9(word).map(|_| reg(word, 5)), None]
-            }
+            Self::Other(word) => other_written(word),
         }
     }
 
@@ -334,6 +326,87 @@ fn sext(value: u64, bits: u32) -> i64 {
 
 /// The immediate of a single-register load or store with a pre- or
 /// post-indexed base, by which the base moves.
+/// The general registers an undecoded instruction may write: its encoding
+/// group says whether bits 4:0 name a general register it writes, and a
+/// pre- or post-indexed access writes its base too.
+fn other_written(word: u32) -> [Option<u8>; 3] {
+    let rd = reg(word, 0);
+    let base = writeback_imm9(word).map(|_| reg(word, 5));
+    let written = if word & 0x1C00_0000 == 0x1400_0000 {
+        // Branches and system instructions; MRS and SYSL read into Rt.
+        (word & 0xFFD0_0000 == 0xD510_0000 && word & 0x0020_0000 != 0).then_some(rd)
+    } else if word & 0x0A00_0000 == 0x0800_0000 {
+        return load_store_written(word, base);
+    } else if word & 0x0E00_0000 == 0x0E00_0000 {
+        // SIMD and floating point write a vector register, except the moves
+        // and conversions into a general one.
+        fp_to_general(word).then_some(rd)
+    } else {
+        Some(rd)
+    };
+    [written, base, None]
+}
+
+/// The load/store group: loads write Rt, stores write nothing but a status
+/// or compare register, and SIMD loads write a vector register.
+fn load_store_written(word: u32, base: Option<u8>) -> [Option<u8>; 3] {
+    let rt = reg(word, 0);
+    let simd = word & 0x0400_0000 != 0;
+    // Load/store exclusive, ordered and compare-and-swap.
+    if word & 0x3F00_0000 == 0x0800_0000 {
+        let load = word & 0x0040_0000 != 0;
+        let pair = word & 0x0020_0000 != 0 && word & 0x0080_0000 == 0;
+        return if load {
+            [Some(rt), pair.then(|| reg(word, 10)), None]
+        } else {
+            // The status of a store exclusive, or the value a CAS read.
+            [Some(reg(word, 16)), None, None]
+        };
+    }
+    // Load register (literal): LDR, LDRSW; opc 11 is PRFM.
+    if word & 0x3B00_0000 == 0x1800_0000 {
+        return [(!simd && word >> 30 != 3).then_some(rt), None, None];
+    }
+    // Load/store pair.
+    if word & 0x3A00_0000 == 0x2800_0000 {
+        let load = word & 0x0040_0000 != 0;
+        let writeback = (word >> 23) & 0x3 != 0 && (word >> 23) & 0x3 != 2;
+        let rn = writeback.then(|| reg(word, 5));
+        return if load && !simd {
+            [Some(rt), Some(reg(word, 10)), rn]
+        } else {
+            [rn, None, None]
+        };
+    }
+    // Load/store register: every addressing form, and the atomics.
+    if word & 0x3800_0000 == 0x3800_0000 {
+        if simd {
+            return [base, None, None];
+        }
+        let size = word >> 30;
+        let opc = (word >> 22) & 0x3;
+        let atomic = word & 0x0120_0C00 == 0x0020_0000;
+        if atomic {
+            return [Some(rt), None, None];
+        }
+        let prefetch = size == 3 && opc == 2;
+        let load = opc != 0 && !prefetch;
+        return [load.then_some(rt), base, None];
+    }
+    [Some(rt), base, None]
+}
+
+/// FMOV, FCVT*, FJCVTZS to a general register, and UMOV/SMOV.
+fn fp_to_general(word: u32) -> bool {
+    if word & 0x5F20_FC00 == 0x1E20_0000 {
+        let opcode = (word >> 16) & 0x7;
+        // SCVTF, UCVTF and FMOV from a general register write the vector.
+        return !(opcode & 0b110 == 0b010 || opcode == 0b111);
+    }
+    let imm4 = (word >> 11) & 0xF;
+    word & 0x9FE0_8400 == 0x0E00_0400 && (imm4 == 0b0101 || imm4 == 0b0111)
+}
+
 fn writeback_imm9(word: u32) -> Option<i64> {
     (word & 0x3B20_0400 == 0x3800_0400).then(|| sext(u64::from((word >> 12) & 0x1FF), 9))
 }
@@ -1619,6 +1692,39 @@ mod tests {
         assert_eq!(steps[10].origin(10), None, "slot 0x18 was never spilled");
         assert!(steps[11].slots.is_empty());
         assert_eq!(steps[11].origin(1), None);
+    }
+
+    #[test]
+    fn undecoded_loads_and_moves_to_general_registers_write_them() {
+        for (word, written) in [
+            (0x5800_0048, [Some(8), None, None]),    // ldr x8, <pc+8>
+            (0x9800_0048, [Some(8), None, None]),    // ldrsw x8, <pc+8>
+            (0xD800_0040, [None, None, None]),       // prfm pldl1keep, <pc+8>
+            (0x1C00_0048, [None, None, None]),       // ldr s8, <pc+8>
+            (0xB880_4C28, [Some(8), Some(1), None]), // ldrsw x8, [x1, #4]!
+            (0x3880_1428, [Some(8), Some(1), None]), // ldrsb x8, [x1], #1
+            (0xF822_0028, [Some(8), None, None]),    // ldadd x2, x8, [x1]
+            (0xF8A2_8028, [Some(8), None, None]),    // swpa x2, x8, [x1]
+            (0xC85F_7C28, [Some(8), None, None]),    // ldxr x8, [x1]
+            (0xC802_7C28, [Some(2), None, None]),    // stxr w2, x8, [x1]
+            (0xC8A2_7C28, [Some(2), None, None]),    // cas x2, x8, [x1]
+            (0x9E66_0108, [Some(8), None, None]),    // fmov x8, d8
+            (0x9E67_0108, [None, None, None]),       // fmov d8, x8
+            (0x9E78_0108, [Some(8), None, None]),    // fcvtzs x8, d8
+            (0x9E62_0108, [None, None, None]),       // scvtf d8, x8
+            (0x4E08_3D08, [Some(8), None, None]),    // umov x8, v8.d[0]
+            (0x4E08_0D08, [None, None, None]),       // dup v8.2d, x8
+            (0xD53B_D048, [Some(8), None, None]),    // mrs x8, tpidr_el0
+            (0xD51B_D048, [None, None, None]),       // msr tpidr_el0, x8
+            (0xF800_0428, [None, Some(1), None]),    // str x8, [x1], #0
+        ] {
+            let insn = decode_one(word);
+            if matches!(insn, Insn::Other(_)) {
+                assert_eq!(insn.written(), written, "{word:08x}");
+            } else {
+                assert_eq!(insn.written()[0], written[0], "{word:08x} {insn:?}");
+            }
+        }
     }
 
     #[test]
