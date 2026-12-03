@@ -101,7 +101,7 @@ pub fn prepare(tag: &str, library_dir: &Path) -> Result<Prepared, String> {
         tag,
         library_dir,
         &public_key()?,
-        |asset, limit| download(tag, asset, limit),
+        |asset, size| download(tag, asset, size),
         |commit| {
             github::compare(github::OWNER, github::REPO, base, commit)
                 .map(|ancestry| ancestry == Ancestry::Ahead)
@@ -157,11 +157,14 @@ fn prepare_with(
     tag: &str,
     library_dir: &Path,
     key: &[u8; 32],
-    fetch: impl Fn(&str, u64) -> Result<Vec<u8>, String>,
+    fetch: impl Fn(&str, Size) -> Result<Vec<u8>, String>,
     is_newer: impl FnOnce(&str) -> Result<bool, String>,
 ) -> Result<Prepared, String> {
-    let manifest = fetch(MANIFEST, MAX_MANIFEST_BYTES)?;
-    let signature = fetch(&format!("{MANIFEST}.sig"), MAX_SIGNATURE_BYTES)?;
+    let manifest = fetch(MANIFEST, Size::AtMost(MAX_MANIFEST_BYTES))?;
+    let signature = fetch(
+        &format!("{MANIFEST}.sig"),
+        Size::AtMost(MAX_SIGNATURE_BYTES),
+    )?;
     verify(key, &manifest, &signature)?;
     let manifest: Manifest = std::str::from_utf8(&manifest)
         .map_err(|_| "the manifest is not UTF-8".to_owned())
@@ -228,7 +231,7 @@ fn prepare_with(
                 target.display()
             )));
         }
-        let data = fetch(&file.asset, file.size)?;
+        let data = fetch(&file.asset, Size::Exactly(file.size))?;
         if data.len() as u64 != file.size || hex(&Sha256::digest(&data)) != file.sha256 {
             return Err(format!("{} does not match the manifest", file.asset));
         }
@@ -270,13 +273,24 @@ fn plain_tag(tag: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
 }
 
-fn download(tag: &str, asset: &str, limit: u64) -> Result<Vec<u8>, String> {
+/// How long a downloaded asset may or must be.
+#[derive(Clone, Copy, Debug)]
+enum Size {
+    AtMost(u64),
+    Exactly(u64),
+}
+
+fn download(tag: &str, asset: &str, size: Size) -> Result<Vec<u8>, String> {
     let url = format!(
         "https://github.com/{}/{}/releases/download/{tag}/{asset}",
         github::OWNER,
         github::REPO,
     );
-    github::download(&url, limit).map_err(|error| format!("{asset}: {error}"))
+    match size {
+        Size::AtMost(limit) => github::download(&url, limit),
+        Size::Exactly(size) => github::download_sized(&url, size),
+    }
+    .map_err(|error| format!("{asset}: {error}"))
 }
 
 /// The directory the manifest's paths are relative to.
@@ -409,8 +423,11 @@ mod tests {
                 tag,
                 library_dir,
                 &self.key,
-                |asset, limit| {
+                |asset, size| {
                     let data = self.assets.get(asset).ok_or(format!("{asset}: 404"))?;
+                    let limit = match size {
+                        Size::AtMost(limit) | Size::Exactly(limit) => limit,
+                    };
                     (data.len() as u64 <= limit)
                         .then(|| data.clone())
                         .ok_or(format!("{asset}: too large"))
