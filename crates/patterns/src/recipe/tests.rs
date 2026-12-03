@@ -125,7 +125,11 @@ mod syntax_tests {
                 r#"{ scope = "S", depth = 2 }"#,
                 "depth applies only to callee_of",
             ),
-            (r#"{ callee_of = "S", depth = 0 }"#, "at least 1"),
+            (r#"{ callee_of = "S", depth = 0 }"#, "from 1 to 8"),
+            (
+                r#"{ callee_of = "S", depth = 9223372036854775807 }"#,
+                "from 1 to 8",
+            ),
             (r#"{ scope = "S", nth_call = 0, via = "v" }"#, "at most one"),
             (r#"{ scope = "S", pick = "first" }"#, "unknown pick"),
             (r#"{ scope = "" }"#, "is empty"),

@@ -532,8 +532,8 @@ fn recipe(entries: &[(String, Value)]) -> Result<Recipe, String> {
     match (callee_of, depth) {
         (Some(operand), depth) => {
             let depth = depth.unwrap_or(1);
-            if depth == 0 {
-                return Err("depth must be at least 1".to_owned());
+            if !(1..=MAX_CALLEE_DEPTH).contains(&depth) {
+                return Err(format!("depth must be from 1 to {MAX_CALLEE_DEPTH}"));
             }
             sources.push(Source::CalleeOf { operand, depth });
         }
@@ -550,6 +550,9 @@ fn recipe(entries: &[(String, Value)]) -> Result<Recipe, String> {
         pick,
     })
 }
+
+/// The deepest call chain `callee_of` follows.
+const MAX_CALLEE_DEPTH: usize = 8;
 
 fn string(key: &str, value: &Value) -> Result<String, String> {
     match value {

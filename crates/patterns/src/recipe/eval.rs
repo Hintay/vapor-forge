@@ -2,6 +2,8 @@
 //! each narrow a sorted candidate list; an error names the step that left no
 //! candidate, or the pick that could not settle on one.
 
+use std::collections::HashSet;
+
 use super::syntax::{Filter, Map, Operand, Pick, Recipe, Source, StringRef};
 use crate::image::{single, Image};
 
@@ -226,22 +228,25 @@ impl<'a, H: Host<'a>> Evaluation<'_, H> {
             }
             Source::CalleeOf { operand, depth } => {
                 let root = self.operand(operand)?;
-                let mut seen = vec![root];
+                let mut seen = HashSet::from([root]);
+                let mut found = Vec::new();
                 let mut frontier = vec![root];
                 for _ in 0..*depth {
+                    if frontier.is_empty() {
+                        break;
+                    }
                     let mut next = Vec::new();
                     for &caller in &frontier {
                         for callee in image.callees(caller) {
-                            if !seen.contains(&callee) {
-                                seen.push(callee);
+                            if seen.insert(callee) {
                                 next.push(callee);
                             }
                         }
                     }
+                    found.extend_from_slice(&next);
                     frontier = next;
                 }
-                seen.remove(0);
-                seen
+                found
             }
             Source::AllFunctions => image.function_entries().collect(),
         };
