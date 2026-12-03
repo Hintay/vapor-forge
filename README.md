@@ -83,7 +83,7 @@ The 64-bit audit loader initializes configuration, scripting, diagnostics, debug
 ```
 ~/.config/vapor-forge/
   config.toml               # main configuration
-  patterns.*.toml           # managed hotfix candidates and active caches
+  targets.*.toml            # managed hotfix candidates and active caches
   scripts/                  # user Lua scripts
   cache/                    # ticket and session cache
 ```
