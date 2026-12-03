@@ -329,25 +329,71 @@ unsafe fn inject_spawn_environment(
         .and_then(|i| i.proton_dll.as_ref())
         .is_some();
 
-    // Duplicate-module loader fix: the helper needs to be loaded and told to
-    // look for the duplicate entry; the DLL and IPC paths below set LD_AUDIT
-    // themselves, so only add it here when neither of them will.
-    if injection.as_ref().is_some_and(|i| i.loader_fix) {
+    if injection.as_ref().is_some_and(|i| i.steam_client) {
+        // Launch wrappers preloaded into Proton may turn its Steam client
+        // bridge off; an explicit value set here is kept.
+        /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
+        unsafe {
+            set_env.write(
+                env_map,
+                c"PROTON_DISABLE_LSTEAMCLIENT".as_ptr(),
+                c"0".as_ptr(),
+            )
+        };
+        info!(
+            app = app_id.0,
+            "library_inject: Proton Steam client bridge kept on"
+        );
+    }
+
+    // Loader fixes and skipped DLLs are handled by the Proton helper, which has
+    // to be loaded and told what to do; the DLL and IPC paths below set
+    // LD_AUDIT themselves, so only add it here when neither of them will.
+    let loader_fix = injection.as_ref().is_some_and(|i| i.loader_fix);
+    let skip_dlls = injection
+        .as_ref()
+        .map(|i| i.skip_dlls.join(":"))
+        .unwrap_or_default();
+    if loader_fix {
         /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
         unsafe { set_env.write(env_map, c"VAPOR_FORGE_LOADER_FIX".as_ptr(), c"1".as_ptr()) };
+    }
+    if !skip_dlls.is_empty() {
+        // ':' cannot appear in a Windows file name.
+        match std::ffi::CString::new(skip_dlls.as_str()) {
+            /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
+            Ok(value) => unsafe {
+                set_env.write(env_map, c"VAPOR_FORGE_SKIP_DLLS".as_ptr(), value.as_ptr())
+            },
+            Err(_) => warn!(
+                app = app_id.0,
+                "library_inject: skip_dlls name contains NUL"
+            ),
+        }
+    }
+    if loader_fix || !skip_dlls.is_empty() {
         if !has_proton_dll && ipc_server.is_none() {
             match resolve_helper_path(&cfg.library_inject.helper_path) {
                 Some(path) => {
                     if let Ok(audit_val) = std::ffi::CString::new(path.as_str()) {
                         /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
                         unsafe { set_env.write(env_map, c"LD_AUDIT".as_ptr(), audit_val.as_ptr()) };
-                        info!(app = app_id.0, helper = %path, "library_inject: loader fix armed");
+                        info!(
+                            app = app_id.0,
+                            helper = %path,
+                            loader_fix,
+                            skip_dlls = %skip_dlls,
+                            "library_inject: proton helper armed"
+                        );
                     }
                 }
                 None => warn!(app = app_id.0, "library_inject: proton helper not found"),
             }
         } else {
-            info!(app = app_id.0, "library_inject: loader fix armed");
+            info!(
+                app = app_id.0,
+                loader_fix, skip_dlls = %skip_dlls, "library_inject: proton helper armed"
+            );
         }
     }
 

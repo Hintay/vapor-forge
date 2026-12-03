@@ -451,6 +451,10 @@ pub struct LibraryInjectSection {
     pub helper_path: String,
     #[serde(default)]
     pub loader_fix: LoaderFixSection,
+    #[serde(default)]
+    pub skip_dlls: SkipDllsSection,
+    #[serde(default)]
+    pub steam_client: SteamClientSection,
 }
 
 /// Loader fixes for third-party loaders, applied by the Proton helper.
@@ -473,6 +477,57 @@ pub struct LibraryInjectSection {
 /// ```
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct LoaderFixSection {
+    #[serde(default)]
+    pub apps: Vec<AppId>,
+    #[serde(default)]
+    pub exclude: Vec<AppId>,
+    #[serde(default)]
+    pub flag: String,
+}
+
+/// Windows DLLs the Proton helper does not load.
+///
+/// For the selected apps, a load of any DLL whose file name is in `names`
+/// (ASCII case-insensitive) is answered with `kernel32.dll`, which every
+/// process has loaded, so the caller gets a valid module and none of the DLL's
+/// code runs. Only DLLs that act from `DllMain` alone can be skipped this way,
+/// such as gbe's ColdClient loader (`coldloader.dll`): exports looked up in the
+/// returned module resolve against kernel32.
+///
+/// ```toml
+/// [library_inject.skip_dlls]
+/// names = ["coldloader.dll"]  # file names, without a directory
+/// apps = [2288350]            # always on for these apps
+/// exclude = []                # never, even when flagged
+/// flag = "-steamclient"       # on for any app whose launch options carry the flag
+/// ```
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct SkipDllsSection {
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub apps: Vec<AppId>,
+    #[serde(default)]
+    pub exclude: Vec<AppId>,
+    #[serde(default)]
+    pub flag: String,
+}
+
+/// Proton's Steam client bridge for the selected apps.
+///
+/// Launch wrappers preloaded into Proton may set
+/// `PROTON_DISABLE_LSTEAMCLIENT=1`, which leaves the game without Steam's own
+/// client. The selected apps launch with `PROTON_DISABLE_LSTEAMCLIENT=0`, a
+/// value those wrappers keep:
+///
+/// ```toml
+/// [library_inject.steam_client]
+/// apps = [2288350]       # always on for these apps
+/// exclude = []           # never, even when flagged
+/// flag = "-steamclient"  # on for any app whose launch options carry the flag
+/// ```
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct SteamClientSection {
     #[serde(default)]
     pub apps: Vec<AppId>,
     #[serde(default)]

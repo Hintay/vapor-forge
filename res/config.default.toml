@@ -139,3 +139,19 @@ paths = []
 # flag = "-onlinefix"
 # apps = [480]
 # exclude = [730]
+
+# Answer loads of these Windows DLLs with kernel32.dll in Proton games, so
+# none of their code runs (for DLLs that act from DllMain alone, such as gbe's
+# ColdClient loader coldloader.dll).
+# [library_inject.skip_dlls]
+# names = ["coldloader.dll"]
+# apps = [480]
+# exclude = [730]
+# flag = "-steamclient"
+
+# Keep Proton's Steam client bridge on (PROTON_DISABLE_LSTEAMCLIENT=0) for
+# launch wrappers that turn it off.
+# [library_inject.steam_client]
+# apps = [480]
+# exclude = [730]
+# flag = "-steamclient"

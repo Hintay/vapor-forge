@@ -236,10 +236,32 @@ unsafe extern "win64" fn hook_ldr_load_dll(
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         crate::loader_compat::repair_current_peb(&mut scope);
     }));
-    // SAFETY: The hook receives LdrLoadDll's original arguments and forwards
-    // them unchanged to the original trampoline with the same ABI.
-    let status =
-        scope.call_pe(|| unsafe { orig(search_path, dll_characteristics, dll_name, base_address) });
+    // A skipped DLL is answered with kernel32.dll (see skip_dlls).
+    let mut stand_in_buffer = crate::skip_dlls::STAND_IN;
+    let mut stand_in = UnicodeString {
+        length: ((stand_in_buffer.len() - 1) * 2) as u16,
+        max_length: (stand_in_buffer.len() * 2) as u16,
+        buffer: stand_in_buffer.as_mut_ptr(),
+    };
+    // SAFETY: dll_name is checked for null; Wine provides a valid
+    // UNICODE_STRING for the duration of the call.
+    let skipped = (!dll_name.is_null() && crate::skip_dlls::enabled())
+        .then(|| unsafe { (*dll_name).as_slice() })
+        .filter(|name| crate::skip_dlls::is_skipped(name));
+    let requested = if let Some(name) = skipped {
+        log_args(format_args!(
+            "skipped {} (answered with kernel32.dll)",
+            String::from_utf16_lossy(name)
+        ));
+        &mut stand_in as *mut UnicodeString
+    } else {
+        dll_name
+    };
+    // SAFETY: The hook forwards LdrLoadDll's original arguments, or the
+    // stand-in name that lives on this frame through the call, to the original
+    // trampoline with the same ABI.
+    let status = scope
+        .call_pe(|| unsafe { orig(search_path, dll_characteristics, requested, base_address) });
 
     if status == STATUS_SUCCESS && !dll_name.is_null() {
         let base = if base_address.is_null() {

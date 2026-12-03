@@ -21,6 +21,11 @@ pub struct PendingInjection {
     pub proton_dll: Option<String>, // .dll path for Proton helper
     /// Load the Proton helper with its loader fixes (see `LoaderFixSection`).
     pub loader_fix: bool,
+    /// Windows DLL file names the Proton helper does not load (see
+    /// `SkipDllsSection`).
+    pub skip_dlls: Vec<String>,
+    /// Keep Proton's Steam client bridge on (see `SteamClientSection`).
+    pub steam_client: bool,
 }
 
 static PENDING: Mutex<Option<HashMap<AppId, PendingInjection>>> = Mutex::new(None);
@@ -33,32 +38,93 @@ pub fn loader_fix_requested(
     launch_opts: &str,
 ) -> bool {
     let fix = &section.loader_fix;
-    if fix.exclude.contains(&app_id) {
+    selected(&fix.apps, &fix.exclude, &fix.flag, app_id, launch_opts)
+}
+
+/// The DLL names the section skips on this launch: empty unless listed in
+/// `apps` or carrying `flag`, and not excluded.
+fn skipped_dlls(section: &LibraryInjectSection, app_id: AppId, launch_opts: &str) -> Vec<String> {
+    let skip = &section.skip_dlls;
+    if selected(&skip.apps, &skip.exclude, &skip.flag, app_id, launch_opts) {
+        skip.names.clone()
+    } else {
+        Vec::new()
+    }
+}
+
+fn steam_client_requested(
+    section: &LibraryInjectSection,
+    app_id: AppId,
+    launch_opts: &str,
+) -> bool {
+    let client = &section.steam_client;
+    selected(
+        &client.apps,
+        &client.exclude,
+        &client.flag,
+        app_id,
+        launch_opts,
+    )
+}
+
+fn selected(
+    apps: &[AppId],
+    exclude: &[AppId],
+    flag: &str,
+    app_id: AppId,
+    launch_opts: &str,
+) -> bool {
+    if exclude.contains(&app_id) {
         return false;
     }
-    fix.apps.contains(&app_id)
-        || (!fix.flag.is_empty() && crate::launch_options::flag_appears_in(launch_opts, &fix.flag))
+    apps.contains(&app_id)
+        || (!flag.is_empty() && crate::launch_options::flag_appears_in(launch_opts, flag))
 }
 
 /// Whether the section can produce any injection at all (fast path for hooks).
 pub fn section_is_active(section: &LibraryInjectSection) -> bool {
+    let skip = &section.skip_dlls;
     !section.libs.is_empty()
         || !section.loader_fix.apps.is_empty()
         || !section.loader_fix.flag.is_empty()
+        || (!skip.names.is_empty() && (!skip.apps.is_empty() || !skip.flag.is_empty()))
+        || !section.steam_client.apps.is_empty()
+        || !section.steam_client.flag.is_empty()
 }
 
 /// Evaluate every rule of the section for an app launch.
 pub fn on_launch_section(app_id: AppId, section: &LibraryInjectSection, launch_opts: &str) {
-    // The loader fix is applied by the Proton helper, which macOS has no use for.
-    let loader_fix =
-        !cfg!(target_os = "macos") && loader_fix_requested(section, app_id, launch_opts);
-    evaluate(app_id, &section.libs, loader_fix, launch_opts);
+    // All of these concern Proton, which macOS has no use for.
+    let proton = if cfg!(target_os = "macos") {
+        ProtonWork::default()
+    } else {
+        ProtonWork {
+            loader_fix: loader_fix_requested(section, app_id, launch_opts),
+            skip_dlls: skipped_dlls(section, app_id, launch_opts),
+            steam_client: steam_client_requested(section, app_id, launch_opts),
+        }
+    };
+    evaluate(app_id, &section.libs, proton, launch_opts);
+}
+
+/// Proton-specific work requested for a launch.
+#[derive(Default)]
+struct ProtonWork {
+    loader_fix: bool,
+    skip_dlls: Vec<String>,
+    steam_client: bool,
+}
+
+impl ProtonWork {
+    fn is_empty(&self) -> bool {
+        !self.loader_fix && self.skip_dlls.is_empty() && !self.steam_client
+    }
 }
 
 /// Evaluate injection rules for an app launch.
 /// `launch_opts` comes from CConfigStore (read in the hooks layer).
 pub fn on_launch_app(app_id: AppId, libs: &[LibraryInjectEntry], launch_opts: &str) {
-    evaluate(app_id, libs, false, launch_opts);
+    evaluate(app_id, libs, ProtonWork::default(), launch_opts);
 }
 
 /// Whether `entry` applies to `app_id` launched with `launch_opts`: listed
@@ -71,7 +137,7 @@ pub fn entry_applies(entry: &LibraryInjectEntry, app_id: AppId, launch_opts: &st
                 && crate::launch_options::flag_appears_in(launch_opts, &entry.flag)))
 }
 
-fn evaluate(app_id: AppId, libs: &[LibraryInjectEntry], loader_fix: bool, launch_opts: &str) {
+fn evaluate(app_id: AppId, libs: &[LibraryInjectEntry], proton: ProtonWork, launch_opts: &str) {
     // Clear any previous pending injection for this app before re-evaluating.
     if let Some(map) = PENDING.lock().unwrap().as_mut() {
         map.remove(&app_id);
@@ -100,14 +166,16 @@ fn evaluate(app_id: AppId, libs: &[LibraryInjectEntry], loader_fix: bool, launch
         }
     }
 
-    if !native_libs.is_empty() || proton_dll.is_some() || loader_fix {
+    if !native_libs.is_empty() || proton_dll.is_some() || !proton.is_empty() {
         let native_count = native_libs.len();
         let has_dll = proton_dll.is_some();
         info!(
             app = app_id.0,
             native = native_count,
             dll = has_dll,
-            loader_fix,
+            loader_fix = proton.loader_fix,
+            skip_dlls = ?proton.skip_dlls,
+            steam_client = proton.steam_client,
             "library_inject: pending injection set"
         );
         PENDING
@@ -119,7 +187,9 @@ fn evaluate(app_id: AppId, libs: &[LibraryInjectEntry], loader_fix: bool, launch
                 PendingInjection {
                     native_libs,
                     proton_dll,
-                    loader_fix,
+                    loader_fix: proton.loader_fix,
+                    skip_dlls: proton.skip_dlls,
+                    steam_client: proton.steam_client,
                 },
             );
     }
@@ -178,7 +248,7 @@ pub fn has_pending() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vapor_forge_config::LoaderFixSection;
+    use vapor_forge_config::{LoaderFixSection, SkipDllsSection, SteamClientSection};
 
     fn entry(path: &str, flag: &str, apps: Vec<u32>, exclude: Vec<u32>) -> LibraryInjectEntry {
         LibraryInjectEntry {
@@ -233,7 +303,140 @@ mod tests {
                 exclude: exclude.into_iter().map(AppId).collect(),
                 flag: flag.to_owned(),
             },
+            skip_dlls: SkipDllsSection::default(),
+            steam_client: SteamClientSection::default(),
         }
+    }
+
+    fn proton_section(
+        skip_dlls: SkipDllsSection,
+        steam_client: SteamClientSection,
+    ) -> LibraryInjectSection {
+        LibraryInjectSection {
+            libs: Vec::new(),
+            helper_path: String::new(),
+            loader_fix: LoaderFixSection::default(),
+            skip_dlls,
+            steam_client,
+        }
+    }
+
+    fn skip(names: &[&str], apps: Vec<u32>, exclude: Vec<u32>, flag: &str) -> SkipDllsSection {
+        SkipDllsSection {
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+            apps: apps.into_iter().map(AppId).collect(),
+            exclude: exclude.into_iter().map(AppId).collect(),
+            flag: flag.to_owned(),
+        }
+    }
+
+    fn steam_client(apps: Vec<u32>, exclude: Vec<u32>, flag: &str) -> SteamClientSection {
+        SteamClientSection {
+            apps: apps.into_iter().map(AppId).collect(),
+            exclude: exclude.into_iter().map(AppId).collect(),
+            flag: flag.to_owned(),
+        }
+    }
+
+    #[test]
+    fn skip_dlls_without_names_is_inactive() {
+        let section = proton_section(
+            skip(&[], vec![999201], vec![], "-x"),
+            SteamClientSection::default(),
+        );
+        assert!(!section_is_active(&section));
+    }
+
+    #[test]
+    fn steam_client_alone_activates_the_section() {
+        let by_app = proton_section(
+            SkipDllsSection::default(),
+            steam_client(vec![999205], vec![], ""),
+        );
+        assert!(section_is_active(&by_app));
+        let by_flag = proton_section(
+            SkipDllsSection::default(),
+            steam_client(vec![], vec![], "-steamclient"),
+        );
+        assert!(section_is_active(&by_flag));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn skip_dlls_app_list_sets_pending_alone() {
+        let app = AppId(999201);
+        let section = proton_section(
+            skip(&["coldloader.dll"], vec![app.0], vec![], ""),
+            SteamClientSection::default(),
+        );
+        assert!(section_is_active(&section));
+        on_launch_section(app, &section, "");
+        let p = take_pending(app).unwrap();
+        assert_eq!(p.skip_dlls, ["coldloader.dll"]);
+        assert!(!p.steam_client);
+        assert!(!p.loader_fix);
+        assert!(p.native_libs.is_empty());
+        assert!(p.proton_dll.is_none());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn skip_dlls_flag_and_exclude() {
+        let app = AppId(999202);
+        let flagged = proton_section(
+            skip(&["coldloader.dll"], vec![], vec![], "-steamclient"),
+            SteamClientSection::default(),
+        );
+        on_launch_section(app, &flagged, "%command%");
+        assert!(take_pending(app).is_none());
+        on_launch_section(app, &flagged, "-steamclient %command%");
+        assert_eq!(take_pending(app).unwrap().skip_dlls, ["coldloader.dll"]);
+        let excluded = proton_section(
+            skip(
+                &["coldloader.dll"],
+                vec![app.0],
+                vec![app.0],
+                "-steamclient",
+            ),
+            SteamClientSection::default(),
+        );
+        on_launch_section(app, &excluded, "-steamclient %command%");
+        assert!(take_pending(app).is_none());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn steam_client_is_selected_on_its_own() {
+        let app = AppId(999203);
+        let section = proton_section(
+            skip(&["coldloader.dll"], vec![], vec![], "-skip"),
+            steam_client(vec![], vec![], "-steamclient"),
+        );
+        assert!(section_is_active(&section));
+        on_launch_section(app, &section, "-steamclient %command%");
+        let p = take_pending(app).unwrap();
+        assert!(p.steam_client);
+        assert!(p.skip_dlls.is_empty());
+        let excluded = proton_section(
+            SkipDllsSection::default(),
+            steam_client(vec![app.0], vec![app.0], ""),
+        );
+        on_launch_section(app, &excluded, "");
+        assert!(take_pending(app).is_none());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn one_flag_selects_both() {
+        let app = AppId(999204);
+        let section = proton_section(
+            skip(&["coldloader.dll"], vec![], vec![], "-steamclient"),
+            steam_client(vec![], vec![], "-steamclient"),
+        );
+        on_launch_section(app, &section, "-steamclient %command%");
+        let p = take_pending(app).unwrap();
+        assert!(p.steam_client);
+        assert_eq!(p.skip_dlls, ["coldloader.dll"]);
     }
 
     #[test]

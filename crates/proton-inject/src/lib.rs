@@ -36,6 +36,8 @@ mod nt_types;
 mod pe;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod pe_context;
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+mod skip_dlls;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod suspend_guard;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -67,8 +69,9 @@ pub extern "C" fn la_preinit(_cookie: *mut usize) {
     let has_dll = std::env::var_os("VAPOR_FORGE_INJECT_DLL").is_some();
     let has_ipc = std::env::var_os(vapor_forge_game_bridge::ENV_GAME_BRIDGE_SOCK).is_some();
     let has_loader_fix = loader_fix::enabled();
+    let has_skip_dlls = skip_dlls::enabled();
 
-    if !has_dll && !has_ipc && !has_loader_fix {
+    if !has_dll && !has_ipc && !has_loader_fix && !has_skip_dlls {
         return;
     }
 
