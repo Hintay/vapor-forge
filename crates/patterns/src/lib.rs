@@ -203,12 +203,21 @@ impl Pattern {
         }
         let limit = haystack.len() - self.tokens.len();
 
+        let mut matches = Vec::with_capacity(max_matches.min(16));
         let Some((anchor_index, anchor_bytes)) = self.longest_literal_run() else {
-            let count = limit.saturating_add(1);
-            return ((0..count.min(max_matches)).collect(), count > max_matches);
+            // No full byte to search for: masked bytes are checked at every
+            // offset.
+            for candidate in 0..=limit {
+                if self.matches_at(haystack, candidate) {
+                    if matches.len() == max_matches {
+                        return (matches, true);
+                    }
+                    matches.push(candidate);
+                }
+            }
+            return (matches, false);
         };
 
-        let mut matches = Vec::with_capacity(max_matches.min(16));
         let finder = memchr::memmem::FinderBuilder::new()
             .build_forward_with_ranker(MachineCodeRank, &anchor_bytes);
         let mut search_from = 0usize;
@@ -491,6 +500,11 @@ mod tests {
         // bl with a negative immediate sets the low bits of the top byte.
         assert!(pattern.matches_at(&0x97FF_FFFFu32.to_le_bytes(), 0));
         assert!(!pattern.matches_at(&0x17FF_FFFFu32.to_le_bytes(), 0));
+        // Without a full byte to anchor on, every offset is still checked.
+        let mut haystack = 0x17FF_FFFFu32.to_le_bytes().to_vec();
+        haystack.extend_from_slice(&0x97FF_FFFFu32.to_le_bytes());
+        assert_eq!(pattern.find_all(&haystack), vec![4]);
+        assert_eq!(pattern.find_unique(&haystack), Ok(4));
         assert_eq!(
             Pattern::parse("94/FF").unwrap().tokens(),
             &[PatternToken::Byte(0x94)]
