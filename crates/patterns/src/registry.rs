@@ -215,7 +215,7 @@ pub fn embedded_recipes(architecture: PatternArchitecture) -> &'static [RecipeDe
 }
 
 /// Runtime pattern entry (loaded from external TOML file).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimePatternEntry {
     pub pattern: String,
     pub follow: FollowMode,
@@ -347,6 +347,12 @@ impl PatternRegistry {
             architecture: self.architecture,
             binary_family,
         })
+    }
+
+    /// The hotfix's pattern shapes by target. A table marks these targets
+    /// only as pattern-located, so what it locates also depends on them.
+    pub fn hotfix_patterns(&self) -> &HashMap<String, Vec<RuntimePatternEntry>> {
+        &self.patterns
     }
 
     /// The pattern shapes that locate target `name` for the registry's

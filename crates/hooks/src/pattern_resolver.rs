@@ -295,12 +295,21 @@ fn mapped_image(code: &CodeRegion) -> Result<(Image<'static>, u64), String> {
 #[cfg(not(windows))]
 type Located = Vec<(String, Result<usize, String>)>;
 
+/// What a table locates depends on the table and on the hotfix patterns its
+/// recipes read.
+#[cfg(not(windows))]
+struct LocatedKey {
+    base: usize,
+    table: vapor_forge_patterns::recipe::Table,
+    patterns:
+        std::collections::HashMap<String, Vec<vapor_forge_patterns::registry::RuntimePatternEntry>>,
+}
+
 /// What each evaluated table located, by code region. A hotfix candidate is
 /// evaluated against the live module before it becomes active, so the
 /// active table usually finds its result here.
 #[cfg(not(windows))]
-static LOCATED: std::sync::Mutex<Vec<(usize, vapor_forge_patterns::recipe::Table, Located)>> =
-    std::sync::Mutex::new(Vec::new());
+static LOCATED: std::sync::Mutex<Vec<(LocatedKey, Located)>> = std::sync::Mutex::new(Vec::new());
 
 /// The address of target `name` of `module`, as the registry's table
 /// locates it: by the target's patterns or by its recipe.
@@ -346,18 +355,23 @@ pub(crate) fn located_target(
     let mut located = LOCATED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let index = match located
-        .iter()
-        .position(|(base, known, _)| *base == code.base && *known == table)
-    {
+    let patterns = registry.hotfix_patterns();
+    let index = match located.iter().position(|(key, _)| {
+        key.base == code.base && key.table == table && key.patterns == *patterns
+    }) {
         Some(index) => index,
         None => {
             let targets = locate_module(registry, &table, module, code);
-            located.push((code.base, table, targets));
+            let key = LocatedKey {
+                base: code.base,
+                table,
+                patterns: patterns.clone(),
+            };
+            located.push((key, targets));
             located.len() - 1
         }
     };
-    match located[index].2.iter().find(|(target, _)| target == name) {
+    match located[index].1.iter().find(|(target, _)| target == name) {
         Some((_, result)) => result.clone(),
         None => Err("the target has neither a pattern nor a recipe".to_owned()),
     }
