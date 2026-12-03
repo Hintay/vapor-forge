@@ -420,8 +420,10 @@ mod tests {
 
     #[test]
     fn launch_token_expires_if_game_never_becomes_active() {
-        let now = Instant::now();
-        let registered_at = now.checked_sub(TOKEN_STARTUP_GRACE).unwrap();
+        // Instant may count from boot, so the test moves forward from now
+        // rather than back.
+        let registered_at = Instant::now();
+        let now = registered_at + TOKEN_STARTUP_GRACE;
         let mut tokens = HashMap::from([([1; proto::TOKEN_LEN], entry(480, registered_at))]);
 
         update_session_tokens(&mut tokens, &[], now);
