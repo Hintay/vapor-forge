@@ -94,6 +94,17 @@ impl Analysis<'_> {
         }
     }
 
+    /// `function` does not start inside another function's code. A leaf
+    /// function has no `.pdata` entry, so not being in the table is allowed.
+    pub(super) fn check_not_inside(&self, function: u32) -> Result<(), String> {
+        match self.function_containing(function) {
+            Some(start) if start != function => Err(format!(
+                "0x{function:x} is inside the function at 0x{start:x}"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// `CNetPacket::Init` stores its arguments as the packet fields; returns
     /// their offsets.
     pub(super) fn packet_init_fields(&self, function: u32) -> Option<PacketFields> {

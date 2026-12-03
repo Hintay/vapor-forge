@@ -582,7 +582,8 @@ fn resolve_entry(
 }
 
 /// Every function `entry` leads to: each pattern match followed as its
-/// follow mode says, without choosing among them.
+/// follow mode says, without choosing among them. A match that cannot be
+/// followed is a false one and leads nowhere.
 pub fn candidate_targets(
     code: &CodeView<'_>,
     entry: &PatternRef<'_>,
@@ -597,8 +598,8 @@ pub fn candidate_targets(
         .collect::<Vec<_>>();
     let mut targets = matches
         .iter()
-        .map(|&offset| follow_match(code, entry, offset, matches.len()))
-        .collect::<Result<Vec<_>, _>>()?;
+        .filter_map(|&offset| follow_match(code, entry, offset, matches.len()).ok())
+        .collect::<Vec<_>>();
     targets.sort_unstable();
     targets.dedup();
     Ok(targets)

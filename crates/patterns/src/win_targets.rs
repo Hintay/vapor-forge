@@ -6,6 +6,7 @@
 //! decoders the recipes name, and checks every located function against the
 //! facts the hooks rely on.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -15,6 +16,7 @@ use crate::appinfo_cache::{self, AppInfoLookup};
 use crate::arg_flow::{self, Abi, Value};
 use crate::cnet_packet::{self, PacketApi, PacketFields};
 use crate::depot_key_loader::KeyBufferCalls;
+use crate::function_starts::FunctionStarts;
 use crate::image::{Image, Interface};
 use crate::msvc_vtable::{PeImage, RttiVtable};
 use crate::recipe::{self, Locate, Pick, Table};
@@ -325,7 +327,8 @@ impl<'a> Analysis<'a> {
         let lookup = registry
             .get(name)
             .ok_or_else(|| format!("{name} has no pattern"))?;
-        let code = scan::CodeView::raw(self.text.bytes, scan::CodeArch::X86_64);
+        let mut code = scan::CodeView::raw(self.text.bytes, scan::CodeArch::X86_64);
+        code.function_starts = FunctionStarts::Sorted(Cow::Owned(self.function_starts()));
         let mut accepted = Vec::new();
         for variant in lookup.variants() {
             let entry = PatternRef::from_variant(name, variant);
@@ -530,6 +533,7 @@ impl<'a> Analysis<'a> {
                 Locate::Decoder { .. } => continue,
             };
             let result = located.and_then(|function| {
+                self.check_not_inside(function)?;
                 if let Some(checked) = self.checked(&entry.name, function) {
                     checked?;
                 }
@@ -726,6 +730,22 @@ impl Analysis<'_> {
     }
 
     /// Entry of the function whose `.pdata` covers `rva`.
+    /// The `.pdata` functions as ascending offsets into the text, with each
+    /// chained entry folded into the function it continues.
+    fn function_starts(&self) -> Vec<usize> {
+        let mut starts: Vec<usize> = self
+            .image
+            .function_entries()
+            .filter_map(|entry| self.image.function_containing(entry))
+            .filter_map(|start| start.checked_sub(u64::from(self.text.base)))
+            .filter_map(|offset| usize::try_from(offset).ok())
+            .filter(|&offset| offset < self.text.bytes.len())
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        starts
+    }
+
     fn function_containing(&self, rva: u32) -> Option<u32> {
         self.image
             .function_containing(u64::from(rva))
