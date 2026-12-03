@@ -38,9 +38,10 @@ impl<'a> FunctionStarts<'a> {
         self.len() == 0
     }
 
-    /// Entry of the function containing `offset` and the end of its span: the
-    /// next entry, or the end of the code. A sorted list does not know where
-    /// the code ends, so its last span ends at `usize::MAX`.
+    /// Entry of the function containing `offset` and the end of its span. A
+    /// sorted list knows only the starts, so a span runs to the next entry,
+    /// and the last one to `usize::MAX`. An `.eh_frame_hdr` table's span ends
+    /// where its FDE does, and an offset in the padding after it has none.
     pub fn bounds(&self, offset: usize) -> Option<(usize, usize)> {
         match self {
             Self::Sorted(starts) => {
@@ -53,12 +54,23 @@ impl<'a> FunctionStarts<'a> {
                 code_vaddr,
                 code_len,
             } => {
-                let next = table.partition_point(code_vaddr.checked_add(offset as u64)?);
-                let start = self.offset_of(table.start(next.checked_sub(1)?))?;
-                let end = (next < table.len())
+                let address = code_vaddr.checked_add(offset as u64)?;
+                let next = table.partition_point(address);
+                let index = next.checked_sub(1)?;
+                let start = self.offset_of(table.start(index))?;
+                let next_start = (next < table.len())
                     .then(|| self.offset_of(table.start(next)))
                     .flatten()
                     .unwrap_or(*code_len);
+                let end = match table.frame(index) {
+                    Ok(frame) if address >= frame.end => return None,
+                    Ok(frame) => frame
+                        .end
+                        .checked_sub(*code_vaddr)
+                        .and_then(|end| usize::try_from(end).ok())
+                        .map_or(next_start, |end| end.min(next_start)),
+                    Err(_) => next_start,
+                };
                 Some((start, end))
             }
         }
@@ -190,7 +202,9 @@ mod tests {
         assert!(fragment.contains("split-off"), "{fragment}");
         let padding = starts.function_containing(0xc8).unwrap_err();
         assert!(padding.contains("past the end"), "{padding}");
-        assert_eq!(starts.bounds(0x48), Some((0x40, 0x80)));
-        assert_eq!(starts.bounds(0xc8), Some((0x80, 0x100)));
+        assert_eq!(starts.bounds(0x48), Some((0x40, 0x60)));
+        assert_eq!(starts.bounds(0x90), Some((0x80, 0xc0)));
+        assert_eq!(starts.bounds(0x68), None);
+        assert_eq!(starts.bounds(0xc8), None);
     }
 }

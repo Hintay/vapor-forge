@@ -78,9 +78,10 @@ impl<'a> Image<'a> {
         }
     }
 
-    /// End of the code of the function entered at `entry`: the next table
-    /// entry or, for `.pdata`, the end of its entry and the chained entries
-    /// directly following it.
+    /// End of the code of the function entered at `entry`: the end of its
+    /// FDE for `.eh_frame`, the next entry for a bare start list, or, for
+    /// `.pdata`, the end of its entry and the chained entries directly
+    /// following it.
     pub fn function_end(&self, entry: u64) -> Option<u64> {
         match &self.functions {
             Functions::Starts(starts) => {
@@ -143,8 +144,7 @@ impl<'a> Image<'a> {
         match &self.functions {
             Functions::Starts(_) => starts
                 .iter()
-                .enumerate()
-                .map(|(index, &start)| (start, starts.get(index + 1).copied().unwrap_or(code_end)))
+                .filter_map(|&start| Some((start, self.function_end(start)?.min(code_end))))
                 .filter(|&(start, end)| start < end && self.code.contains(start))
                 .collect(),
             Functions::Pdata(entries) => entries
