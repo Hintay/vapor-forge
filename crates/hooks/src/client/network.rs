@@ -310,6 +310,23 @@ fn work_item_site_candidates(registry: &PatternRegistry, code: &CodeRegion) -> V
         .collect()
 }
 
+/// A hotfix may replace a target only in a form its installer reads. On x86
+/// the work item post site is decoded where its pattern matches, so it has to
+/// stay a pattern that matches the site directly.
+pub(crate) fn check_hotfix_shape(registry: &PatternRegistry, name: &str) -> Result<(), String> {
+    if cfg!(target_arch = "aarch64") || name != WORK_ITEM_SITE_NAME {
+        return Ok(());
+    }
+    let direct = registry.get(name).is_some_and(|entry| {
+        entry
+            .variants()
+            .all(|variant| variant.follow() == vapor_forge_patterns::registry::FollowMode::None)
+    });
+    direct
+        .then_some(())
+        .ok_or_else(|| format!("hotfix target {name:?} must be a pattern with follow = \"none\""))
+}
+
 /// Every address the site's pattern shapes for this build match, before any
 /// semantic or decode check.
 #[cfg(not(target_arch = "aarch64"))]

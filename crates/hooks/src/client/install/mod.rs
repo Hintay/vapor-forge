@@ -267,6 +267,7 @@ fn validate_live_hotfix(
     code: &CodeRegion,
 ) -> Result<(), String> {
     for name in registry.hotfix_names(module) {
+        super::network::check_hotfix_shape(registry, name)?;
         let address = match registry.get(name) {
             Some(entry) => resolve_pattern_entry(code, name, &entry)
                 .ok_or_else(|| format!("hotfix pattern {name:?} did not resolve uniquely"))?,
