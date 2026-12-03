@@ -1841,6 +1841,9 @@
         ensureLanguage();
         trackSteamApp();
         observeSteamBeforeLoginReady();
+        // Entries put before the bell store's module loaded are shown once it
+        // appears; every chunk load runs this again.
+        if (!state.bellStore && Object.keys(state.bellEntries).length) refreshBell();
         var store = findStore() || state.store;
         state.store = store;
         patchToastRenderer();
