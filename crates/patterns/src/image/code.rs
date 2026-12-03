@@ -159,7 +159,8 @@ impl References {
 /// at each byte offset of `code` mapped at `base`, as
 /// `(is_call, target, site)`.
 fn x86_sites(code: &[u8], base: u32, rip_loads: bool, mut visit: impl FnMut(bool, u32, u32)) {
-    for at in 0..code.len().saturating_sub(5) {
+    // A five-byte call can start at the last five bytes.
+    for at in 0..code.len().saturating_sub(4) {
         let site = base + at as u32;
         if rip_loads {
             if let Some(target) = rip_lea_target(code, at, u64::from(base))
@@ -810,5 +811,20 @@ fn walk_arm64(
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_ending_the_code_is_found() {
+        let code = [0x90, 0xe8, 0x00, 0x00, 0x00, 0x00];
+        let mut found = Vec::new();
+        x86_sites(&code, 0x1000, true, |is_call, target, site| {
+            found.push((is_call, target, site))
+        });
+        assert_eq!(found, vec![(true, 0x1006, 0x1001)]);
     }
 }
