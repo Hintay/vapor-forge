@@ -132,11 +132,13 @@ pub fn accept(token: &str) {
         return;
     };
     publish_state(&offer.release, Phase::Working, "", "");
+    let (release, library_dir) = (offer.release.clone(), offer.library_dir.clone());
     let result = std::thread::Builder::new()
         .name("update".into())
         .spawn(move || install(offer));
     if let Err(error) = result {
         warn!(%error, "update: thread could not be started");
+        publish_offer(release, library_dir, Phase::Failed, &error.to_string());
     }
 }
 
@@ -195,17 +197,19 @@ fn publish_offer(release: Release, library_dir: Option<PathBuf>, phase: Phase, d
         warn!("update-check: no random token available");
         return;
     };
-    publish_state(&release, phase, &token, detail);
-    if phase == Phase::Failed {
-        crate::toast::show_update_failed(&release.tag_name);
-    } else {
-        crate::toast::show_update_offer(&release.tag_name);
-    }
-    *OFFER.lock().unwrap_or_else(|error| error.into_inner()) = Some(Offer {
+    let mut current = OFFER.lock().unwrap_or_else(|error| error.into_inner());
+    // The token is accepted only once the offer holding it is in place.
+    let offer = current.insert(Offer {
         release,
         library_dir,
         token,
     });
+    publish_state(&offer.release, phase, &offer.token, detail);
+    if phase == Phase::Failed {
+        crate::toast::show_update_failed(&offer.release.tag_name);
+    } else {
+        crate::toast::show_update_offer(&offer.release.tag_name);
+    }
 }
 
 fn publish_state(release: &Release, phase: Phase, token: &str, detail: &str) {
@@ -219,7 +223,7 @@ fn publish_state(release: &Release, phase: Phase, token: &str, detail: &str) {
         version: &release.tag_name,
         current: &current_version(),
         notes,
-        url: &release.html_url,
+        url: &release_page(release),
         token,
         detail,
     };
@@ -229,6 +233,16 @@ fn publish_state(release: &Release, phase: Phase, token: &str, detail: &str) {
             crate::toast::request_ui_work();
         }
         Err(error) => warn!(%error, "update: state could not be serialized"),
+    }
+}
+
+/// The release's page, kept to the repository it was published from.
+fn release_page(release: &Release) -> String {
+    let repository = format!("https://github.com/{}/{}/", github::OWNER, github::REPO);
+    if release.html_url.starts_with(&repository) {
+        release.html_url.clone()
+    } else {
+        format!("{repository}releases")
     }
 }
 
@@ -299,6 +313,19 @@ mod tests {
         }
         let unknown = newer_release("abc", |_, _| release(), |_, _| Ok(Ancestry::Unknown));
         assert!(unknown.unwrap().is_none());
+    }
+
+    #[test]
+    fn release_pages_stay_in_the_repository() {
+        let mut release = release().unwrap().unwrap();
+        release.html_url = format!(
+            "https://github.com/{}/{}/releases/tag/v9.9.9",
+            github::OWNER,
+            github::REPO
+        );
+        assert_eq!(release_page(&release), release.html_url);
+        release.html_url = "https://example.com/".to_owned();
+        assert!(release_page(&release).ends_with("/releases"));
     }
 
     #[test]
