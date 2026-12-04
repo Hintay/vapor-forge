@@ -1,6 +1,16 @@
 # Vapor Forge
 
-Yet another mod for the Linux Steam client, built with Rust.
+Yet another mod for the Steam client, built with Rust. It runs inside the Linux Steam client, with beta support for Windows and macOS.
+
+## Platforms
+
+| Platform | Steam client | Status |
+| --- | --- | --- |
+| Linux | 32-bit and 64-bit native client | Supported |
+| Windows | 64-bit client | Beta |
+| macOS | Apple silicon (arm64) | Beta |
+
+Beta platforms have every feature below except Proton injection, which is Linux only. They have had less testing than Linux, so expect rough edges and report problems in [Issues](https://github.com/Hintay/vapor-forge/issues).
 
 ## Features
 
@@ -10,34 +20,13 @@ Yet another mod for the Linux Steam client, built with Rust.
 - Per-game SteamID override for account-bound saves
 - Achievement unlock, clear, and progress synchronization
 - In-game toast notifications through CEF injection
-- Proton/Wine per-game native library injection
+- Proton/Wine per-game native library injection (Linux)
 - Lua scripting and config hot-reload
-
-## Prerequisites
-
-- **Rust** 1.85+ (MSRV), toolchain **1.96.0** pinned in `rust-toolchain.toml`
-- **Targets:** `i686-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`
-- **i686 linker:** `gcc` with 32-bit libc headers (`-m32`)
-- **x86_64 Linux linker:** `x86_64-linux-gnu-gcc` when cross-building from a non-Linux host
-- **Binary runtime:** glibc 2.17 or newer
-
-`rustup` will install the pinned toolchain and targets automatically on first build.
-
-## Build
-
-```sh
-cargo build-main            # 32-bit main library  (libvapor_forge.so)
-cargo build-main64          # 64-bit main library  (libvapor_forge.so)
-cargo build-inject          # 64-bit Proton helper (libvapor_forge_proton_inject.so)
-
-cargo build-main-release    # release variants
-cargo build-main64-release
-cargo build-inject-release
-```
-
-Published artifacts are cross-linked with Zig against glibc 2.17. Local builds using the commands above inherit the host system's glibc baseline.
+- In-client updates from signed releases
 
 ## Install
+
+### Linux
 
 Run this as your normal user to download the latest release and install it:
 
@@ -64,9 +53,9 @@ The installer only writes to your home directory, so it needs no root access and
 - if `~/.env.steam` exists (for example from the Decky Env Editor plugin), adds the libraries to its `LD_AUDIT` line, because that file overrides the drop-in. Other entries on the line are kept.
 - writes `~/.local/share/applications/steam.desktop`, a copy of the system Steam launcher with `LD_AUDIT` added, so Steam started from the application menu loads Vapor Forge too. If you already have this file, the installer leaves it unchanged.
 
-When a newer release is published, Vapor Forge announces it with a Steam notification at startup; clicking it downloads the release, checks it against the signed release manifest, and replaces the installed libraries, which take effect after a Steam restart (`[toast] update = false` turns this off). You can also update by running the install command again, or `./install.sh` from a newer release. `@ uninstall` or `./install.sh uninstall` removes the libraries, the drop-ins, and the launcher, and keeps your configuration in `~/.config/vapor-forge/`. The installer covers the native Steam client; Flatpak Steam is not supported.
+To update by hand, run the install command again, or `./install.sh` from a newer release. `@ uninstall` or `./install.sh uninstall` removes the libraries, the drop-ins, and the launcher, and keeps your configuration in `~/.config/vapor-forge/`. The installer covers the native Steam client; Flatpak Steam is not supported.
 
-### Manual setup
+#### Manual setup
 
 Vapor Forge loads through the `LD_AUDIT` mechanism. List both libraries: the dynamic loader skips the one whose architecture does not match the process, so the same value works for the 32-bit and the 64-bit Steam client.
 
@@ -76,23 +65,51 @@ LD_AUDIT=/path/to/i686/libvapor_forge.so:/path/to/x86_64/libvapor_forge.so steam
 
 Local builds place the libraries in `target/{i686,x86_64}-unknown-linux-gnu/{debug,release}/`. The 64-bit Proton helper `libvapor_forge_proton_inject.so` is looked up next to the loaded library, then in `/usr/lib` and `/usr/lib64`. Releases ship it in both architecture directories. If you keep it elsewhere, set `[library_inject] helper_path`.
 
-The 64-bit audit loader initializes configuration, scripting, diagnostics, debug IPC, SteamClient hooks, SteamUI hooks, VMT-scanner hooks, and launch-environment injection. pkg0 PackageInfo field offsets are verified for the current 64-bit Steam baseline (`PackageId` at `+0x00`, `status` at `+0x18`, `m_vecAppIDs` at `+0x40`). The 64-bit `CPackageInfo::GetPackageInfo` hook captures the package-store object and calls Steam's token-map lookup with pkg0's known access token.
+### Windows (beta)
 
-### File layout
+1. Download `vapor-forge-<version>-windows-x64.zip` from [Releases](https://github.com/Hintay/vapor-forge/releases) and extract it.
+2. Exit Steam.
+3. Copy `version.dll` into the Steam installation folder, next to `steam.exe` (by default `C:\Program Files (x86)\Steam`).
+4. Start Steam as usual.
+
+To uninstall, exit Steam and delete `version.dll` from the Steam folder. Your configuration in `%APPDATA%\vapor-forge\` is kept.
+
+### macOS (beta)
+
+Requires a Mac with Apple silicon, macOS 12 or later, and Steam installed and started at least once.
+
+1. Download `vapor-forge-<version>-macos-arm64.zip` from [Releases](https://github.com/Hintay/vapor-forge/releases) and extract it.
+2. Quit Steam.
+3. Move `Vapor Forge Steam.app` to `~/Applications` or `/Applications`.
+4. Open `Vapor Forge Steam.app`. The app is not notarized, so the first time macOS blocks it: open System Settings, Privacy & Security, and choose Open Anyway.
+
+From now on, start Steam from `Vapor Forge Steam.app`, not from Steam's own app, which cannot load Vapor Forge. Opening the app once also makes it the handler for `steam://` links, and it keeps Vapor Forge loaded when Steam restarts itself after an update.
+
+To start Steam with Vapor Forge at login (macOS 13 or later), turn off Steam's own "Run Steam when my computer starts" and run once:
+
+```sh
+~/Applications/Vapor\ Forge\ Steam.app/Contents/MacOS/VaporForgeSteam --login-item on
+```
+
+Use the `/Applications` path if you put the app there, and `--login-item off` to undo it. The launcher writes its log to `~/Library/Logs/VaporForgeSteam.log`. To uninstall, turn the login item off, quit Steam, and delete the app. Your configuration in `~/.config/vapor-forge/` is kept.
+
+### Updates
+
+When a newer release is published, Vapor Forge announces it with a Steam notification at startup. Clicking it downloads the release, checks it against the signed release manifest, and replaces the installed files, which take effect after a Steam restart. `[toast] update = false` turns this off.
+
+## Configuration
+
+Configuration lives in `~/.config/vapor-forge/` on Linux and macOS and in `%APPDATA%\vapor-forge\` on Windows:
 
 ```
-~/.config/vapor-forge/
+vapor-forge/
   config.toml               # main configuration
   targets.*.toml            # managed hotfix candidates and active caches
   scripts/                  # user Lua scripts
   cache/                    # ticket and session cache
 ```
 
-Lua scripts are also loaded from `{Steam}/config/lua/` if the directory exists.
-
-## Configuration
-
-All configuration lives in `~/.config/vapor-forge/config.toml`. The file is optional. If no config exists, Vapor Forge creates a starter file from `res/config.default.toml` with recommended defaults and commented examples. Existing files are never rewritten by the runtime. Defaults are applied for every missing field, unknown fields (such as a renamed option) are skipped with a warning in the log, and changes are picked up automatically through hot-reload. The `vapor-forge-config-check` tool can preview template updates explicitly.
+`config.toml` is optional. If no config exists, Vapor Forge creates a starter file from `res/config.default.toml` with recommended defaults and commented examples. Existing files are never rewritten by the runtime. Defaults are applied for every missing field, unknown fields (such as a renamed option) are skipped with a warning in the log, and changes are picked up automatically through hot-reload. The `vapor-forge-config-check` tool can preview template updates explicitly.
 
 See `res/config.default.toml` for the full generated template and commented examples.
 
@@ -122,8 +139,48 @@ The token is sent to Cumulus by both the metadata adapter and Steam's HTTP byte 
 Lua scripts can register apps, set avatars, provide stat donors, and more. Scripts are loaded from (in priority order):
 
 1. `{Steam}/config/lua/`
-2. `~/.config/vapor-forge/scripts/`
+2. `scripts/` in the configuration directory
 3. Paths listed in `[scripting].paths`
+
+## Build
+
+- **Rust** 1.85+ (MSRV), toolchain **1.96.0** pinned in `rust-toolchain.toml`; `rustup` installs it and the targets automatically on first build.
+
+### Linux
+
+- **Targets:** `i686-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`
+- **i686 linker:** `gcc` with 32-bit libc headers (`-m32`)
+- **x86_64 Linux linker:** `x86_64-linux-gnu-gcc` when cross-building from a non-Linux host
+- **Binary runtime:** glibc 2.17 or newer
+
+```sh
+cargo build-main            # 32-bit main library  (libvapor_forge.so)
+cargo build-main64          # 64-bit main library  (libvapor_forge.so)
+cargo build-inject          # 64-bit Proton helper (libvapor_forge_proton_inject.so)
+
+cargo build-main-release    # release variants
+cargo build-main64-release
+cargo build-inject-release
+```
+
+Published artifacts are cross-linked with Zig against glibc 2.17. Local builds using the commands above inherit the host system's glibc baseline.
+
+### Windows
+
+Build on Windows with the MSVC toolchain. The output is `target/x86_64-pc-windows-msvc/release/version.dll`.
+
+```sh
+cargo build --release -p vapor-forge-win-loader --target x86_64-pc-windows-msvc
+```
+
+### macOS
+
+Build on an Apple silicon Mac with the Xcode command line tools. The script packages the library into `target/macos/Vapor Forge Steam.app`; `--install` also copies the app to `~/Applications`.
+
+```sh
+cargo build --release -p vapor-forge-audit-loader
+scripts/macos-build-launcher.sh --install
+```
 
 ## Check
 
