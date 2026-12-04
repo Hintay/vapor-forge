@@ -67,31 +67,39 @@ Local builds place the libraries in `target/{i686,x86_64}-unknown-linux-gnu/{deb
 
 ### Windows (beta)
 
-1. Download `vapor-forge-<version>-windows-x64.zip` from [Releases](https://github.com/Hintay/vapor-forge/releases) and extract it.
-2. Exit Steam.
-3. Copy `version.dll` into the Steam installation folder, next to `steam.exe` (by default `C:\Program Files (x86)\Steam`).
-4. Start Steam as usual.
+Exit Steam, then run this in PowerShell:
 
-To uninstall, exit Steam and delete `version.dll` from the Steam folder. Your configuration in `%APPDATA%\vapor-forge\` is kept.
+```powershell
+irm https://raw.githubusercontent.com/Hintay/vapor-forge/main/scripts/get.ps1 | iex
+```
+
+It finds Steam through the registry and puts `version.dll` next to `steam.exe`. Start Steam as usual afterwards. To pass a command or option, such as `uninstall`, `-Version v0.1.2`, or `-SteamPath D:\Steam` when Steam is elsewhere, run the script this way:
+
+```powershell
+iex "& { $(irm https://raw.githubusercontent.com/Hintay/vapor-forge/main/scripts/get.ps1) } uninstall"
+```
+
+Vapor Forge does not run alongside other Steam mods. If it finds another Steam mod's loader in the Steam folder, it lists the files and asks before moving them to `vapor-forge-backup` in the Steam folder; it does not replace or remove a `version.dll` that another tool installed. If writing to the Steam folder is denied, run PowerShell as administrator.
+
+To install by hand instead, download `vapor-forge-<version>-windows-x64.zip` from [Releases](https://github.com/Hintay/vapor-forge/releases), exit Steam, and copy `version.dll` into the Steam folder (by default `C:\Program Files (x86)\Steam`). To uninstall by hand, exit Steam and delete `version.dll`. Your configuration in `%APPDATA%\vapor-forge\` is kept either way.
 
 ### macOS (beta)
 
-Requires a Mac with Apple silicon, macOS 12 or later, and Steam installed and started at least once.
+Requires a Mac with Apple silicon, macOS 12 or later, and Steam installed and started at least once. Run the same command as on Linux:
 
-1. Download `vapor-forge-<version>-macos-arm64.zip` from [Releases](https://github.com/Hintay/vapor-forge/releases) and extract it.
-2. Quit Steam.
-3. Move `Vapor Forge Steam.app` to `~/Applications` or `/Applications`.
-4. Open `Vapor Forge Steam.app`. The app is not notarized, so the first time macOS blocks it: open System Settings, Privacy & Security, and choose Open Anyway.
+```sh
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/Hintay/vapor-forge/main/scripts/get.sh)" @ install
+```
 
-From now on, start Steam from `Vapor Forge Steam.app`, not from Steam's own app, which cannot load Vapor Forge. Opening the app once also makes it the handler for `steam://` links, and it keeps Vapor Forge loaded when Steam restarts itself after an update.
+It installs `Vapor Forge Steam.app` to `~/Applications`, or updates the copy in `/Applications` if you put it there. Add `--login-item` to also start Steam with Vapor Forge at login (macOS 13 or later); keep Steam's own "Run Steam when my computer starts" off. `@ uninstall` removes the app and its login item.
 
-To start Steam with Vapor Forge at login (macOS 13 or later), turn off Steam's own "Run Steam when my computer starts" and run once:
+From now on, quit Steam and start it from `Vapor Forge Steam.app`, not from Steam's own app, which cannot load Vapor Forge. Opening the app once also makes it the handler for `steam://` links, and it keeps Vapor Forge loaded when Steam restarts itself after an update. The launcher writes its log to `~/Library/Logs/VaporForgeSteam.log`. Your configuration in `~/.config/vapor-forge/` is kept on uninstall.
+
+To install by hand instead, download `vapor-forge-<version>-macos-arm64.zip` from [Releases](https://github.com/Hintay/vapor-forge/releases), extract it, and move `Vapor Forge Steam.app` to `~/Applications` or `/Applications`. A browser download is quarantined and the app is not notarized, so the first time you open it macOS blocks it: open System Settings, Privacy & Security, and choose Open Anyway. The login item can then be set with:
 
 ```sh
 ~/Applications/Vapor\ Forge\ Steam.app/Contents/MacOS/VaporForgeSteam --login-item on
 ```
-
-Use the `/Applications` path if you put the app there, and `--login-item off` to undo it. The launcher writes its log to `~/Library/Logs/VaporForgeSteam.log`. To uninstall, turn the login item off, quit Steam, and delete the app. Your configuration in `~/.config/vapor-forge/` is kept.
 
 ### Updates
 

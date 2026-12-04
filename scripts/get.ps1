@@ -4,7 +4,7 @@
 #
 # With arguments:
 #
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Hintay/vapor-forge/main/scripts/get.ps1))) uninstall
+#   iex "& { $(irm https://raw.githubusercontent.com/Hintay/vapor-forge/main/scripts/get.ps1) } uninstall"
 #
 # Commands: install (default), uninstall, help. Options: -Version TAG to use a
 # release other than the latest, -SteamPath DIR when Steam is not where its
