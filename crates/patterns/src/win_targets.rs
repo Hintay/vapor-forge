@@ -74,6 +74,7 @@ pub mod names {
     pub const B_IS_DLC_ENABLED: &str = "IClientAppManager::BIsDlcEnabled";
     pub const IS_CLOUD_ENABLED_FOR_APP: &str = "IClientRemoteStorageMap::IsCloudEnabledForApp";
     pub const SET_CLOUD_ENABLED_FOR_APP: &str = "IClientRemoteStorageMap::SetCloudEnabledForApp";
+    pub const GET_APP_ID: &str = "CSteamEngine::GetAppID";
     pub const IS_CLOUD_ENABLED_FOR_ACCOUNT: &str =
         "IClientRemoteStorageMap::IsCloudEnabledForAccount";
 
@@ -188,6 +189,7 @@ pub struct WindowsTargets {
     pub is_cloud_enabled_for_app: Result<u32, String>,
     pub set_cloud_enabled_for_app: Result<u32, String>,
     pub is_cloud_enabled_for_account: Result<u32, String>,
+    pub get_app_id: Result<u32, String>,
     /// `CUser`'s implementation of `IClientUser::RequiresLegacyCDKey`.
     pub requires_legacy_cdkey: Result<u32, String>,
     /// `CUserRemoteStorage::FileWrite(app, root, file, data, size)`, which VF
@@ -462,6 +464,7 @@ impl<'a> Analysis<'a> {
             is_cloud_enabled_for_app: function(names::IS_CLOUD_ENABLED_FOR_APP),
             set_cloud_enabled_for_app: function(names::SET_CLOUD_ENABLED_FOR_APP),
             is_cloud_enabled_for_account: function(names::IS_CLOUD_ENABLED_FOR_ACCOUNT),
+            get_app_id: function(names::GET_APP_ID),
             requires_legacy_cdkey: function(names::REQUIRES_LEGACY_CDKEY),
             remote_storage_file_write: function(names::WRITE_VDF_FILE),
             get_shader_cache_depot: function(names::GET_SHADER_CACHE_DEPOT),
@@ -2064,6 +2067,7 @@ mod tests {
             names::IS_CLOUD_ENABLED_FOR_APP,
             names::SET_CLOUD_ENABLED_FOR_APP,
             names::IS_CLOUD_ENABLED_FOR_ACCOUNT,
+            names::GET_APP_ID,
             names::NATIVE_DELIVERY,
             names::CLOUD_HTTP,
             names::APP_INFO,

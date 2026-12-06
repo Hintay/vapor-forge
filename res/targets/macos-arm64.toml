@@ -118,6 +118,38 @@ locate = { string_ref = "Failed to create first worker thread in AddWorkItem()" 
 [steamclient."CFamilySharing::GetLockingAccount"]
 locate = { callee_of = { impl = { class = "CUserAppManager", interface = "IClientAppManager", method = "GetAppStateInfo" } }, depth = 2, predicate = "validated" }
 
+# IPC proxy wrappers and implementations, named by the IPC interface layout.
+[steamclient."IClientUserMap::GetSteamID"]
+locate = { proxy_method = { interface = "IClientUser", method = "GetSteamID" } }
+
+[steamclient."IClientConfigStoreMap::GetUint64"]
+locate = { proxy_method = { interface = "IClientConfigStore", method = "GetUint64", slot = 3 } }
+
+[steamclient."IClientConfigStoreMap::SetUint64"]
+locate = { proxy_method = { interface = "IClientConfigStore", method = "SetUint64", slot = 11 } }
+
+# CUserAppManager's DLC checks: IPC calls from game processes reach these, not
+# the IClientAppManagerMap proxy.
+[steamclient."IClientAppManager::IsAppDlcInstalled"]
+locate = { impl = { class = "CUserAppManager", interface = "IClientAppManager", method = "IsAppDlcInstalled" } }
+
+[steamclient."IClientAppManager::BIsDlcEnabled"]
+locate = { impl = { class = "CUserAppManager", interface = "IClientAppManager", method = "BIsDlcEnabled" } }
+
+[steamclient."IClientRemoteStorageMap::IsCloudEnabledForApp"]
+locate = { proxy_method = { interface = "IClientRemoteStorage", method = "IsCloudEnabledForApp" } }
+
+[steamclient."IClientRemoteStorageMap::SetCloudEnabledForApp"]
+locate = { proxy_method = { interface = "IClientRemoteStorage", method = "SetCloudEnabledForApp" } }
+
+[steamclient."IClientRemoteStorageMap::IsCloudEnabledForAccount"]
+locate = { proxy_method = { interface = "IClientRemoteStorage", method = "IsCloudEnabledForAccount" } }
+
+# CSteamEngine's IClientUtils::GetAppID, which the IPC dispatcher reaches
+# through the IClientUtils subobject.
+[steamclient."CSteamEngine::GetAppID"]
+locate = { impl = { class = "CSteamEngine", interface = "IClientUtils", method = "GetAppID" } }
+
 [steamui."CSteamUIAppController::RunFrame"]
 locate = { virtuals = "CSteamUIAppController", predicate = "validated" }
 

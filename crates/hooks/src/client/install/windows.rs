@@ -236,10 +236,7 @@ pub(super) fn do_install() {
         &targets.config_store_get_uint64,
         &targets.config_store_set_uint64,
     ) {
-        crate::vtable_scan::set_windows_config_store_uint64(
-            base + *get as usize,
-            base + *set as usize,
-        );
+        crate::vtable_scan::set_config_store_uint64(base + *get as usize, base + *set as usize);
     }
     let mut d_set_api_call_result = module.detour(
         names::SET_API_CALL_RESULT,
@@ -627,15 +624,15 @@ fn report_targets(targets: &WindowsTargets) {
     }
 }
 
-/// DLC, cloud, legacy CD key, shader cache and family lock hooks, with their
-/// capabilities.
+/// DLC, cloud, legacy CD key, shader cache, family lock and app avatar hooks,
+/// with their capabilities.
 fn install_feature_hooks(
     module: &Module,
     targets: &WindowsTargets,
     cm_ready: bool,
 ) -> Vec<HookResult> {
     use crate::client::{
-        cloud, cloud_http, dlc, env, family_lock, game_inject, legacy_cdkey, shader,
+        app_id, cloud, cloud_http, dlc, env, family_lock, game_inject, legacy_cdkey, shader,
     };
 
     let mut d_dlc_installed = module.detour(
@@ -715,6 +712,11 @@ fn install_feature_hooks(
         &targets.ipc_dispatch,
         game_inject::hk_ipc_dispatch as game_inject::IpcDispatchFn,
     );
+    let d_get_app_id = module.detour(
+        app_id::GET_APP_ID_NAME,
+        &targets.get_app_id,
+        app_id::hk_get_app_id as app_id::GetAppIdFn,
+    );
 
     let (
         dlc_installed,
@@ -728,6 +730,7 @@ fn install_feature_hooks(
         http_start,
         spawn,
         ipc_dispatch,
+        get_app_id,
     );
     // SAFETY: each process-lifetime detour slot is written once here.
     unsafe {
@@ -786,6 +789,11 @@ fn install_feature_hooks(
             addr_of_mut!(game_inject::IPC_DISPATCH_DETOUR),
             d_ipc_dispatch,
         );
+        get_app_id = install(
+            app_id::GET_APP_ID_NAME,
+            addr_of_mut!(app_id::GET_APP_ID_DETOUR),
+            d_get_app_id,
+        );
     }
 
     crate::capability::set_from_requirements(
@@ -832,5 +840,6 @@ fn install_feature_hooks(
         http_start,
         spawn,
         ipc_dispatch,
+        get_app_id,
     ]
 }

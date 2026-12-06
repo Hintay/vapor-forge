@@ -146,6 +146,11 @@ locate = { proxy_method = { interface = "IClientRemoteStorage", method = "SetClo
 [steamclient."IClientRemoteStorageMap::IsCloudEnabledForAccount"]
 locate = { proxy_method = { interface = "IClientRemoteStorage", method = "IsCloudEnabledForAccount" } }
 
+# CSteamEngine's IClientUtils::GetAppID, which the IPC dispatcher reaches
+# through the IClientUtils subobject.
+[steamclient."CSteamEngine::GetAppID"]
+locate = { impl = { class = "CSteamEngine", interface = "IClientUtils", method = "GetAppID" } }
+
 # IPC dispatch: asserts the pipe it serves and reports unknown commands.
 [steamclient."CIPCServer::ProcessMessage"]
 locate = { string_ref = ["hSteamPipe == m_hSteamPipeCurrent", "Unknown IPC command code /+/ %u.  %s"], virtuals = "CIPCServer", reads_args = [1, 2, 3] }

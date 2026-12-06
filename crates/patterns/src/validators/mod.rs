@@ -4,6 +4,8 @@
 //! checks every resolved hook target against them, and `vapor-forge-pattern-scan`
 //! reports the same evidence for sample binaries.
 
+#[macro_use]
+mod ipc;
 pub mod arm64;
 pub mod x86;
 

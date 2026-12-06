@@ -20,7 +20,7 @@ pub(super) enum Platform {
 /// `CSteamEngine::RegisterInternalCallback` shape each one hooks.
 macro_rules! steamclient_checks {
     ($register_internal_callback:expr) => {
-        &[
+        with_ipc_checks_arm64!(
             SemanticCheck::new(
                 "CUser::CheckAppOwnership",
                 check_app_ownership_evidence,
@@ -143,7 +143,7 @@ macro_rules! steamclient_checks {
                 cnet_packet_release_evidence,
                 "refcount decrement",
             ),
-        ]
+        )
     };
 }
 

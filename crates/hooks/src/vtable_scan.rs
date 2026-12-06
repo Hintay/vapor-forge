@@ -7,8 +7,6 @@ use std::sync::{Once, OnceLock};
 
 #[cfg(not(windows))]
 use tracing::{debug, info, warn};
-#[cfg(not(windows))]
-use vapor_forge_patterns::vtable_scan::DEFAULT_INTERFACES;
 
 static SCAN_ONCE: Once = Once::new();
 static SCAN_RESULT: OnceLock<ScanResult> = OnceLock::new();
@@ -37,10 +35,6 @@ struct ScanResult {
     interfaces: Vec<Interface>,
     by_name: HashMap<String, usize>,
     class_vtables: HashMap<String, Vec<ClassVtable>>,
-    /// Executable ranges of steamclient. Windows fills the table from PE
-    /// metadata and never reads code through it.
-    #[cfg_attr(windows, allow(dead_code))]
-    text: Vec<(usize, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -136,26 +130,22 @@ pub fn install_windows(interfaces: &[(&str, usize)], methods: &[(&str, Vec<(Stri
         interfaces,
         by_name,
         class_vtables: HashMap::new(),
-        text: Vec::new(),
     });
 }
 
-/// `IClientConfigStore` GetUint64 and SetUint64 proxy wrappers, validated by
-/// the Windows target resolver.
-#[cfg(windows)]
-static WINDOWS_CONFIG_STORE_UINT64: OnceLock<(usize, usize)> = OnceLock::new();
+/// `IClientConfigStore` GetUint64 and SetUint64 proxy wrappers, located and
+/// validated by the target table.
+static CONFIG_STORE_UINT64: OnceLock<(usize, usize)> = OnceLock::new();
 
-#[cfg(windows)]
-pub fn set_windows_config_store_uint64(get: usize, set: usize) {
-    let _ = WINDOWS_CONFIG_STORE_UINT64.set((get, set));
+pub fn set_config_store_uint64(get: usize, set: usize) {
+    let _ = CONFIG_STORE_UINT64.set((get, set));
 }
 
-#[cfg(windows)]
 pub fn config_store_uint64_method_address(
     method_kind: vapor_forge_patterns::vtable_scan::ConfigStoreUint64Method,
 ) -> Result<usize, String> {
     use vapor_forge_patterns::vtable_scan::ConfigStoreUint64Method;
-    let (get, set) = WINDOWS_CONFIG_STORE_UINT64
+    let (get, set) = CONFIG_STORE_UINT64
         .get()
         .copied()
         .ok_or_else(|| "IClientConfigStore uint64 methods were not located".to_owned())?;
@@ -163,84 +153,6 @@ pub fn config_store_uint64_method_address(
         ConfigStoreUint64Method::Get => get,
         ConfigStoreUint64Method::Set => set,
     })
-}
-
-#[cfg(not(windows))]
-pub fn config_store_uint64_method_address(
-    method_kind: vapor_forge_patterns::vtable_scan::ConfigStoreUint64Method,
-) -> Result<usize, String> {
-    #[cfg(not(target_arch = "aarch64"))]
-    use vapor_forge_patterns::vtable_scan::{config_store_uint64_wrapper_evidence, ElfClass};
-
-    let result = SCAN_RESULT
-        .get()
-        .ok_or_else(|| "vtable scan is unavailable".to_owned())?;
-    let index = *result
-        .by_name
-        .get("IClientConfigStore")
-        .ok_or_else(|| "IClientConfigStore vtable is unavailable".to_owned())?;
-    let interface = &result.interfaces[index];
-    if interface.candidate_count != 1 {
-        return Err(format!(
-            "IClientConfigStore produced {} RTTI vtables",
-            interface.candidate_count
-        ));
-    }
-    let methods = interface
-        .methods
-        .iter()
-        .filter(|method| method.name == method_kind.name())
-        .collect::<Vec<_>>();
-    if methods.len() != 1 {
-        return Err(format!(
-            "IClientConfigStore::{} produced {} slots",
-            method_kind.name(),
-            methods.len()
-        ));
-    }
-    let method = methods[0];
-    if method.slot != method_kind.slot() {
-        return Err(format!(
-            "IClientConfigStore::{} is slot {}, expected {}",
-            method_kind.name(),
-            method.slot,
-            method_kind.slot()
-        ));
-    }
-    if method.func_hash == 0 {
-        return Err(format!(
-            "IClientConfigStore::{} IPC hash is unavailable",
-            method_kind.name()
-        ));
-    }
-    let bytes = mapped_slice(&result.text, method.func_va, 0x240).ok_or_else(|| {
-        format!(
-            "IClientConfigStore::{} body is unreadable",
-            method_kind.name()
-        )
-    })?;
-    #[cfg(target_arch = "aarch64")]
-    let evidence = vapor_forge_patterns::vtable_scan::config_store_uint64_wrapper_evidence_arm64(
-        bytes,
-        method_kind,
-    );
-    #[cfg(not(target_arch = "aarch64"))]
-    let evidence = {
-        let class = if std::mem::size_of::<usize>() == 8 {
-            ElfClass::Elf64
-        } else {
-            ElfClass::Elf32
-        };
-        config_store_uint64_wrapper_evidence(bytes, class, method_kind)
-    };
-    if !evidence.is_complete() {
-        return Err(format!(
-            "IClientConfigStore::{} ABI validation failed: {}",
-            method_kind.name(),
-            evidence.describe()
-        ));
-    }
-    Ok(method.func_va)
 }
 
 pub fn interface_slot_count(iface: &str) -> Option<usize> {
@@ -269,53 +181,16 @@ pub fn class_method_candidates(class: &str) -> Vec<MethodCandidate> {
         .collect()
 }
 
-/// The function `class` runs for `iface::method`: the method's interface slot
-/// in the class's primary vtables, which start with the interface. IPC calls
-/// from game processes reach this function, not the `<Interface>Map` proxy.
-pub fn implementation_method_address(
-    class: &str,
-    iface: &str,
-    method: &str,
-) -> Result<usize, String> {
-    let slots = slots_of(iface, method);
-    let [slot] = slots[..] else {
-        return Err(format!("{iface}::{method} has {} slots", slots.len()));
-    };
-    let width = interface_slot_count(iface).ok_or_else(|| format!("{iface} width unknown"))?;
-    let mut widths: HashMap<usize, usize> = HashMap::new();
-    for candidate in class_method_candidates(class) {
-        if candidate.offset_to_top == 0 {
-            *widths.entry(candidate.vtable_va).or_default() += 1;
-        }
-    }
-    let mut addresses: Vec<usize> = class_method_candidates(class)
-        .into_iter()
-        .filter(|candidate| {
-            candidate.offset_to_top == 0
-                && candidate.slot == slot
-                && widths
-                    .get(&candidate.vtable_va)
-                    .is_some_and(|&n| n >= width)
-        })
-        .map(|candidate| candidate.func_va)
-        .collect();
-    addresses.sort_unstable();
-    addresses.dedup();
-    match addresses[..] {
-        [address] => Ok(address),
-        _ => Err(format!(
-            "{class} has {} primary implementations of {iface}::{method}",
-            addresses.len()
-        )),
-    }
-}
-
 /// Proxy vtables are named `<Interface>Map`; `CUserStats` is read by slot.
 #[cfg(not(windows))]
 const SLOT_CLASSES: [&str; 1] = ["CUserStats"];
 /// Classes whose every vtable, secondary ones included, is kept.
 #[cfg(not(windows))]
-const IMPLEMENTING_CLASSES: [&str; 3] = ["CUser", "CSteamEngine", "CUserAppManager"];
+const IMPLEMENTING_CLASSES: [&str; 1] = ["CUser"];
+/// IPC interfaces whose layout the runtime reads by name; the target table
+/// locates the other interface methods it hooks.
+#[cfg(not(windows))]
+const SCANNED_INTERFACES: [&str; 3] = ["IClientUser", "IClientUserStats", "IClientConfigStore"];
 
 #[cfg(windows)]
 fn do_scan() {}
@@ -361,7 +236,7 @@ fn do_scan() {
     };
 
     let mut interfaces: Vec<Interface> = Vec::new();
-    for &name in DEFAULT_INTERFACES {
+    for name in SCANNED_INTERFACES {
         let Some((proxy, candidate_count)) = primary(&format!("{name}Map")) else {
             continue;
         };
@@ -405,17 +280,6 @@ fn do_scan() {
             (class.to_owned(), vtables)
         })
         .collect();
-    let text = image
-        .segments()
-        .iter()
-        .filter(|segment| segment.executable)
-        .map(|segment| {
-            (
-                at(segment.address),
-                at(segment.address) + segment.bytes.len(),
-            )
-        })
-        .collect();
     drop(image);
 
     let by_name = interfaces
@@ -430,7 +294,7 @@ fn do_scan() {
         .count();
     info!(
         found = interfaces.len(),
-        expected = DEFAULT_INTERFACES.len() + SLOT_CLASSES.len(),
+        expected = SCANNED_INTERFACES.len() + SLOT_CLASSES.len(),
         class_vtables = class_vtables.values().map(Vec::len).sum::<usize>(),
         func_hashes = func_hash_count,
         elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
@@ -455,22 +319,5 @@ fn do_scan() {
         interfaces,
         by_name,
         class_vtables,
-        text,
     });
-}
-
-/// `max_len` bytes at `va`, cut at the end of the range of `ranges` holding
-/// it.
-#[cfg_attr(windows, allow(dead_code))]
-fn mapped_slice(ranges: &[(usize, usize)], va: usize, max_len: usize) -> Option<&'static [u8]> {
-    let &(_, end) = ranges
-        .iter()
-        .find(|&&(start, end)| start <= va && va < end)?;
-    let len = max_len.min(end.checked_sub(va)?);
-    if len == 0 {
-        return None;
-    }
-    // SAFETY: the range lies in an executable segment of steamclient, which
-    // stays mapped while Steam runs.
-    Some(unsafe { std::slice::from_raw_parts(va as *const u8, len) })
 }

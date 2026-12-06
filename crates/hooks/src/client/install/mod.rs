@@ -375,6 +375,18 @@ pub(crate) fn resolve_from_registry<F: vapor_forge_hook_engine::detour::HookFn>(
     resolve_from_address(code, name, addr, replacement)
 }
 
+/// Detour the registry's target `target` under the hook name `hook`.
+fn resolve_target_as<F: vapor_forge_hook_engine::detour::HookFn>(
+    registry: &PatternRegistry,
+    code: &CodeRegion,
+    target: &str,
+    hook: &str,
+    replacement: F,
+) -> Option<PendingDetour<F>> {
+    let address = resolve_address_from_registry(registry, code, target)?;
+    resolve_from_address(code, hook, address, replacement)
+}
+
 pub(crate) fn resolve_address_from_registry(
     registry: &PatternRegistry,
     code: &CodeRegion,
@@ -454,121 +466,6 @@ fn set_api_call_result_abi_holds(code: &CodeRegion, addr: usize) -> bool {
         "hook semantic validation passed"
     );
     true
-}
-
-fn resolve_interface_method<F: vapor_forge_hook_engine::detour::HookFn>(
-    code: &CodeRegion,
-    name: &str,
-    interface: &str,
-    method: &str,
-    replacement: F,
-) -> Option<PendingDetour<F>> {
-    let address = resolve_interface_method_address(code, name, interface, method)?;
-    resolve_from_address(code, name, address, replacement)
-}
-
-fn resolve_implementation_method<F: vapor_forge_hook_engine::detour::HookFn>(
-    code: &CodeRegion,
-    name: &str,
-    class: &str,
-    interface: &str,
-    method: &str,
-    replacement: F,
-) -> Option<PendingDetour<F>> {
-    let address = match crate::vtable_scan::implementation_method_address(class, interface, method)
-    {
-        Ok(address) => address,
-        Err(error) => {
-            error!(hook = name, class, interface, method, %error, "implementation method lookup failed");
-            return None;
-        }
-    };
-    if address < code.base || address >= code.base.saturating_add(code.bytes.len()) {
-        error!(
-            hook = name,
-            class,
-            address = format_args!("0x{address:x}"),
-            "implementation method is outside steamclient executable code"
-        );
-        return None;
-    }
-    resolve_from_address(code, name, address, replacement)
-}
-
-fn resolve_interface_method_address(
-    code: &CodeRegion,
-    name: &str,
-    interface: &str,
-    method: &str,
-) -> Option<usize> {
-    if interface == "IClientConfigStore" {
-        let method_kind = match method {
-            "GetUint64" => vapor_forge_patterns::vtable_scan::ConfigStoreUint64Method::Get,
-            "SetUint64" => vapor_forge_patterns::vtable_scan::ConfigStoreUint64Method::Set,
-            _ => {
-                error!(
-                    hook = name,
-                    interface, method, "unsupported config-store method"
-                );
-                return None;
-            }
-        };
-        let address = match crate::vtable_scan::config_store_uint64_method_address(method_kind) {
-            Ok(address) => address,
-            Err(error) => {
-                error!(hook = name, interface, method, %error, "interface method semantic validation failed");
-                return None;
-            }
-        };
-        if address < code.base || address >= code.base.saturating_add(code.bytes.len()) {
-            error!(
-                hook = name,
-                interface,
-                method,
-                address = format_args!("0x{address:x}"),
-                "interface method is outside steamclient executable code"
-            );
-            return None;
-        }
-        debug!(
-            hook = name,
-            interface,
-            method,
-            address = format_args!("0x{address:x}"),
-            "interface method semantic validation passed"
-        );
-        return Some(address);
-    }
-    let slots = crate::vtable_scan::slots_of(interface, method);
-    if slots.len() != 1 {
-        error!(
-            hook = name,
-            interface,
-            method,
-            found = slots.len(),
-            "interface method lookup did not produce one slot"
-        );
-        return None;
-    }
-    let slot = slots[0];
-    let Some(address) = crate::vtable_scan::method_address(interface, slot) else {
-        error!(
-            hook = name,
-            interface, method, slot, "interface method address unavailable"
-        );
-        return None;
-    };
-    if address < code.base || address >= code.base.saturating_add(code.bytes.len()) {
-        error!(
-            hook = name,
-            interface,
-            method,
-            address = format_args!("0x{address:x}"),
-            "interface method is outside steamclient executable code"
-        );
-        return None;
-    }
-    Some(address)
 }
 
 fn resolve_cuser_adapter<F: vapor_forge_hook_engine::detour::HookFn>(
@@ -766,20 +663,28 @@ fn do_install() {
         super::internal_callbacks::hk_register_internal_callback
             as super::internal_callbacks::RegisterInternalCallbackFn,
     );
-    let mut d_get_steam_id = resolve_interface_method(
+    let mut d_get_steam_id = resolve_target_as(
+        &registry,
         &code,
+        "IClientUserMap::GetSteamID",
         super::user::GET_STEAM_ID_NAME,
-        "IClientUser",
-        "GetSteamID",
         super::user::hk_get_steam_id as super::user::GetSteamIdFn,
     );
-    let mut d_set_client_id = resolve_interface_method(
-        &code,
-        super::client_id::SET_UINT64_NAME,
-        "IClientConfigStore",
-        "SetUint64",
-        super::client_id::hk_set_uint64 as super::client_id::SetUint64Fn,
-    );
+    let config_store_get =
+        resolve_address_from_registry(&registry, &code, "IClientConfigStoreMap::GetUint64");
+    let config_store_set =
+        resolve_address_from_registry(&registry, &code, "IClientConfigStoreMap::SetUint64");
+    if let (Some(get), Some(set)) = (config_store_get, config_store_set) {
+        crate::vtable_scan::set_config_store_uint64(get, set);
+    }
+    let mut d_set_client_id = config_store_set.and_then(|address| {
+        resolve_from_address(
+            &code,
+            super::client_id::SET_UINT64_NAME,
+            address,
+            super::client_id::hk_set_uint64 as super::client_id::SetUint64Fn,
+        )
+    });
     let mut d_user_interface_init = resolve_from_registry(
         &registry,
         &code,
@@ -805,42 +710,37 @@ fn do_install() {
         "CUser::GetSubscribedApps",
         super::ownership::hk_get_subscribed_apps as super::ownership::GetSubscribedAppsFn,
     );
-    let mut d_is_cloud_enabled = resolve_interface_method(
+    let mut d_is_cloud_enabled = resolve_target_as(
+        &registry,
         &code,
+        "IClientRemoteStorageMap::IsCloudEnabledForApp",
         super::cloud::IS_CLOUD_ENABLED_NAME,
-        "IClientRemoteStorage",
-        "IsCloudEnabledForApp",
         super::cloud::hk_is_cloud_enabled_for_app as super::cloud::IsCloudEnabledForAppFn,
     );
-    if let Some(address) = resolve_interface_method_address(
+    if let Some(address) = resolve_address_from_registry(
+        &registry,
         &code,
-        "IClientRemoteStorage::SetCloudEnabledForApp",
-        "IClientRemoteStorage",
-        "SetCloudEnabledForApp",
+        "IClientRemoteStorageMap::SetCloudEnabledForApp",
     ) {
         super::cloud::set_set_cloud_function(address);
     }
-    let d_is_cloud_enabled_for_account = resolve_interface_method(
+    let d_is_cloud_enabled_for_account = resolve_target_as(
+        &registry,
         &code,
+        "IClientRemoteStorageMap::IsCloudEnabledForAccount",
         super::cloud::IS_CLOUD_ENABLED_FOR_ACCOUNT_NAME,
-        "IClientRemoteStorage",
-        "IsCloudEnabledForAccount",
         super::cloud::hk_is_cloud_enabled_for_account as super::cloud::IsCloudEnabledForAccountFn,
     );
-    let mut d_is_app_dlc_installed = resolve_implementation_method(
+    let mut d_is_app_dlc_installed = resolve_from_registry(
+        &registry,
         &code,
         super::dlc::IS_APP_DLC_INSTALLED_NAME,
-        "CUserAppManager",
-        "IClientAppManager",
-        "IsAppDlcInstalled",
         super::dlc::hk_is_app_dlc_installed as super::dlc::IsAppDlcInstalledFn,
     );
-    let mut d_b_is_dlc_enabled = resolve_implementation_method(
+    let mut d_b_is_dlc_enabled = resolve_from_registry(
+        &registry,
         &code,
         super::dlc::B_IS_DLC_ENABLED_NAME,
-        "CUserAppManager",
-        "IClientAppManager",
-        "BIsDlcEnabled",
         super::dlc::hk_b_is_dlc_enabled as super::dlc::BIsDlcEnabledFn,
     );
     super::current_app::resolve(&code);
@@ -929,14 +829,12 @@ fn do_install() {
         super::family_lock::GET_LOCKING_ACCOUNT_NAME,
         super::family_lock::hk_get_locking_account as super::family_lock::GetLockingAccountFn,
     );
-    let d_get_app_id = super::app_id::resolve_address(&code).and_then(|address| {
-        resolve_from_address(
-            &code,
-            super::app_id::GET_APP_ID_NAME,
-            address,
-            super::app_id::hk_get_app_id as super::app_id::GetAppIdFn,
-        )
-    });
+    let d_get_app_id = resolve_from_registry(
+        &registry,
+        &code,
+        super::app_id::GET_APP_ID_NAME,
+        super::app_id::hk_get_app_id as super::app_id::GetAppIdFn,
+    );
     let mut d_send_frame = resolve_from_registry(
         &registry,
         &code,

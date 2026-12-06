@@ -1105,8 +1105,12 @@ fn split_decimal_prefix(text: &str) -> Option<(usize, &str)> {
 
 /// Interface wrappers are only meaningful through the implementation they
 /// forward to.
+/// An `IClient*` target must be the implementation, except an
+/// `IClient*Map::` target, which names the IPC proxy wrapper on purpose.
 fn requires_interface_implementation(name: &str) -> bool {
-    name.starts_with("IClient")
+    name.split("::")
+        .next()
+        .is_some_and(|class| class.starts_with("IClient") && !class.ends_with("Map"))
 }
 
 fn executable_segment(data: &[u8]) -> Result<ExecutableSegment<'_>, String> {

@@ -17,7 +17,7 @@ pub enum SemanticArch {
     X86_64,
 }
 
-const STEAMCLIENT32_SEMANTIC_CHECKS: &[SemanticCheck] = &[
+const STEAMCLIENT32_SEMANTIC_CHECKS: &[SemanticCheck] = with_ipc_checks_x86!(32;
     SemanticCheck::new(
         "CSteamEngine::SetAPICallResult",
         set_api_call_result32_evidence,
@@ -147,9 +147,9 @@ const STEAMCLIENT32_SEMANTIC_CHECKS: &[SemanticCheck] = &[
         set_env_string32_evidence,
         "env map insertion",
     ),
-];
+);
 
-const STEAMCLIENT64_SEMANTIC_CHECKS: &[SemanticCheck] = &[
+const STEAMCLIENT64_SEMANTIC_CHECKS: &[SemanticCheck] = with_ipc_checks_x86!(64;
     SemanticCheck::new(
         "CSteamEngine::SetAPICallResult",
         set_api_call_result64_evidence,
@@ -279,7 +279,7 @@ const STEAMCLIENT64_SEMANTIC_CHECKS: &[SemanticCheck] = &[
         set_env_string64_evidence,
         "env map insertion",
     ),
-];
+);
 
 const STEAMUI32_SEMANTIC_CHECKS: &[SemanticCheck] = &[
     SemanticCheck::new(

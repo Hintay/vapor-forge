@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 
 use crate::arg_flow;
-use crate::arm64::{self, Insn, Origin};
+use crate::arm64::{self, Insn};
 use crate::image::{Arch, Image};
 use crate::recipe::{self, Locate, Pick, Table};
 
@@ -105,7 +105,7 @@ impl<'i, 'a, 'c> Analysis<'i, 'a, 'c> {
         match self.image.arch() {
             Arch::X86 => arg_flow::trace(32, bytes, offset, TRACE_WINDOW).arguments_read,
             Arch::X86_64 => arg_flow::trace(64, bytes, offset, TRACE_WINDOW).arguments_read,
-            Arch::Arm64 => arm64_arguments_read(bytes, offset),
+            Arch::Arm64 => arm64::arguments_read(bytes, offset, TRACE_WINDOW),
         }
     }
 }
@@ -191,69 +191,6 @@ impl<'a> recipe::Host<'a> for Analysis<'_, 'a, '_> {
             COMPANION_CALLEE => Ok(self.companion_callees(function)),
             _ => Err(format!("unknown relation {name:?}")),
         }
-    }
-}
-
-/// Argument registers an arm64 function reads, from its entry: a register
-/// still holding an entry argument (or a pointer into one) that an
-/// instruction on a path from the entry uses.
-fn arm64_arguments_read(code: &[u8], offset: usize) -> Vec<u8> {
-    let mut read = Vec::new();
-    for step in arm64::trace(code, offset, TRACE_WINDOW) {
-        if !step.reachable {
-            continue;
-        }
-        let sources: Vec<u8> = match step.insn {
-            Insn::Bl { .. } => (0..8).collect(),
-            other => arm64_sources(other),
-        };
-        for register in sources {
-            if let Some(Origin::Argument(argument) | Origin::ArgumentPlus(argument, _)) =
-                step.origin(register)
-            {
-                if !read.contains(&argument) {
-                    read.push(argument);
-                }
-            }
-        }
-        if matches!(step.insn, Insn::Ret) {
-            break;
-        }
-    }
-    read.sort_unstable();
-    read
-}
-
-/// General registers an arm64 instruction reads.
-fn arm64_sources(insn: Insn) -> Vec<u8> {
-    match insn {
-        Insn::MovReg { rm, .. } => vec![rm],
-        Insn::AddImm { rn, .. }
-        | Insn::SubImm { rn, .. }
-        | Insn::AndImm { rn, .. }
-        | Insn::OrrImm { rn, .. }
-        | Insn::TstImm { rn, .. }
-        | Insn::CmpImm { rn, .. }
-        | Insn::Rev { rn, .. }
-        | Insn::Lsl { rn, .. }
-        | Insn::Lsr { rn, .. }
-        | Insn::Load { rn, .. }
-        | Insn::LoadPair { rn, .. }
-        | Insn::SimdPair { rn, .. }
-        | Insn::Blr { rn }
-        | Insn::Br { rn } => vec![rn],
-        Insn::AddReg { rn, rm, .. }
-        | Insn::SubReg { rn, rm, .. }
-        | Insn::CmpReg { rn, rm }
-        | Insn::LoadIndexed { rn, rm, .. } => vec![rn, rm],
-        Insn::Store { rt, rn, simd, .. } => match simd {
-            true => vec![rn],
-            false => vec![rt, rn],
-        },
-        Insn::StoreIndexed { rt, rn, rm, .. } => vec![rt, rn, rm],
-        Insn::StorePair { rt, rt2, rn, .. } => vec![rt, rt2, rn],
-        Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. } => vec![rt],
-        _ => Vec::new(),
     }
 }
 
@@ -630,12 +567,12 @@ mod tests {
         // ldr w8, [x1]; add x0, x2, #1; ret
         let words = [0xB940_0028u32, 0x9100_0440, 0xD65F_03C0];
         let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        assert_eq!(arm64_arguments_read(&code, 0), [1, 2]);
+        assert_eq!(arm64::arguments_read(&code, 0, TRACE_WINDOW), [1, 2]);
         // mov x0, #1; ret
         let code: Vec<u8> = [0xD280_0020u32, 0xD65F_03C0]
             .iter()
             .flat_map(|word| word.to_le_bytes())
             .collect();
-        assert!(arm64_arguments_read(&code, 0).is_empty());
+        assert!(arm64::arguments_read(&code, 0, TRACE_WINDOW).is_empty());
     }
 }
