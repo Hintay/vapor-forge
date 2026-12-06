@@ -10,6 +10,7 @@ use vapor_forge_hook_engine::plan::{
     validate_hook_target, AddressRange, HookPlanError, HookTargetInput, ValidatedHookTarget,
 };
 
+mod client_hooks;
 mod finalize;
 mod hotfix;
 mod package_info;

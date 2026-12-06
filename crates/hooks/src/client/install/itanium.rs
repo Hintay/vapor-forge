@@ -8,15 +8,18 @@ use tracing::{error, info, warn};
 use vapor_forge_hook_engine::detour::PendingDetour;
 #[cfg(not(target_os = "macos"))]
 use vapor_forge_memory::{find_proc_self_maps_targets, ProcMapsEntry};
+use vapor_forge_patterns::env_writer::EnvWriterAbi;
 use vapor_forge_patterns::names;
 use vapor_forge_patterns::registry::{
     PatternArchitecture, PatternRegistry, PatternTarget, SteamBinaryFamily,
 };
 
+use super::client_hooks::{ClientHooks, PlatformDetours};
 use super::finalize::{install, ready, whole_or_none};
 #[cfg(not(target_os = "macos"))]
 use super::MAX_TARGET_MAPPINGS;
-use super::{config, disable_hook_batch_capabilities, resolve_from_address, HookBatch, CODE_RANGE};
+use super::{config, disable_hook_batch_capabilities, HookBatch, CODE_RANGE};
+use crate::client::{env, spawn_env};
 use crate::hook_report::{log_drift_summary, log_hook_details, store_results, HookResult};
 use crate::module_targets::CodeRegion;
 use crate::module_targets::{ModuleTargets, RegistryTargets};
@@ -139,55 +142,101 @@ fn steam_binary_family_from_path(path: &std::path::Path) -> Option<SteamBinaryFa
     ordinary.then_some(SteamBinaryFamily::Ordinary)
 }
 
-fn resolve_set_api_call_result(
-    targets: &RegistryTargets<'_>,
-) -> Option<PendingDetour<crate::client::callback_notify::SetApiCallResultFn>> {
-    const NAME: &str = names::SET_API_CALL_RESULT;
-    let code = targets.code;
-    let addr = targets.address(NAME)?;
-    // On arm64 the pattern's semantic validator already checked the
-    // seven-argument shape the replacement uses.
-    #[cfg(not(target_arch = "aarch64"))]
-    if !set_api_call_result_abi_holds(code, addr) {
-        return None;
-    }
-    resolve_from_address(
-        code,
-        NAME,
-        addr,
-        crate::client::callback_notify::hk_set_api_call_result
-            as crate::client::callback_notify::SetApiCallResultFn,
-    )
+/// The hooks that load libraries into launched games through the spawn
+/// environment.
+struct LaunchHooks {
+    build_spawn_env: Option<PendingDetour<spawn_env::BuildSpawnEnvBlockFn>>,
+    spawn_process: Option<PendingDetour<env::SpawnProcessFn>>,
+    set_env_string: Option<PendingDetour<spawn_env::SetEnvStringFn>>,
+    set_env_string_sep: Option<PendingDetour<spawn_env::SetEnvStringSepFn>>,
 }
 
-#[cfg(not(target_arch = "aarch64"))]
-fn set_api_call_result_abi_holds(code: &CodeRegion, addr: usize) -> bool {
-    const NAME: &str = names::SET_API_CALL_RESULT;
-    let Some(offset) = addr.checked_sub(code.base) else {
-        return false;
-    };
-    let Some(evidence) = vapor_forge_patterns::semantic::set_api_call_result_evidence(
-        code.bytes,
-        offset,
-        std::mem::size_of::<usize>(),
-    ) else {
-        return false;
-    };
-    if !evidence.is_complete() {
-        error!(
-            hook = NAME,
-            addr = format_args!("0x{addr:x}"),
-            ?evidence,
-            "hook semantic validation failed"
+impl LaunchHooks {
+    fn locate(targets: &RegistryTargets<'_>) -> Self {
+        // SetEnvString is called directly for library injection, and detoured
+        // so LD_PRELOAD writes made by Steam merge with ours. The writer's
+        // convention decides which replacement fits: a three-argument detour
+        // in front of a five-parameter callee would forward a short argument
+        // list.
+        spawn_env::resolve_set_env_string(targets);
+        let abi = spawn_env::set_env_string_abi();
+        let mut hooks = Self {
+            build_spawn_env: targets.detour(
+                names::BUILD_SPAWN_ENV_BLOCK,
+                spawn_env::hk_build_spawn_env_block as spawn_env::BuildSpawnEnvBlockFn,
+            ),
+            spawn_process: targets.detour(
+                names::SPAWN_PROCESS,
+                env::hk_spawn_process as env::SpawnProcessFn,
+            ),
+            set_env_string: (abi == Some(EnvWriterAbi::KeyValue))
+                .then(|| {
+                    targets.detour(
+                        names::SET_ENV_STRING,
+                        spawn_env::hk_set_env_string as spawn_env::SetEnvStringFn,
+                    )
+                })
+                .flatten(),
+            set_env_string_sep: (abi == Some(EnvWriterAbi::KeyValueSeparator))
+                .then(|| {
+                    targets.detour(
+                        names::SET_ENV_STRING,
+                        spawn_env::hk_set_env_string_sep as spawn_env::SetEnvStringSepFn,
+                    )
+                })
+                .flatten(),
+        };
+        whole_or_none(
+            spawn_env::set_env_string_ready(),
+            &mut [&mut hooks.build_spawn_env, &mut hooks.spawn_process],
         );
-        return false;
+        hooks
     }
-    tracing::debug!(
-        hook = NAME,
-        addr = format_args!("0x{addr:x}"),
-        "hook semantic validation passed"
-    );
-    true
+
+    fn install(self) -> [HookResult; 3] {
+        let (build_spawn_env, spawn_process, set_env_string, set_env_string_sep);
+        // SAFETY: each process-lifetime detour slot is written once here.
+        unsafe {
+            build_spawn_env = install(
+                names::BUILD_SPAWN_ENV_BLOCK,
+                addr_of_mut!(spawn_env::BUILD_SPAWN_ENV_DETOUR),
+                self.build_spawn_env,
+            );
+            spawn_process = install(
+                names::SPAWN_PROCESS,
+                addr_of_mut!(env::SPAWN_PROCESS_DETOUR),
+                self.spawn_process,
+            );
+            // Without it native .so entries still reach the map, but Steam's
+            // own LD_PRELOAD write replaces them (see hk_set_env_string).
+            set_env_string = install(
+                names::SET_ENV_STRING,
+                addr_of_mut!(spawn_env::SET_ENV_STRING_DETOUR),
+                self.set_env_string,
+            );
+            set_env_string_sep = install(
+                names::SET_ENV_STRING,
+                addr_of_mut!(spawn_env::SET_ENV_STRING_SEP_DETOUR),
+                self.set_env_string_sep,
+            );
+        }
+        // Exactly one of the two conventions can be pending, so they report
+        // as one.
+        let set_env_string = if set_env_string.addr != 0 {
+            set_env_string
+        } else {
+            set_env_string_sep
+        };
+        crate::capability::set_from_requirements(
+            crate::capability::Capability::LaunchEnvironment,
+            &[
+                ready(&build_spawn_env),
+                ready(&spawn_process),
+                (names::SET_ENV_STRING, spawn_env::set_env_string_ready()),
+            ],
+        );
+        [build_spawn_env, spawn_process, set_env_string]
+    }
 }
 
 /// Locate and install the steamclient hooks.
@@ -230,612 +279,36 @@ pub(super) fn install_steamclient() {
         warn!("hook-install: some pkg0 functions not resolved, injection may be limited");
     }
 
-    // Create every detour before finalizing their shared trampoline storage.
-    let mut d_set_api_call_result = resolve_set_api_call_result(&targets);
-    let mut d_register_internal_callback = targets.detour(
-        names::REGISTER_INTERNAL_CALLBACK,
-        crate::client::internal_callbacks::hk_register_internal_callback
-            as crate::client::internal_callbacks::RegisterInternalCallbackFn,
-    );
-    let mut d_get_steam_id = targets.detour(
-        names::PROXY_GET_STEAM_ID,
-        crate::client::user::hk_get_steam_id as crate::client::user::GetSteamIdFn,
-    );
-    let config_store_get = targets.address(names::CONFIG_STORE_GET_UINT64);
-    let config_store_set = targets.address(names::CONFIG_STORE_SET_UINT64);
-    if let (Some(get), Some(set)) = (config_store_get, config_store_set) {
-        crate::vtable_scan::set_config_store_uint64(get, set);
-    }
-    let mut d_set_client_id = config_store_set.and_then(|address| {
-        resolve_from_address(
-            &code,
-            names::CONFIG_STORE_SET_UINT64,
-            address,
-            crate::client::client_id::hk_set_uint64 as crate::client::client_id::SetUint64Fn,
-        )
-    });
-    let mut d_user_interface_init = targets.detour(
-        names::USER_INTERFACE_INIT,
-        crate::client::steam_context::hk_user_interface_init
-            as crate::client::steam_context::UserInterfaceInitFn,
-    );
-    let mut d_user_interface_destructor = targets.detour(
-        names::USER_INTERFACE_DESTRUCTOR,
-        crate::client::steam_context::hk_user_interface_destructor
-            as crate::client::steam_context::UserInterfaceDestructorFn,
-    );
-    let mut d_ownership = targets.detour(
-        names::CHECK_APP_OWNERSHIP,
-        crate::client::ownership::hk_check_app_ownership
-            as crate::client::ownership::CheckAppOwnershipFn,
-    );
-    let mut d_subscribed = targets.detour(
-        names::GET_SUBSCRIBED_APPS,
-        crate::client::ownership::hk_get_subscribed_apps
-            as crate::client::ownership::GetSubscribedAppsFn,
-    );
-    let mut d_is_cloud_enabled = targets.detour(
-        names::IS_CLOUD_ENABLED_FOR_APP,
-        crate::client::cloud::hk_is_cloud_enabled_for_app
-            as crate::client::cloud::IsCloudEnabledForAppFn,
-    );
-    if let Some(address) = targets.address(names::SET_CLOUD_ENABLED_FOR_APP) {
-        crate::client::cloud::set_set_cloud_function(address);
-    }
-    let d_is_cloud_enabled_for_account = targets.detour(
-        names::IS_CLOUD_ENABLED_FOR_ACCOUNT,
-        crate::client::cloud::hk_is_cloud_enabled_for_account
-            as crate::client::cloud::IsCloudEnabledForAccountFn,
-    );
-    let mut d_is_app_dlc_installed = targets.detour(
-        names::IS_APP_DLC_INSTALLED,
-        crate::client::dlc::hk_is_app_dlc_installed as crate::client::dlc::IsAppDlcInstalledFn,
-    );
-    let mut d_b_is_dlc_enabled = targets.detour(
-        names::B_IS_DLC_ENABLED,
-        crate::client::dlc::hk_b_is_dlc_enabled as crate::client::dlc::BIsDlcEnabledFn,
-    );
     crate::client::current_app::resolve(&code);
-    let d_get_pkg_info = super::package_info::create_detour();
-    let mut d_ticket_ext = targets.detour(
-        names::TICKET_EXT_DATA,
-        crate::client::ticket::hk_ticket_ext_data as crate::client::ticket::TicketExtDataFn,
-    );
-    let mut d_update_ticket = targets.detour(
-        names::UPDATE_TICKET,
-        crate::client::ticket::hk_update_ticket as crate::client::ticket::UpdateTicketFn,
-    );
-    if let (Some(ticket_ext), Some(update_ticket)) = (
-        targets.receiver(names::TICKET_EXT_DATA),
-        targets.receiver(names::UPDATE_TICKET),
-    ) {
-        crate::client::ticket::set_receivers(ticket_ext, update_ticket);
-    }
-    let mut d_is_sub_ticket = targets.detour(
-        names::IS_SUBSCRIBED_IN_TICKET,
-        crate::client::ticket::hk_is_subscribed_in_ticket
-            as crate::client::ticket::IsSubscribedInTicketFn,
-    );
-    let mut d_get_enc = targets.detour(
-        names::GET_ENCRYPTED_APP_TICKET,
-        crate::client::eticket::hk_get_encrypted_app_ticket
-            as crate::client::eticket::GetEncryptedAppTicketFn,
-    );
-    let d_requires_legacy_cdkey = targets.detour(
-        names::REQUIRES_LEGACY_CDKEY,
-        crate::client::legacy_cdkey::hk_requires_legacy_cdkey
-            as crate::client::legacy_cdkey::RequiresLegacyCdKeyFn,
-    );
-    let mut d_cuser_get_steam_id = targets.detour(
-        names::CUSER_GET_STEAM_ID,
-        crate::client::user::hk_cuser_get_steam_id as crate::client::user::CUserGetSteamIdFn,
-    );
-    let mut d_build_depot = targets.detour(
-        names::BUILD_DEPOT_DEPENDENCY,
-        crate::client::depot::hk_build_depot_dependency
-            as crate::client::depot::BuildDepotDependencyFn,
-    );
-    let mut d_depot_key = targets.detour(
-        names::LOAD_DEPOT_KEY,
-        crate::client::depot::hk_load_depot_decryption_key
-            as crate::client::depot::LoadDepotDecryptionKeyFn,
-    );
-    if d_depot_key.as_ref().is_some_and(|pending| {
-        !crate::client::depot::resolve_key_buffer_calls(&code, pending.callee_addr)
-    }) {
-        d_depot_key = None;
-    }
-    let d_shader_cache_depot = targets.detour(
-        names::GET_SHADER_CACHE_DEPOT,
-        crate::client::shader::hk_get_shader_cache_depot
-            as crate::client::shader::GetShaderCacheDepotFn,
-    );
-    let d_get_locking_account = targets.detour(
-        names::GET_LOCKING_ACCOUNT,
-        crate::client::family_lock::hk_get_locking_account
-            as crate::client::family_lock::GetLockingAccountFn,
-    );
-    let d_get_app_id = targets.detour(
-        names::GET_APP_ID,
-        crate::client::app_id::hk_get_app_id as crate::client::app_id::GetAppIdFn,
-    );
-    let mut d_send_frame = targets.detour(
-        names::SEND_FRAME,
-        crate::client::network::hk_send_frame as crate::client::network::BBuildAndAsyncSendFrameFn,
-    );
-    let mut d_recv_pkt = targets.detour(
-        names::RECV_PKT,
-        crate::client::network::hk_recv_pkt as crate::client::network::RecvPktFn,
-    );
     crate::client::network::resolve_native_packet_functions(&targets);
-    vapor_forge_features::inject_wake::set_injection_generation_provider(Box::new(|| {
-        crate::client::network::injection_generation()
-    }));
-    // Route each response source's completion straight to its own injection
-    // dispatch, so a fabricated response is delivered the moment it is ready
-    // instead of waiting for the next inbound packet.
-    vapor_forge_features::inject_wake::set_injection_router(Box::new(|source| {
-        crate::netpacket::wake_source(source)
-    }));
-    #[cfg(not(windows))]
     crate::client::cloud_http::resolve_layout(&code);
-    let d_http_job_start = targets.detour(
-        names::HTTP_START,
-        crate::client::cloud_http::hk_http_job_start as crate::client::cloud_http::HttpJobStartFn,
-    );
-    let mut d_write_vdf = targets.detour(
-        names::WRITE_VDF_FILE,
-        crate::client::cloud::hk_write_vdf_file as crate::client::cloud::WriteVdfFileFn,
-    );
-    let mut d_build_spawn_env = targets.detour(
-        names::BUILD_SPAWN_ENV_BLOCK,
-        crate::client::spawn_env::hk_build_spawn_env_block
-            as crate::client::spawn_env::BuildSpawnEnvBlockFn,
-    );
-    let mut d_spawn_process = targets.detour(
-        names::SPAWN_PROCESS,
-        crate::client::env::hk_spawn_process as crate::client::env::SpawnProcessFn,
-    );
 
-    // Resolve SetEnvString as a raw fn pointer for library injection, and as a
-    // detour so LD_PRELOAD writes made by Steam can be merged with ours.
-    // The writer's convention decides which replacement can be installed: a
-    // three-argument detour in front of a five-parameter callee would forward a
-    // short argument list.
-    crate::client::spawn_env::resolve_set_env_string(&targets);
-    let env_writer_abi = crate::client::spawn_env::set_env_string_abi();
-    let d_set_env_string = matches!(
-        env_writer_abi,
-        Some(vapor_forge_patterns::env_writer::EnvWriterAbi::KeyValue)
-    )
-    .then(|| {
-        targets.detour(
-            names::SET_ENV_STRING,
-            crate::client::spawn_env::hk_set_env_string as crate::client::spawn_env::SetEnvStringFn,
-        )
-    })
-    .flatten();
-    let d_set_env_string_sep = matches!(
-        env_writer_abi,
-        Some(vapor_forge_patterns::env_writer::EnvWriterAbi::KeyValueSeparator)
-    )
-    .then(|| {
-        targets.detour(
-            names::SET_ENV_STRING,
-            crate::client::spawn_env::hk_set_env_string_sep
-                as crate::client::spawn_env::SetEnvStringSepFn,
-        )
-    })
-    .flatten();
-
-    whole_or_none(
-        true,
-        &mut [
-            &mut d_set_api_call_result,
-            &mut d_register_internal_callback,
-            &mut d_get_steam_id,
-            &mut d_set_client_id,
-            &mut d_user_interface_init,
-            &mut d_user_interface_destructor,
-        ],
-    );
-    whole_or_none(true, &mut [&mut d_ownership, &mut d_subscribed]);
-    whole_or_none(
-        true,
-        &mut [
-            &mut d_ticket_ext,
-            &mut d_update_ticket,
-            &mut d_is_sub_ticket,
-            &mut d_get_enc,
-        ],
-    );
-    whole_or_none(true, &mut [&mut d_build_depot, &mut d_depot_key]);
-    whole_or_none(
-        true,
-        &mut [&mut d_is_app_dlc_installed, &mut d_b_is_dlc_enabled],
-    );
-    whole_or_none(true, &mut [&mut d_send_frame, &mut d_recv_pkt]);
-    whole_or_none(
-        crate::client::cloud::set_cloud_function_ready(),
-        &mut [&mut d_is_cloud_enabled, &mut d_write_vdf],
-    );
-    whole_or_none(
-        crate::client::spawn_env::set_env_string_ready(),
-        &mut [&mut d_build_spawn_env, &mut d_spawn_process],
-    );
-    if !crate::client::current_app::is_ready() {
-        d_cuser_get_steam_id = None;
-    }
-
-    let (
-        set_api_call_result,
-        register_internal_callback,
-        get_steam_id,
-        set_client_id,
-        user_interface_init,
-        user_interface_destructor,
-        check_ownership,
-        subscribed,
-        is_cloud_enabled,
-        is_app_dlc_installed,
-        b_is_dlc_enabled,
-        mut get_pkg_info,
-        ticket_ext,
-        update_ticket,
-        is_sub_ticket,
-        get_enc,
-        build_depot,
-        depot_key,
-        send_frame,
-        recv_pkt,
-        http_job_start,
-        write_vdf,
-        build_spawn_env,
-        spawn_process,
-        shader_cache_depot,
-        requires_legacy_cdkey,
-        is_cloud_enabled_for_account,
-        set_env_string,
-        set_env_string_sep,
-        cuser_get_steam_id,
-        get_locking_account,
-        get_app_id,
-    );
-    // SAFETY: each process-lifetime detour slot is written once here.
-    unsafe {
-        set_api_call_result = install(
-            names::SET_API_CALL_RESULT,
-            addr_of_mut!(crate::client::callback_notify::SET_API_CALL_RESULT_DETOUR),
-            d_set_api_call_result,
-        );
-        register_internal_callback = install(
-            names::REGISTER_INTERNAL_CALLBACK,
-            addr_of_mut!(crate::client::internal_callbacks::REGISTER_INTERNAL_CALLBACK_DETOUR),
-            d_register_internal_callback,
-        );
-        get_steam_id = install(
-            names::PROXY_GET_STEAM_ID,
-            addr_of_mut!(crate::client::user::GET_STEAM_ID_DETOUR),
-            d_get_steam_id,
-        );
-        set_client_id = install(
-            names::CONFIG_STORE_SET_UINT64,
-            addr_of_mut!(crate::client::client_id::SET_UINT64_DETOUR),
-            d_set_client_id,
-        );
-        user_interface_init = install(
-            names::USER_INTERFACE_INIT,
-            addr_of_mut!(crate::client::steam_context::USER_INTERFACE_INIT_DETOUR),
-            d_user_interface_init,
-        );
-        user_interface_destructor = install(
-            names::USER_INTERFACE_DESTRUCTOR,
-            addr_of_mut!(crate::client::steam_context::USER_INTERFACE_DESTRUCTOR_DETOUR),
-            d_user_interface_destructor,
-        );
-        check_ownership = install(
-            names::CHECK_APP_OWNERSHIP,
-            addr_of_mut!(crate::client::ownership::OWNERSHIP_DETOUR),
-            d_ownership,
-        );
-        subscribed = install(
-            names::GET_SUBSCRIBED_APPS,
-            addr_of_mut!(crate::client::ownership::SUBSCRIBED_DETOUR),
-            d_subscribed,
-        );
-        is_cloud_enabled = install(
-            names::IS_CLOUD_ENABLED_FOR_APP,
-            addr_of_mut!(crate::client::cloud::IS_CLOUD_ENABLED_DETOUR),
-            d_is_cloud_enabled,
-        );
-        is_app_dlc_installed = install(
-            names::IS_APP_DLC_INSTALLED,
-            addr_of_mut!(crate::client::dlc::IS_APP_DLC_INSTALLED_DETOUR),
-            d_is_app_dlc_installed,
-        );
-        b_is_dlc_enabled = install(
-            names::B_IS_DLC_ENABLED,
-            addr_of_mut!(crate::client::dlc::B_IS_DLC_ENABLED_DETOUR),
-            d_b_is_dlc_enabled,
-        );
-        get_pkg_info = install(
-            super::package_info::hook_name(),
-            addr_of_mut!(super::package_info::GET_PKG_INFO_DETOUR),
-            d_get_pkg_info,
-        );
-        ticket_ext = install(
-            names::TICKET_EXT_DATA,
-            addr_of_mut!(crate::client::ticket::TICKET_EXT_DATA_DETOUR),
-            d_ticket_ext,
-        );
-        update_ticket = install(
-            names::UPDATE_TICKET,
-            addr_of_mut!(crate::client::ticket::UPDATE_TICKET_DETOUR),
-            d_update_ticket,
-        );
-        is_sub_ticket = install(
-            names::IS_SUBSCRIBED_IN_TICKET,
-            addr_of_mut!(crate::client::ticket::IS_SUBSCRIBED_IN_TICKET_DETOUR),
-            d_is_sub_ticket,
-        );
-        get_enc = install(
-            names::GET_ENCRYPTED_APP_TICKET,
-            addr_of_mut!(crate::client::eticket::GET_ENCRYPTED_DETOUR),
-            d_get_enc,
-        );
-        build_depot = install(
-            names::BUILD_DEPOT_DEPENDENCY,
-            addr_of_mut!(crate::client::depot::BUILD_DEPOT_DETOUR),
-            d_build_depot,
-        );
-        depot_key = install(
+    let depot_key = targets
+        .detour(
             names::LOAD_DEPOT_KEY,
-            addr_of_mut!(crate::client::depot::DEPOT_KEY_DETOUR),
-            d_depot_key,
-        );
-        send_frame = install(
-            names::SEND_FRAME,
-            addr_of_mut!(crate::client::network::SEND_FRAME_DETOUR),
-            d_send_frame,
-        );
-        recv_pkt = install(
-            names::RECV_PKT,
-            addr_of_mut!(crate::client::network::RECV_PKT_DETOUR),
-            d_recv_pkt,
-        );
-        http_job_start = install(
-            names::HTTP_START,
-            addr_of_mut!(crate::client::cloud_http::HTTP_JOB_START_DETOUR),
-            d_http_job_start,
-        );
-        write_vdf = install(
-            names::WRITE_VDF_FILE,
-            addr_of_mut!(crate::client::cloud::WRITE_VDF_DETOUR),
-            d_write_vdf,
-        );
-        build_spawn_env = install(
-            names::BUILD_SPAWN_ENV_BLOCK,
-            addr_of_mut!(crate::client::spawn_env::BUILD_SPAWN_ENV_DETOUR),
-            d_build_spawn_env,
-        );
-        spawn_process = install(
-            names::SPAWN_PROCESS,
-            addr_of_mut!(crate::client::env::SPAWN_PROCESS_DETOUR),
-            d_spawn_process,
-        );
-        shader_cache_depot = install(
-            names::GET_SHADER_CACHE_DEPOT,
-            addr_of_mut!(crate::client::shader::GET_SHADER_CACHE_DEPOT_DETOUR),
-            d_shader_cache_depot,
-        );
-        requires_legacy_cdkey = install(
-            names::REQUIRES_LEGACY_CDKEY,
-            addr_of_mut!(crate::client::legacy_cdkey::REQUIRES_LEGACY_CDKEY_DETOUR),
-            d_requires_legacy_cdkey,
-        );
-        // Capture-only: not a CloudControl requirement, the per-app gate still
-        // sweeps on its own first call when this one is unavailable.
-        is_cloud_enabled_for_account = install(
-            names::IS_CLOUD_ENABLED_FOR_ACCOUNT,
-            addr_of_mut!(crate::client::cloud::IS_CLOUD_ENABLED_FOR_ACCOUNT_DETOUR),
-            d_is_cloud_enabled_for_account,
-        );
-        // Without it native .so entries still reach the map, but Steam's own
-        // LD_PRELOAD write replaces them (see hk_set_env_string).
-        set_env_string = install(
-            names::SET_ENV_STRING,
-            addr_of_mut!(crate::client::spawn_env::SET_ENV_STRING_DETOUR),
-            d_set_env_string,
-        );
-        set_env_string_sep = install(
-            names::SET_ENV_STRING,
-            addr_of_mut!(crate::client::spawn_env::SET_ENV_STRING_SEP_DETOUR),
-            d_set_env_string_sep,
-        );
-        cuser_get_steam_id = install(
-            names::CUSER_GET_STEAM_ID,
-            addr_of_mut!(crate::client::user::CUSER_GET_STEAM_ID_DETOUR),
-            d_cuser_get_steam_id,
-        );
-        get_locking_account = install(
-            names::GET_LOCKING_ACCOUNT,
-            addr_of_mut!(crate::client::family_lock::GET_LOCKING_ACCOUNT_DETOUR),
-            d_get_locking_account,
-        );
-        get_app_id = install(
-            names::GET_APP_ID,
-            addr_of_mut!(crate::client::app_id::GET_APP_ID_DETOUR),
-            d_get_app_id,
-        );
-    }
-    // The resolved callable is reported even when its hook is not installed.
-    get_pkg_info.addr = crate::client::package::get_package_info_addr().unwrap_or(0);
-    // Exactly one of the two conventions can be pending, so they report as one.
-    let set_env_string = HookResult {
-        name: set_env_string.name,
-        installed: set_env_string.installed || set_env_string_sep.installed,
-        addr: if set_env_string.addr != 0 {
-            set_env_string.addr
-        } else {
-            set_env_string_sep.addr
+            crate::client::depot::hk_load_depot_decryption_key
+                as crate::client::depot::LoadDepotDecryptionKeyFn,
+        )
+        .filter(|pending| {
+            crate::client::depot::resolve_key_buffer_calls(&code, pending.callee_addr)
+        });
+    let shared = ClientHooks::locate(
+        &targets,
+        PlatformDetours {
+            callback_events: true,
+            get_pkg_info: super::package_info::create_detour(),
+            depot_key,
+            http_start: targets.detour(
+                names::HTTP_START,
+                crate::client::cloud_http::hk_http_job_start
+                    as crate::client::cloud_http::HttpJobStartFn,
+            ),
         },
-    };
+    );
+    let launch = LaunchHooks::locate(&targets);
 
-    crate::client::callback_notify::set_hooks_ready(&[
-        ready(&set_api_call_result),
-        ready(&register_internal_callback),
-        ready(&get_steam_id),
-        ready(&set_client_id),
-        ready(&user_interface_init),
-        ready(&user_interface_destructor),
-    ]);
-    let cm_ready = crate::capability::set_from_requirements(
-        crate::capability::Capability::CmInterception,
-        &[
-            ready(&send_frame),
-            ready(&recv_pkt),
-            // RecvPkt reads and rewrites the packet through this layout.
-            (
-                "CNetPacket layout",
-                crate::client::network::packet_layout().is_some(),
-            ),
-        ],
-    );
-    crate::capability::set_from_requirements(
-        crate::capability::Capability::NativeResponseDelivery,
-        &[
-            ("cm-interception", cm_ready),
-            (
-                "CNetPacket and work-item callables",
-                crate::client::network::native_packet_functions_ready(),
-            ),
-        ],
-    );
-    let ownership_ready = crate::capability::set_from_requirements(
-        crate::capability::Capability::Ownership,
-        &[
-            ("cm-interception", cm_ready),
-            ready(&check_ownership),
-            ready(&subscribed),
-        ],
-    );
-    crate::capability::set_from_requirements(
-        crate::capability::Capability::PackageInjection,
-        &[
-            ("ownership", ownership_ready),
-            ready(&get_pkg_info),
-            (
-                "package callables",
-                crate::client::package::all_functions_resolved(),
-            ),
-        ],
-    );
-    crate::capability::set_from_requirements(
-        crate::capability::Capability::TicketOverrides,
-        &[
-            ("cm-interception", cm_ready),
-            ready(&ticket_ext),
-            ready(&update_ticket),
-            ready(&is_sub_ticket),
-            ready(&get_enc),
-        ],
-    );
-    crate::capability::set_from_requirements(
-        crate::capability::Capability::DepotInjection,
-        &[
-            ("cm-interception", cm_ready),
-            ready(&build_depot),
-            ready(&depot_key),
-        ],
-    );
-    crate::capability::set_from_requirements(
-        crate::capability::Capability::ShaderCacheControl,
-        &[ready(&shader_cache_depot)],
-    );
-    crate::capability::set_from_requirements(
-        crate::capability::Capability::FamilyLockBypass,
-        &[ready(&get_locking_account)],
-    );
-    crate::capability::set_from_requirements(
-        crate::capability::Capability::LegacyCdKeyControl,
-        &[ready(&requires_legacy_cdkey)],
-    );
-    crate::capability::set_from_requirements(
-        crate::capability::Capability::SteamIdOverride,
-        &[
-            ready(&cuser_get_steam_id),
-            ("current IPC AppID", crate::client::current_app::is_ready()),
-        ],
-    );
-    crate::capability::set_from_requirements(
-        crate::capability::Capability::DlcOverrides,
-        &[
-            ("cm-interception", cm_ready),
-            ready(&is_app_dlc_installed),
-            ready(&b_is_dlc_enabled),
-        ],
-    );
-    crate::capability::set_from_requirements(
-        crate::capability::Capability::CloudControl,
-        &[
-            ("cm-interception", cm_ready),
-            ready(&is_cloud_enabled),
-            (
-                "SetCloudEnabledForApp",
-                crate::client::cloud::set_cloud_function_ready(),
-            ),
-            ready(&write_vdf),
-        ],
-    );
-    crate::capability::set_from_requirements(
-        crate::capability::Capability::CloudHttp,
-        &[ready(&http_job_start)],
-    );
-    crate::capability::set_from_requirements(
-        crate::capability::Capability::LaunchEnvironment,
-        &[
-            ready(&build_spawn_env),
-            ready(&spawn_process),
-            (
-                names::SET_ENV_STRING,
-                crate::client::spawn_env::set_env_string_ready(),
-            ),
-        ],
-    );
-
-    let hook_results = [
-        set_api_call_result,
-        register_internal_callback,
-        get_steam_id,
-        set_client_id,
-        user_interface_init,
-        user_interface_destructor,
-        check_ownership,
-        subscribed,
-        is_cloud_enabled,
-        is_app_dlc_installed,
-        b_is_dlc_enabled,
-        get_pkg_info,
-        ticket_ext,
-        update_ticket,
-        is_sub_ticket,
-        get_enc,
-        build_depot,
-        depot_key,
-        send_frame,
-        recv_pkt,
-        http_job_start,
-        write_vdf,
-        build_spawn_env,
-        spawn_process,
-        shader_cache_depot,
-        requires_legacy_cdkey,
-        is_cloud_enabled_for_account,
-        set_env_string,
-        cuser_get_steam_id,
-        get_locking_account,
-        get_app_id,
-    ];
+    let mut hook_results = shared.install(&[]);
+    hook_results.extend(launch.install());
 
     log_drift_summary(vapor_forge_memory::STEAMCLIENT_MODULE, &hook_results);
     store_results(vapor_forge_memory::STEAMCLIENT_MODULE, &hook_results);
@@ -844,18 +317,9 @@ pub(super) fn install_steamclient() {
         log_hook_details(vapor_forge_memory::STEAMCLIENT_MODULE, &hook_results);
     }
 
-    // Background fetch of online pattern updates
-    let cfg = config();
-    if !cfg.runtime.targets_url.is_empty() {
-        // The target was resolved before any page was patched.
-        if let Some(target) = registry.target() {
-            vapor_forge_features::online_patterns::spawn_fetch(
-                cfg.runtime.targets_url.clone(),
-                target,
-            );
-        } else {
-            warn!("online-patterns: Steam binary family is unknown; update skipped");
-        }
+    // The target was resolved before any page was patched.
+    if let Some(target) = registry.target() {
+        super::hotfix::spawn_fetch(target);
     }
 }
 

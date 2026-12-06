@@ -82,3 +82,12 @@ pub(crate) fn check_candidate(
         .map_err(|error| format!("candidate rejected: {error}"))?;
     check(&registry).map_err(|error| format!("semantic validation failed: {error}"))
 }
+
+/// Fetch the published hotfix for `target` in the background, for the next
+/// start.
+pub(crate) fn spawn_fetch(target: PatternTarget) {
+    let targets_url = super::config().runtime.targets_url.clone();
+    if !targets_url.is_empty() {
+        online_patterns::spawn_fetch(targets_url, target);
+    }
+}
