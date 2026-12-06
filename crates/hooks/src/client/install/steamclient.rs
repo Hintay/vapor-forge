@@ -9,7 +9,7 @@ static STEAMCLIENT_BATCH_INSTALL_ONCE: Once = Once::new();
 pub(super) fn install_hook_batch() {
     STEAMCLIENT_BATCH_INSTALL_ONCE.call_once(|| {
         info!("hook-install: steamclient batch started");
-        super::do_install();
+        super::platform::install_steamclient();
         info!("hook-install: steamclient batch finished");
     });
 }

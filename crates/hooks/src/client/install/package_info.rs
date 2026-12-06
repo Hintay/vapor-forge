@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::{debug, error};
 use vapor_forge_hook_engine::detour::Detour;
 
-use crate::pattern_resolver::CodeRegion;
+use crate::module_targets::CodeRegion;
 use vapor_forge_hook_engine::detour::{self, PendingDetour};
 
 pub(super) type GetPackageInfoHookFn = vapor_forge_steam_native_abi::GetPackageInfoArchFn;

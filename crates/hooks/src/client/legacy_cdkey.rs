@@ -7,7 +7,8 @@ use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::detour_or_return;
 
 use super::install::config;
-use crate::pattern_resolver::CodeRegion;
+#[cfg(not(windows))]
+use crate::module_targets::CodeRegion;
 
 pub(crate) const REQUIRES_LEGACY_CDKEY_NAME: &str = "IClientUser::RequiresLegacyCDKey";
 
@@ -65,6 +66,7 @@ pub(crate) unsafe extern "C" fn hk_requires_legacy_cdkey(
 /// IClientUser vtable entry. The shared resolver follows the `this`-adjusting
 /// adapter thunk and validates the target; detouring the implementation also
 /// covers Steam's direct internal callers.
+#[cfg(not(windows))]
 pub(crate) fn resolve_implementation(code: &CodeRegion, entry: usize) -> Option<usize> {
     let offset = entry.checked_sub(code.base)?;
     #[cfg(target_arch = "aarch64")]
@@ -78,6 +80,7 @@ pub(crate) fn resolve_implementation(code: &CodeRegion, entry: usize) -> Option<
 }
 
 #[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(windows))]
 fn resolve_x86_implementation(code: &CodeRegion, offset: usize) -> Option<usize> {
     let bitness = if cfg!(target_pointer_width = "64") {
         64
@@ -94,10 +97,25 @@ fn resolve_x86_implementation(code: &CodeRegion, offset: usize) -> Option<usize>
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_implementation, suppresses_legacy_cdkey};
-    use crate::pattern_resolver::CodeRegion;
+    use super::suppresses_legacy_cdkey;
     use vapor_forge_config::AppCategory;
     use vapor_forge_features::apps::{AppAuthority, OwnershipState};
+
+    #[test]
+    fn only_controlled_apps_are_suppressed() {
+        let controlled = AppAuthority::Controlled {
+            category: AppCategory::Inject,
+            ownership: OwnershipState::Owned,
+        };
+        assert!(suppresses_legacy_cdkey(controlled));
+        assert!(!suppresses_legacy_cdkey(AppAuthority::Uncontrolled));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod resolver_tests {
+    use super::resolve_implementation;
+    use crate::module_targets::CodeRegion;
 
     const BASE: usize = 0x10_0000;
 
@@ -134,15 +152,5 @@ mod tests {
             Some(BASE + 0x10)
         );
         assert_eq!(resolve_implementation(&code, BASE - 1), None);
-    }
-
-    #[test]
-    fn only_controlled_apps_are_suppressed() {
-        let controlled = AppAuthority::Controlled {
-            category: AppCategory::Inject,
-            ownership: OwnershipState::Owned,
-        };
-        assert!(suppresses_legacy_cdkey(controlled));
-        assert!(!suppresses_legacy_cdkey(AppAuthority::Uncontrolled));
     }
 }

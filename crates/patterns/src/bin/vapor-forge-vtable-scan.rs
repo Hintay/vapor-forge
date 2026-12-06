@@ -253,82 +253,30 @@ fn print_pe(
     }
     let targets = analysis.resolve(registry);
     let show = |name: &str, value: Result<String, &String>| match value {
-        Ok(text) => println!("  target {name:28} {text}"),
-        Err(error) => println!("  target {name:28} unresolved: {error}"),
+        Ok(text) => println!("  target {name:52} {text}"),
+        Err(error) => println!("  target {name:52} unresolved: {error}"),
     };
     fn rva(value: &Result<u32, String>) -> Result<String, &String> {
         value.as_ref().map(|rva| format!("0x{rva:x}"))
     }
+    for (name, result) in targets.functions.iter() {
+        show(name, rva(result));
+    }
     show(
-        "CUser::CheckAppOwnership",
-        rva(&targets.check_app_ownership),
-    );
-    show(
-        "CUser::GetSubscribedApps",
-        rva(&targets.get_subscribed_apps),
-    );
-    show("CCMConnection::RecvPkt", rva(&targets.recv_pkt));
-    show("BBuildAndAsyncSendFrame", rva(&targets.send_frame));
-    show(
-        "CNetPacket::Init",
+        "CNetPacket::Init layout",
         targets
             .cnet_packet_init
             .as_ref()
             .map(|(rva, fields)| format!("0x{rva:x} {fields:?}")),
     );
-    show("BuildDepotDependency", rva(&targets.build_depot_dependency));
-    show("CUser::RunFrame", rva(&targets.user_run_frame));
     show(
-        "CUser::RemoveSiteLicenses",
-        rva(&targets.remove_site_licenses),
-    );
-    show(
-        "CUser::MarkLicenseAsChanged",
-        rva(&targets.mark_license_as_changed),
-    );
-    show(
-        "CPackageInfo::GetPackageInfo",
-        rva(&targets.get_package_info),
-    );
-    show("CUtlVector<u32>::GrowVector", rva(&targets.grow_vector_u32));
-    show(
-        "GetAppOwnershipTicketExtendedData",
-        rva(&targets.ticket_ext_data),
-    );
-    show("BUpdateAppOwnershipTicket", rva(&targets.update_ticket));
-    show(
-        "GetEncryptedAppTicket",
-        rva(&targets.get_encrypted_app_ticket),
-    );
-    show(
-        "IsUserSubscribedAppInTicket",
-        rva(&targets.is_subscribed_in_ticket),
-    );
-    show("CUser::GetSteamID", rva(&targets.cuser_get_steam_id));
-    show(
-        "RegisterInternalCallback",
-        rva(&targets.register_internal_callback),
-    );
-    show("CUserInterface::Init", rva(&targets.user_interface_init));
-    show(
-        "CUserInterface::~CUserInterface",
-        rva(&targets.user_interface_destructor),
-    );
-    show(
-        "CSteamEngine::SetAPICallResult",
-        rva(&targets.set_api_call_result),
-    );
-    show(
-        "IClientUser::GetSteamID proxy",
-        rva(&targets.proxy_get_steam_id),
-    );
-    show(
-        "IClientConfigStore::GetUint64",
-        rva(&targets.config_store_get_uint64),
-    );
-    show(
-        "IClientConfigStore::SetUint64",
-        rva(&targets.config_store_set_uint64),
+        "LoadDepotDecryptionKey calls",
+        targets.load_depot_key.as_ref().map(|(rva, calls)| {
+            format!(
+                "0x{rva:x} ensure_capacity=0x{:x} seek_put=0x{:x}",
+                calls.ensure_capacity, calls.seek_put
+            )
+        }),
     );
     show(
         "proxy vtables",
@@ -346,38 +294,6 @@ fn print_pe(
             .as_ref()
             .map(|site| format!("engine=0x{:x} helper=0x{:x}", site.engine_slot, site.helper)),
     );
-    show(
-        "LoadDepotDecryptionKey",
-        targets.load_depot_key.as_ref().map(|(rva, calls)| {
-            format!(
-                "0x{rva:x} ensure_capacity=0x{:x} seek_put=0x{:x}",
-                calls.ensure_capacity, calls.seek_put
-            )
-        }),
-    );
-    show("IsAppDlcInstalled", rva(&targets.is_app_dlc_installed));
-    show("BIsDlcEnabled", rva(&targets.b_is_dlc_enabled));
-    show(
-        "IsCloudEnabledForApp proxy",
-        rva(&targets.is_cloud_enabled_for_app),
-    );
-    show(
-        "SetCloudEnabledForApp proxy",
-        rva(&targets.set_cloud_enabled_for_app),
-    );
-    show(
-        "IsCloudEnabledForAccount proxy",
-        rva(&targets.is_cloud_enabled_for_account),
-    );
-    show("RequiresLegacyCDKey", rva(&targets.requires_legacy_cdkey));
-    show(
-        "CUserRemoteStorage::FileWrite",
-        rva(&targets.remote_storage_file_write),
-    );
-    show("GetShaderCacheDepot", rva(&targets.get_shader_cache_depot));
-    show("GetLockingAccount", rva(&targets.get_locking_account));
-    show("CUser::SpawnProcess", rva(&targets.spawn_process));
-    show("CIPCServer dispatch", rva(&targets.ipc_dispatch));
     show(
         "app-info lookup",
         targets
@@ -479,18 +395,9 @@ fn print_steamui(
         Ok(rva) => println!("  target {name:40} 0x{rva:x}"),
         Err(error) => println!("  target {name:40} unresolved: {error}"),
     };
-    show("CSteamUIAppController::RunFrame", &targets.run_frame);
-    show(
-        "CSteamUIAppController::FillInAppOverview",
-        &targets.fill_in_app_overview,
-    );
-    show("BuildCompleteAppOverviewChange", &targets.build_complete);
-    show("CSteamUIAppController::GetAppByID", &targets.get_app_by_id);
-    show("CUpdateManager::MarkAppChange", &targets.mark_app_change);
-    show(
-        "CSteamApp::IsVisibleInGamesList",
-        &targets.is_visible_in_games_list,
-    );
+    for (name, result) in targets.functions.iter() {
+        show(name, result);
+    }
     match &targets.repeated_field {
         Ok(field) => println!(
             "  target {:40} add=0x{:x} reserve=0x{:x}",

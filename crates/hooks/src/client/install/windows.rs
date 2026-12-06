@@ -5,7 +5,6 @@
 use std::ptr::addr_of_mut;
 
 use tracing::{error, info, warn};
-use vapor_forge_hook_engine::detour::{HookFn, PendingDetour};
 use vapor_forge_patterns::msvc_vtable::PeImage;
 use vapor_forge_patterns::win_targets::{names, Analysis, WindowsTargets};
 
@@ -17,6 +16,7 @@ use crate::client::{
     ownership, package, steam_context, ticket, user, user_frame,
 };
 use crate::hook_report::{log_hook_details, store_results, HookResult};
+use crate::module_targets::{ModuleTargets, PeTargets};
 
 const MODULE: &str = "steamclient64.dll";
 
@@ -26,7 +26,20 @@ fn mapped_steamclient() -> Option<(usize, &'static [u8])> {
     Some((module.base(), module.image()?))
 }
 
-pub(super) fn do_install() {
+/// Locate and install the SteamUI.dll hooks; whether they were installed.
+pub(super) fn install_steamui() -> bool {
+    match crate::ui::install::windows::install() {
+        Ok(installed) => installed,
+        Err(reason) => {
+            warn!(reason, "hook-install: steamui hooks skipped");
+            super::disable_hook_batch_capabilities(super::HookBatch::SteamUi, reason);
+            false
+        }
+    }
+}
+
+/// Locate and install the steamclient64.dll hooks.
+pub(super) fn install_steamclient() {
     let Some((base, bytes)) = mapped_steamclient() else {
         super::disable_hook_batch_capabilities(
             super::HookBatch::SteamClient,
@@ -73,7 +86,11 @@ pub(super) fn do_install() {
         }
     };
     report_targets(&targets);
-    let module = Module { base, code };
+    let module = PeTargets {
+        base,
+        code,
+        functions: &targets.functions,
+    };
 
     match &targets.app_info {
         Ok(lookup) => {
@@ -121,32 +138,24 @@ pub(super) fn do_install() {
 
     let mut d_ownership = module.detour(
         names::CHECK_APP_OWNERSHIP,
-        &targets.check_app_ownership,
         ownership::hk_check_app_ownership as ownership::CheckAppOwnershipFn,
     );
     let mut d_subscribed = module.detour(
         names::GET_SUBSCRIBED_APPS,
-        &targets.get_subscribed_apps,
         ownership::hk_get_subscribed_apps as ownership::GetSubscribedAppsFn,
     );
     let mut d_send_frame = module.detour(
         names::SEND_FRAME,
-        &targets.send_frame,
         network::hk_send_frame as network::BBuildAndAsyncSendFrameFn,
     );
-    let mut d_recv_pkt = module.detour(
-        names::RECV_PKT,
-        &targets.recv_pkt,
-        network::hk_recv_pkt as network::RecvPktFn,
-    );
+    let mut d_recv_pkt = module.detour(names::RECV_PKT, network::hk_recv_pkt as network::RecvPktFn);
     let mut d_build_depot = module.detour(
         names::BUILD_DEPOT_DEPENDENCY,
-        &targets.build_depot_dependency,
         depot::hk_build_depot_dependency as depot::BuildDepotDependencyFn,
     );
     let mut d_depot_key = targets.load_depot_key.as_ref().ok().and_then(|(rva, _)| {
         super::resolve_from_address(
-            &module.code,
+            module.code(),
             names::LOAD_DEPOT_KEY,
             base + *rva as usize,
             depot::hk_load_depot_decryption_key as depot::LoadDepotDecryptionKeyFn,
@@ -155,20 +164,20 @@ pub(super) fn do_install() {
 
     // Package injection: the callables it makes and the two hooks it needs.
     let package_functions = match (
-        &targets.mark_license_as_changed,
-        &targets.remove_site_licenses,
-        &targets.grow_vector_u32,
-        &targets.get_package_info,
+        module.address(names::MARK_LICENSE_AS_CHANGED),
+        module.address(names::REMOVE_SITE_LICENSES),
+        module.address(names::GROW_VECTOR_U32),
+        module.address(names::GET_PACKAGE_INFO),
     ) {
-        (Ok(mark), Ok(remove), Ok(grow), Ok(get)) => {
+        (Some(mark), Some(remove), Some(grow), Some(get)) => {
             // SAFETY: each address is the located function of this module, and
             // no hook using them is enabled yet.
             unsafe {
                 package::set_windows_functions(package::WindowsPackageFunctions {
-                    mark_license_as_changed: base + *mark as usize,
-                    remove_site_licenses: base + *remove as usize,
-                    grow_vector_u32: base + *grow as usize,
-                    get_package_info: base + *get as usize,
+                    mark_license_as_changed: mark,
+                    remove_site_licenses: remove,
+                    grow_vector_u32: grow,
+                    get_package_info: get,
                 })
             };
             true
@@ -182,29 +191,25 @@ pub(super) fn do_install() {
     };
     let mut d_run_frame = module.detour(
         user_frame::USER_RUN_FRAME_NAME,
-        &targets.user_run_frame,
         user_frame::hk_user_run_frame as user_frame::UserRunFrameFn,
     );
     // Ticket overrides: CUser's IClientUser implementations, plus the ticket
     // check behind IsUserSubscribedAppInTicket.
     let mut d_ticket_ext = module.detour(
-        "IClientUser::GetAppOwnershipTicketExtendedData",
-        &targets.ticket_ext_data,
+        ticket::TICKET_EXT_DATA_NAME,
         ticket::hk_ticket_ext_data as ticket::TicketExtDataFn,
     );
     let mut d_update_ticket = module.detour(
-        "IClientUser::BUpdateAppOwnershipTicket",
-        &targets.update_ticket,
+        ticket::UPDATE_TICKET_NAME,
         ticket::hk_update_ticket as ticket::UpdateTicketFn,
     );
-    let mut d_is_sub_ticket = module.detour(
-        "IClientUser::IsUserSubscribedAppInTicket",
-        &targets.is_subscribed_in_ticket,
+    let mut d_is_sub_ticket = module.detour_as(
+        names::IS_SUBSCRIBED_IN_TICKET,
+        ticket::IS_SUBSCRIBED_IN_TICKET_NAME,
         ticket::hk_is_subscribed_in_ticket as ticket::IsSubscribedInTicketFn,
     );
     let mut d_get_enc = module.detour(
-        "IClientUser::GetEncryptedAppTicket",
-        &targets.get_encrypted_app_ticket,
+        eticket::GET_ENCRYPTED_NAME,
         eticket::hk_get_encrypted_app_ticket as eticket::GetEncryptedAppTicketFn,
     );
 
@@ -216,7 +221,6 @@ pub(super) fn do_install() {
     }
     let d_cuser_get_steam_id = module.detour(
         user::CUSER_GET_STEAM_ID_NAME,
-        &targets.cuser_get_steam_id,
         user::hk_cuser_get_steam_id as user::CUserGetSteamIdFn,
     );
 
@@ -232,41 +236,38 @@ pub(super) fn do_install() {
             &targets.proxy_methods,
         );
     }
-    if let (Ok(get), Ok(set)) = (
-        &targets.config_store_get_uint64,
-        &targets.config_store_set_uint64,
+    let config_store_get = module.address(names::CONFIG_STORE_GET_UINT64);
+    if let (Some(get), Some(set)) = (
+        config_store_get,
+        module.address(names::CONFIG_STORE_SET_UINT64),
     ) {
-        crate::vtable_scan::set_config_store_uint64(base + *get as usize, base + *set as usize);
+        crate::vtable_scan::set_config_store_uint64(get, set);
     }
     let mut d_set_api_call_result = module.detour(
         names::SET_API_CALL_RESULT,
-        &targets.set_api_call_result,
         callback_notify::hk_set_api_call_result as callback_notify::SetApiCallResultFn,
     );
     let mut d_register_internal_callback = module.detour(
         names::REGISTER_INTERNAL_CALLBACK,
-        &targets.register_internal_callback,
         internal_callbacks::hk_register_internal_callback
             as internal_callbacks::RegisterInternalCallbackFn,
     );
-    let mut d_get_steam_id = module.detour(
+    let mut d_get_steam_id = module.detour_as(
+        names::PROXY_GET_STEAM_ID,
         user::GET_STEAM_ID_NAME,
-        &targets.proxy_get_steam_id,
         user::hk_get_steam_id as user::GetSteamIdFn,
     );
-    let mut d_set_client_id = module.detour(
+    let mut d_set_client_id = module.detour_as(
+        names::CONFIG_STORE_SET_UINT64,
         client_id::SET_UINT64_NAME,
-        &targets.config_store_set_uint64,
         client_id::hk_set_uint64 as client_id::SetUint64Fn,
     );
     let mut d_user_interface_init = module.detour(
         steam_context::USER_INTERFACE_INIT_NAME,
-        &targets.user_interface_init,
         steam_context::hk_user_interface_init as steam_context::UserInterfaceInitFn,
     );
     let mut d_user_interface_destructor = module.detour(
         steam_context::USER_INTERFACE_DESTRUCTOR_NAME,
-        &targets.user_interface_destructor,
         steam_context::hk_user_interface_destructor as steam_context::UserInterfaceDestructorFn,
     );
 
@@ -281,7 +282,7 @@ pub(super) fn do_install() {
         ],
     );
     whole_or_none(
-        targets.proxy_vtables.is_ok() && targets.config_store_get_uint64.is_ok(),
+        targets.proxy_vtables.is_ok() && config_store_get.is_some(),
         &mut [
             &mut d_set_api_call_result,
             &mut d_register_internal_callback,
@@ -518,78 +519,8 @@ pub(super) fn do_install() {
     super::windows_hotfix::spawn_fetch();
 }
 
-/// The mapped steamclient64.dll; target RVAs are relative to `base`.
-struct Module {
-    base: usize,
-    code: CodeRegion,
-}
-
-impl Module {
-    fn address(&self, rva: &Result<u32, String>) -> Option<usize> {
-        rva.as_ref().ok().map(|rva| self.base + *rva as usize)
-    }
-
-    /// A detour of the located target `rva` to `hook`.
-    fn detour<F: HookFn>(
-        &self,
-        name: &'static str,
-        rva: &Result<u32, String>,
-        hook: F,
-    ) -> Option<PendingDetour<F>> {
-        super::resolve_from_address(&self.code, name, self.address(rva)?, hook)
-    }
-}
-
 fn report_targets(targets: &WindowsTargets) {
-    let located = [
-        (names::CHECK_APP_OWNERSHIP, &targets.check_app_ownership),
-        (names::GET_SUBSCRIBED_APPS, &targets.get_subscribed_apps),
-        (names::RECV_PKT, &targets.recv_pkt),
-        (names::SEND_FRAME, &targets.send_frame),
-        (
-            names::BUILD_DEPOT_DEPENDENCY,
-            &targets.build_depot_dependency,
-        ),
-        (names::USER_RUN_FRAME, &targets.user_run_frame),
-        (names::REMOVE_SITE_LICENSES, &targets.remove_site_licenses),
-        (
-            names::MARK_LICENSE_AS_CHANGED,
-            &targets.mark_license_as_changed,
-        ),
-        (names::GET_PACKAGE_INFO, &targets.get_package_info),
-        (names::GROW_VECTOR_U32, &targets.grow_vector_u32),
-        (
-            "GetAppOwnershipTicketExtendedData",
-            &targets.ticket_ext_data,
-        ),
-        ("BUpdateAppOwnershipTicket", &targets.update_ticket),
-        (
-            "IsUserSubscribedAppInTicket",
-            &targets.is_subscribed_in_ticket,
-        ),
-        ("GetEncryptedAppTicket", &targets.get_encrypted_app_ticket),
-        (user::CUSER_GET_STEAM_ID_NAME, &targets.cuser_get_steam_id),
-        (names::SET_API_CALL_RESULT, &targets.set_api_call_result),
-        (
-            names::REGISTER_INTERNAL_CALLBACK,
-            &targets.register_internal_callback,
-        ),
-        ("IClientUser::GetSteamID proxy", &targets.proxy_get_steam_id),
-        (
-            "IClientConfigStore::GetUint64",
-            &targets.config_store_get_uint64,
-        ),
-        (
-            "IClientConfigStore::SetUint64",
-            &targets.config_store_set_uint64,
-        ),
-        (names::USER_INTERFACE_INIT, &targets.user_interface_init),
-        (
-            names::USER_INTERFACE_DESTRUCTOR,
-            &targets.user_interface_destructor,
-        ),
-    ];
-    for (name, value) in located {
+    for (name, value) in targets.functions.iter() {
         match value {
             Ok(rva) => info!(
                 target = name,
@@ -627,7 +558,7 @@ fn report_targets(targets: &WindowsTargets) {
 /// DLC, cloud, legacy CD key, shader cache, family lock and app avatar hooks,
 /// with their capabilities.
 fn install_feature_hooks(
-    module: &Module,
+    module: &PeTargets<'_>,
     targets: &WindowsTargets,
     cm_ready: bool,
 ) -> Vec<HookResult> {
@@ -637,32 +568,29 @@ fn install_feature_hooks(
 
     let mut d_dlc_installed = module.detour(
         dlc::IS_APP_DLC_INSTALLED_NAME,
-        &targets.is_app_dlc_installed,
         dlc::hk_is_app_dlc_installed as dlc::IsAppDlcInstalledFn,
     );
     let mut d_dlc_enabled = module.detour(
         dlc::B_IS_DLC_ENABLED_NAME,
-        &targets.b_is_dlc_enabled,
         dlc::hk_b_is_dlc_enabled as dlc::BIsDlcEnabledFn,
     );
     whole_or_none(true, &mut [&mut d_dlc_installed, &mut d_dlc_enabled]);
 
-    if let Some(set_cloud) = module.address(&targets.set_cloud_enabled_for_app) {
+    if let Some(set_cloud) = module.address(names::SET_CLOUD_ENABLED_FOR_APP) {
         cloud::set_set_cloud_function(set_cloud);
     }
-    let mut d_cloud_enabled = module.detour(
+    let mut d_cloud_enabled = module.detour_as(
+        names::IS_CLOUD_ENABLED_FOR_APP,
         cloud::IS_CLOUD_ENABLED_NAME,
-        &targets.is_cloud_enabled_for_app,
         cloud::hk_is_cloud_enabled_for_app as cloud::IsCloudEnabledForAppFn,
     );
-    let d_cloud_account = module.detour(
+    let d_cloud_account = module.detour_as(
+        names::IS_CLOUD_ENABLED_FOR_ACCOUNT,
         cloud::IS_CLOUD_ENABLED_FOR_ACCOUNT_NAME,
-        &targets.is_cloud_enabled_for_account,
         cloud::hk_is_cloud_enabled_for_account as cloud::IsCloudEnabledForAccountFn,
     );
     let mut d_file_write = module.detour(
         names::WRITE_VDF_FILE,
-        &targets.remote_storage_file_write,
         cloud::hk_write_vdf_file as cloud::WriteVdfFileFn,
     );
     whole_or_none(
@@ -672,17 +600,14 @@ fn install_feature_hooks(
 
     let d_legacy_cdkey = module.detour(
         legacy_cdkey::REQUIRES_LEGACY_CDKEY_NAME,
-        &targets.requires_legacy_cdkey,
         legacy_cdkey::hk_requires_legacy_cdkey as legacy_cdkey::RequiresLegacyCdKeyFn,
     );
     let d_shader = module.detour(
         shader::GET_SHADER_CACHE_DEPOT_NAME,
-        &targets.get_shader_cache_depot,
         shader::hk_get_shader_cache_depot as shader::GetShaderCacheDepotFn,
     );
     let d_family = module.detour(
         family_lock::GET_LOCKING_ACCOUNT_NAME,
-        &targets.get_locking_account,
         family_lock::hk_get_locking_account as family_lock::GetLockingAccountFn,
     );
 
@@ -690,7 +615,7 @@ fn install_feature_hooks(
         Ok(http) => {
             cloud_http::set_windows_layout(http, module.base);
             super::resolve_from_address(
-                &module.code,
+                module.code(),
                 cloud_http::HTTP_JOB_START_NAME,
                 module.base + http.start as usize,
                 cloud_http::hk_http_job_start as cloud_http::HttpJobStartFn,
@@ -704,17 +629,14 @@ fn install_feature_hooks(
 
     let d_spawn = module.detour(
         names::SPAWN_PROCESS,
-        &targets.spawn_process,
         env::hk_spawn_process as env::SpawnProcessFn,
     );
     let d_ipc_dispatch = module.detour(
         game_inject::IPC_DISPATCH_NAME,
-        &targets.ipc_dispatch,
         game_inject::hk_ipc_dispatch as game_inject::IpcDispatchFn,
     );
     let d_get_app_id = module.detour(
         app_id::GET_APP_ID_NAME,
-        &targets.get_app_id,
         app_id::hk_get_app_id as app_id::GetAppIdFn,
     );
 

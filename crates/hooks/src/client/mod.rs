@@ -23,9 +23,13 @@ pub(crate) mod network;
 pub(crate) mod ownership;
 pub(crate) mod playtime_downlink;
 pub(crate) mod shader;
+#[cfg(not(windows))]
+pub(crate) mod spawn_env;
 pub(crate) mod steam_context;
 pub(crate) mod steam_session;
 pub(crate) mod ticket;
+#[cfg(not(windows))]
+pub(crate) mod ticket_adapter;
 pub(crate) mod user;
 #[cfg(windows)]
 pub(crate) mod user_frame;

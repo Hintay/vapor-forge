@@ -134,82 +134,35 @@ impl Text<'_> {
     }
 }
 
-/// Hook targets as RVAs, each with the reason it could not be resolved.
+/// steamclient64.dll hook targets as RVAs, each with the reason it could not
+/// be resolved: the function targets by name, and what is decoded from them.
 #[derive(Debug)]
 pub struct WindowsTargets {
-    pub check_app_ownership: Result<u32, String>,
-    pub get_subscribed_apps: Result<u32, String>,
-    pub recv_pkt: Result<u32, String>,
-    pub send_frame: Result<u32, String>,
+    pub functions: LocatedTargets,
     pub cnet_packet_init: Result<(u32, PacketFields), String>,
-    pub build_depot_dependency: Result<u32, String>,
     /// The loader and its buffer helpers, all as RVAs.
     pub load_depot_key: Result<(u32, KeyBufferCalls), String>,
-    /// `CUser::RunFrame`, run once per frame on Steam's engine thread.
-    pub user_run_frame: Result<u32, String>,
-    /// `CUser::RemoveSiteLicenses`: drops site licenses, then rebuilds the
-    /// license cache and sends the license notices once any license was marked
-    /// as changed.
-    pub remove_site_licenses: Result<u32, String>,
-    pub mark_license_as_changed: Result<u32, String>,
-    pub get_package_info: Result<u32, String>,
-    /// `CUtlVector<uint32>::GrowVector`: grows the memory and the element count.
-    pub grow_vector_u32: Result<u32, String>,
-    /// `CUser`'s `IClientUser` implementations of the ticket methods; each
-    /// receives the `IClientUser` subobject as `this`.
-    pub ticket_ext_data: Result<u32, String>,
-    pub update_ticket: Result<u32, String>,
-    pub get_encrypted_app_ticket: Result<u32, String>,
-    /// The ticket check behind `IClientUser::IsUserSubscribedAppInTicket`,
-    /// which takes the GameID the adapter builds for the calling pipe.
-    pub is_subscribed_in_ticket: Result<u32, String>,
-    /// `CUser`'s `IClientUser::GetSteamID`: copies the account SteamID into the
-    /// hidden return slot.
-    pub cuser_get_steam_id: Result<u32, String>,
     /// The engine global and the helper returning the AppID of the pipe whose
     /// IPC call is being served.
     pub current_app: Result<CurrentApp, String>,
-    pub register_internal_callback: Result<u32, String>,
-    pub user_interface_init: Result<u32, String>,
-    pub user_interface_destructor: Result<u32, String>,
-    pub set_api_call_result: Result<u32, String>,
-    /// IPC proxy wrappers: `IClientUser::GetSteamID` and the config store's
-    /// `GetUint64`/`SetUint64`.
-    pub proxy_get_steam_id: Result<u32, String>,
-    pub config_store_get_uint64: Result<u32, String>,
-    pub config_store_set_uint64: Result<u32, String>,
     /// Proxy vtables of `IClientUser`, `IClientUserStats` and
     /// `IClientConfigStore`, the members `CUserInterface` owns.
     pub proxy_vtables: Result<ProxyVtables, String>,
     /// `(name, slot)` of every named method of those three interfaces.
     pub proxy_methods: Vec<(&'static str, Vec<(String, usize)>)>,
-    /// IPC proxy wrappers VF hooks the way it does on Linux.
-    pub is_app_dlc_installed: Result<u32, String>,
-    pub b_is_dlc_enabled: Result<u32, String>,
-    pub is_cloud_enabled_for_app: Result<u32, String>,
-    pub set_cloud_enabled_for_app: Result<u32, String>,
-    pub is_cloud_enabled_for_account: Result<u32, String>,
-    pub get_app_id: Result<u32, String>,
-    /// `CUser`'s implementation of `IClientUser::RequiresLegacyCDKey`.
-    pub requires_legacy_cdkey: Result<u32, String>,
-    /// `CUserRemoteStorage::FileWrite(app, root, file, data, size)`, which VF
-    /// names `CConfigStore::WriteVdfFile` on Linux.
-    pub remote_storage_file_write: Result<u32, String>,
-    /// `CShaderCacheManager::GetShaderCacheDepot(app_info)`.
-    pub get_shader_cache_depot: Result<u32, String>,
-    /// `CFamilySharing::GetLockingAccount(this, app)`; a `CUser` method here.
-    pub get_locking_account: Result<u32, String>,
     pub native_delivery: Result<NativeDelivery, String>,
     pub cloud_http: Result<CloudHttp, String>,
     /// The app-info cache: `rebuild` and `get_app_info` are RVAs of
     /// `MarkUnknownEntries` and `GetOrAddAppData`, and `engine_slot` is the
     /// RVA of the engine pointer.
     pub app_info: Result<AppInfoLookup, String>,
-    /// `CUser::SpawnProcess(this, exe, command_line, directory, game_id, ...)`.
-    pub spawn_process: Result<u32, String>,
-    /// `CIPCServer`'s message dispatch `(this, pipe, read, write)`, which runs
-    /// every IPC command, the handshake included.
-    pub ipc_dispatch: Result<u32, String>,
+}
+
+impl WindowsTargets {
+    /// The RVA of function target `name`, or why it has none.
+    pub fn function(&self, name: &str) -> Result<u32, String> {
+        self.functions.function(name)
+    }
 }
 
 /// `CHTTPRequestJob::Start(client, handle, request, flag)` and the request,
@@ -428,47 +381,15 @@ impl<'a> Analysis<'a> {
                 .ok_or_else(|| format!("0x{loader:x} is not {}", names::LOAD_DEPOT_KEY))
         });
         WindowsTargets {
-            check_app_ownership: function(names::CHECK_APP_OWNERSHIP),
-            get_subscribed_apps: function(names::GET_SUBSCRIBED_APPS),
-            recv_pkt: function(names::RECV_PKT),
-            send_frame: function(names::SEND_FRAME),
             cnet_packet_init,
-            build_depot_dependency: function(names::BUILD_DEPOT_DEPENDENCY),
             load_depot_key,
-            user_run_frame: function(names::USER_RUN_FRAME),
-            remove_site_licenses: function(names::REMOVE_SITE_LICENSES),
-            mark_license_as_changed: function(names::MARK_LICENSE_AS_CHANGED),
-            get_package_info: function(names::GET_PACKAGE_INFO),
-            grow_vector_u32: function(names::GROW_VECTOR_U32),
-            ticket_ext_data: function(names::TICKET_EXT_DATA),
-            update_ticket: function(names::UPDATE_TICKET),
-            get_encrypted_app_ticket: function(names::GET_ENCRYPTED_APP_TICKET),
-            is_subscribed_in_ticket: function(names::IS_SUBSCRIBED_IN_TICKET),
-            cuser_get_steam_id: function(names::CUSER_GET_STEAM_ID),
             current_app: located
                 .decoder(names::CURRENT_APP, "current_app")
                 .and_then(|_| self.current_app()),
-            register_internal_callback: function(names::REGISTER_INTERNAL_CALLBACK),
-            user_interface_init: function(names::USER_INTERFACE_INIT),
-            user_interface_destructor: function(names::USER_INTERFACE_DESTRUCTOR),
-            set_api_call_result: function(names::SET_API_CALL_RESULT),
-            proxy_get_steam_id: function(names::PROXY_GET_STEAM_ID),
-            config_store_get_uint64: function(names::CONFIG_STORE_GET_UINT64),
-            config_store_set_uint64: function(names::CONFIG_STORE_SET_UINT64),
             proxy_vtables: located
                 .decoder(names::PROXY_VTABLES, "proxy_vtables")
                 .and_then(|_| self.proxy_vtables()),
             proxy_methods: self.proxy_methods(),
-            is_app_dlc_installed: function(names::IS_APP_DLC_INSTALLED),
-            b_is_dlc_enabled: function(names::B_IS_DLC_ENABLED),
-            is_cloud_enabled_for_app: function(names::IS_CLOUD_ENABLED_FOR_APP),
-            set_cloud_enabled_for_app: function(names::SET_CLOUD_ENABLED_FOR_APP),
-            is_cloud_enabled_for_account: function(names::IS_CLOUD_ENABLED_FOR_ACCOUNT),
-            get_app_id: function(names::GET_APP_ID),
-            requires_legacy_cdkey: function(names::REQUIRES_LEGACY_CDKEY),
-            remote_storage_file_write: function(names::WRITE_VDF_FILE),
-            get_shader_cache_depot: function(names::GET_SHADER_CACHE_DEPOT),
-            get_locking_account: function(names::GET_LOCKING_ACCOUNT),
             native_delivery: located
                 .decoder(names::NATIVE_DELIVERY, "native_delivery")
                 .and_then(|inputs| self.native_delivery(inputs[0])),
@@ -478,8 +399,7 @@ impl<'a> Analysis<'a> {
             app_info: located
                 .decoder(names::APP_INFO, "app_info")
                 .and_then(|inputs| self.app_info(inputs[0], inputs[1])),
-            spawn_process: function(names::SPAWN_PROCESS),
-            ipc_dispatch: function(names::IPC_DISPATCH),
+            functions: located,
         }
     }
 
@@ -492,27 +412,22 @@ impl<'a> Analysis<'a> {
                 .ok_or_else(|| "RepeatedField<uint32>::Add does not call Reserve".to_owned())
         });
         SteamUiTargets {
-            run_frame: function(names::UI_RUN_FRAME),
-            fill_in_app_overview: function(names::FILL_IN_APP_OVERVIEW),
-            build_complete: function(names::BUILD_COMPLETE),
-            get_app_by_id: function(names::GET_APP_BY_ID),
-            mark_app_change: function(names::MARK_APP_CHANGE),
-            is_visible_in_games_list: function(names::IS_VISIBLE_IN_GAMES_LIST),
             repeated_field,
             html_window: located
                 .decoder(names::HTML_WINDOW, "html_window")
                 .and_then(|_| self.html_window()),
+            functions: located,
         }
     }
 
     /// Locate every function target of `module` in dependency order, by its
     /// recipe or its patterns in the registry's table. A target with a check
     /// must pass it either way.
-    fn locate_module(&self, module: &str, registry: &PatternRegistry) -> Located {
+    fn locate_module(&self, module: &str, registry: &PatternRegistry) -> LocatedTargets {
         let table = match registry.table() {
             Ok(table) => table,
             Err(error) => {
-                return Located {
+                return LocatedTargets {
                     module: module.to_owned(),
                     table: Err(format!("target table: {error}")),
                     functions: BTreeMap::new(),
@@ -545,7 +460,7 @@ impl<'a> Analysis<'a> {
             });
             functions.insert(entry.name.clone(), result);
         }
-        Located {
+        LocatedTargets {
             module: module.to_owned(),
             table: Ok(table),
             functions,
@@ -613,15 +528,17 @@ fn resolved(functions: &BTreeMap<String, Result<u32, String>>, name: &str) -> Re
     }
 }
 
-/// The targets of one module, located.
-struct Located {
+/// The function targets of one module, located and checked, by name.
+#[derive(Debug)]
+pub struct LocatedTargets {
     module: String,
     table: Result<Table, String>,
     functions: BTreeMap<String, Result<u32, String>>,
 }
 
-impl Located {
-    fn function(&self, name: &str) -> Result<u32, String> {
+impl LocatedTargets {
+    /// The RVA of function target `name`, or why it has none.
+    pub fn function(&self, name: &str) -> Result<u32, String> {
         if let Err(error) = &self.table {
             return Err(error.clone());
         }
@@ -629,6 +546,13 @@ impl Located {
             Some(result) => result.clone(),
             None => Err(format!("{name} is not declared as a located function")),
         }
+    }
+
+    /// Every function target of the module, by name.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Result<u32, String>)> {
+        self.functions
+            .iter()
+            .map(|(name, result)| (name.as_str(), result))
     }
 
     /// The functions decoder target `name` reads, once it is declared with
@@ -790,19 +714,20 @@ const JS_METHOD_BINDING_SIZE: u64 = 0x18;
 /// `RepeatedField<uint32>::Add` fits in this many bytes.
 const REPEATED_FIELD_ADD_WINDOW: usize = 0x70;
 
-/// Hook targets in Windows `SteamUI.dll` as RVAs, each with the reason it
-/// could not be resolved.
+/// SteamUI.dll hook targets as RVAs, each with the reason it could not be
+/// resolved: the function targets by name, and what is decoded from them.
 #[derive(Debug)]
 pub struct SteamUiTargets {
-    /// `CSteamUIAppController::RunFrame`, run once per frame on the UI thread.
-    pub run_frame: Result<u32, String>,
-    pub fill_in_app_overview: Result<u32, String>,
-    pub build_complete: Result<u32, String>,
-    pub get_app_by_id: Result<u32, String>,
-    pub mark_app_change: Result<u32, String>,
-    pub is_visible_in_games_list: Result<u32, String>,
+    pub functions: LocatedTargets,
     pub repeated_field: Result<RepeatedFieldU32, String>,
     pub html_window: Result<HtmlWindow, String>,
+}
+
+impl SteamUiTargets {
+    /// The RVA of function target `name`, or why it has none.
+    pub fn function(&self, name: &str) -> Result<u32, String> {
+        self.functions.function(name)
+    }
 }
 
 /// `CHTMLWindow` methods and the allocator its JS method bindings come

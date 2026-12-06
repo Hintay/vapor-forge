@@ -6,14 +6,18 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use tracing::{info, warn};
 use vapor_forge_hook_engine::detour::Detour;
+#[cfg(not(windows))]
 use vapor_forge_patterns::registry::PatternRegistry;
 use vapor_forge_patterns::work_item_site::WorkItemSite;
 use vapor_forge_steam_native_abi::cnet_packet;
 
 #[cfg(not(windows))]
 use super::cxx_rtti::{CxxVtable, TypeInfo};
+#[cfg(not(windows))]
+use crate::module_targets::CodeRegion;
+#[cfg(not(windows))]
+use crate::module_targets::{ModuleTargets, RegistryTargets};
 use crate::netpacket::SendFrameDecision;
-use crate::pattern_resolver::CodeRegion;
 use vapor_forge_hook_engine::original::detour_or_return;
 // ---------------------------------------------------------------------------
 // Function type aliases
@@ -67,24 +71,20 @@ const WORK_ITEM_ALIGN: usize = 16;
 const MAX_QUEUED_INJECTIONS: usize = 64;
 // Steam's own map runs to a few thousand lines; this only has to reach past
 // steamclient and its .bss.
+#[cfg(not(windows))]
 const MAX_MAPS_ENTRIES: usize = 4096;
 
 fn current_pthread() -> usize {
     crate::platform::current_thread()
 }
 
-pub(crate) fn resolve_native_packet_functions(registry: &PatternRegistry, code: &CodeRegion) {
-    let packet_alloc =
-        super::install::resolve_address_from_registry(registry, code, "CNetPacket::Alloc");
-    let packet_init =
-        super::install::resolve_address_from_registry(registry, code, "CNetPacket::Init");
-    let packet_release =
-        super::install::resolve_address_from_registry(registry, code, "CNetPacket::Release");
-    let add_work_item = super::install::resolve_address_from_registry(
-        registry,
-        code,
-        "CWorkThreadPool::AddWorkItem",
-    );
+#[cfg(not(windows))]
+pub(crate) fn resolve_native_packet_functions(targets: &RegistryTargets<'_>) {
+    let code = targets.code;
+    let packet_alloc = targets.address("CNetPacket::Alloc");
+    let packet_init = targets.address("CNetPacket::Init");
+    let packet_release = targets.address("CNetPacket::Release");
+    let add_work_item = targets.address("CWorkThreadPool::AddWorkItem");
 
     if let Some(layout) = packet_init.and_then(|init| decode_packet_layout(code, init)) {
         let _ = PACKET_LAYOUT.set(layout);
@@ -118,7 +118,7 @@ pub(crate) fn resolve_native_packet_functions(registry: &PatternRegistry, code: 
     if let Some(addr) = add_work_item {
         ADD_WORK_ITEM_ADDR.store(addr, Ordering::Release);
     }
-    resolve_work_item_site(registry, code, add_work_item);
+    resolve_work_item_site(targets, add_work_item);
 
     info!(
         packet_alloc = %format_resolved_addr(packet_alloc),
@@ -131,6 +131,7 @@ pub(crate) fn resolve_native_packet_functions(registry: &PatternRegistry, code: 
 
 /// Read the packet field offsets from `CNetPacket::Init`, the one place this
 /// build states them.
+#[cfg(not(windows))]
 fn decode_packet_layout(code: &CodeRegion, init: usize) -> Option<cnet_packet::Layout> {
     let fields = match vapor_forge_patterns::cnet_packet::decode_init_for(
         vapor_forge_patterns::scan::CodeArch::CURRENT,
@@ -208,6 +209,7 @@ pub(crate) fn native_packet_functions_ready() -> bool {
         && PACKET_RELEASE_ADDR.load(Ordering::Acquire) != 0
 }
 
+#[cfg(not(windows))]
 const WORK_ITEM_SITE_NAME: &str = "CWebSocketConnection::PostDelayedCloseWorkItem";
 
 /// Read back the three build-specific values injection needs from Steam's own
@@ -216,16 +218,14 @@ const WORK_ITEM_SITE_NAME: &str = "CWebSocketConnection::PostDelayedCloseWorkIte
 ///
 /// Some builds' shapes of this site are short enough to match several places,
 /// so every match is decoded and checked; exactly one has to pass.
-fn resolve_work_item_site(
-    registry: &PatternRegistry,
-    code: &CodeRegion,
-    add_work_item: Option<usize>,
-) {
+#[cfg(not(windows))]
+fn resolve_work_item_site(targets: &RegistryTargets<'_>, add_work_item: Option<usize>) {
+    let code = targets.code;
     let Some(add_work_item) = add_work_item else {
         warn!("native-inject: AddWorkItem is unresolved, dispatch stays off");
         return;
     };
-    let candidates = work_item_site_candidates(registry, code);
+    let candidates = work_item_site_candidates(targets);
     if candidates.is_empty() {
         warn!("native-inject: work item post site is unresolved, dispatch stays off");
         return;
@@ -304,15 +304,15 @@ fn resolve_work_item_site(
 /// arm64 site patterns match inside the function and follow to its entry,
 /// which the shared resolver picks with the semantic validator.
 #[cfg(target_arch = "aarch64")]
-fn work_item_site_candidates(registry: &PatternRegistry, code: &CodeRegion) -> Vec<usize> {
-    super::install::resolve_address_from_registry(registry, code, WORK_ITEM_SITE_NAME)
-        .into_iter()
-        .collect()
+#[cfg(not(windows))]
+fn work_item_site_candidates(targets: &RegistryTargets<'_>) -> Vec<usize> {
+    targets.address(WORK_ITEM_SITE_NAME).into_iter().collect()
 }
 
 /// A hotfix may replace a target only in a form its installer reads. On x86
 /// the work item post site is decoded where its pattern matches, so it has to
 /// stay a pattern that matches the site directly.
+#[cfg(not(windows))]
 pub(crate) fn check_hotfix_shape(registry: &PatternRegistry, name: &str) -> Result<(), String> {
     if cfg!(target_arch = "aarch64") || name != WORK_ITEM_SITE_NAME {
         return Ok(());
@@ -330,8 +330,11 @@ pub(crate) fn check_hotfix_shape(registry: &PatternRegistry, name: &str) -> Resu
 /// Every address the site's pattern shapes for this build match, before any
 /// semantic or decode check.
 #[cfg(not(target_arch = "aarch64"))]
-fn work_item_site_candidates(registry: &PatternRegistry, code: &CodeRegion) -> Vec<usize> {
+#[cfg(not(windows))]
+fn work_item_site_candidates(targets: &RegistryTargets<'_>) -> Vec<usize> {
     use vapor_forge_patterns::registry::FollowMode;
+
+    let (registry, code) = (targets.registry, targets.code);
 
     let Some(entry) = registry.get(WORK_ITEM_SITE_NAME) else {
         warn!(hook = WORK_ITEM_SITE_NAME, "pattern not found in registry");
@@ -363,6 +366,7 @@ fn work_item_site_candidates(registry: &PatternRegistry, code: &CodeRegion) -> V
     Vec::new()
 }
 
+#[cfg(not(windows))]
 fn format_resolved_addr(addr: Option<usize>) -> String {
     addr.map_or_else(|| "unresolved".to_owned(), |addr| format!("0x{addr:x}"))
 }

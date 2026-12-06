@@ -11,7 +11,8 @@ use vapor_forge_patterns::depot_key_loader::{KeyBufferCalls, KEY_CAPACITY, SEEK_
 use vapor_forge_hook_engine::original::detour_or_return;
 
 use super::install::script_state;
-use crate::pattern_resolver::CodeRegion;
+#[cfg(not(windows))]
+use crate::module_targets::CodeRegion;
 
 // ---------------------------------------------------------------------------
 // Function type aliases
@@ -259,6 +260,7 @@ pub(crate) fn set_key_buffer_calls(
 
 /// Decode the loader's buffer calls; without them the key cannot be served,
 /// so the caller does not install the hook.
+#[cfg(not(windows))]
 pub(crate) fn resolve_key_buffer_calls(code: &CodeRegion, loader: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
     let decoded =

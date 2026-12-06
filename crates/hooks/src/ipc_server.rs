@@ -16,8 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
+use tracing::debug;
+#[cfg(unix)]
 use tracing::info;
-use tracing::{debug, warn};
+use tracing::warn;
 use vapor_forge_game_bridge as proto;
 #[cfg(unix)]
 use vapor_forge_game_bridge::Message;
@@ -38,6 +40,7 @@ pub struct IpcServer {
 }
 
 const TOKEN_STARTUP_GRACE: Duration = Duration::from_secs(5 * 60);
+#[cfg(not(windows))]
 const MAX_SESSION_TOKENS: usize = 1024;
 #[cfg(unix)]
 const MAX_IPC_CONNECTIONS: usize = 128;
@@ -121,6 +124,7 @@ impl IpcServer {
     }
 
     /// Register a session token for an upcoming game launch.
+    #[cfg(not(windows))]
     pub fn register_token(&self, token: [u8; proto::TOKEN_LEN], app_id: u32) {
         let Ok(mut tokens) = self.tokens.lock() else {
             warn!("ipc-server: token map lock poisoned");
@@ -160,6 +164,7 @@ impl IpcServer {
         update_session_tokens(&mut tokens, active_app_ids, Instant::now());
     }
 
+    #[cfg(not(windows))]
     pub fn socket_path(&self) -> &str {
         &self.socket_path
     }

@@ -10,7 +10,7 @@ use vapor_forge_hook_engine::original::detour_or_return;
 use vapor_forge_hook_engine::plan::{validate_hook_target, AddressRange, HookTargetInput};
 
 use crate::hook_report::HookResult;
-use crate::pattern_resolver::CodeRegion;
+use crate::module_targets::CodeRegion;
 
 const RESOLVE_METHOD: &[u8] = b"Apps.VaporForgeResolveCloudConflict\0";
 const CONFIRM_METHOD: &[u8] = b"Apps.VaporForgeConfirmCloudConflict\0";

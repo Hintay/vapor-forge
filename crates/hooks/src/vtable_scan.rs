@@ -3,11 +3,14 @@
 //! as plain addresses; the image is freed after the scan.
 
 use std::collections::HashMap;
-use std::sync::{Once, OnceLock};
+#[cfg(not(windows))]
+use std::sync::Once;
+use std::sync::OnceLock;
 
 #[cfg(not(windows))]
 use tracing::{debug, info, warn};
 
+#[cfg(not(windows))]
 static SCAN_ONCE: Once = Once::new();
 static SCAN_RESULT: OnceLock<ScanResult> = OnceLock::new();
 
@@ -15,9 +18,9 @@ static SCAN_RESULT: OnceLock<ScanResult> = OnceLock::new();
 pub struct Method {
     pub slot: usize,
     pub name: String,
+    #[cfg(not(windows))]
     pub func_va: usize,
-    /// Read only by the Unix IPC wrapper checks.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg(not(windows))]
     pub func_hash: u32,
 }
 
@@ -25,8 +28,8 @@ pub struct Method {
 pub struct Interface {
     pub name: String,
     pub vtable_va: usize,
-    /// Read only by the Unix IPC wrapper checks.
-    #[cfg_attr(windows, allow(dead_code))]
+    /// Primary vtables of the proxy class found by the scan.
+    #[cfg(not(windows))]
     pub candidate_count: usize,
     pub methods: Vec<Method>,
 }
@@ -34,9 +37,11 @@ pub struct Interface {
 struct ScanResult {
     interfaces: Vec<Interface>,
     by_name: HashMap<String, usize>,
+    #[cfg(not(windows))]
     class_vtables: HashMap<String, Vec<ClassVtable>>,
 }
 
+#[cfg(not(windows))]
 #[derive(Clone, Debug)]
 struct ClassVtable {
     vtable_va: usize,
@@ -44,6 +49,7 @@ struct ClassVtable {
     methods: Vec<Method>,
 }
 
+#[cfg(not(windows))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MethodCandidate {
     pub vtable_va: usize,
@@ -52,6 +58,7 @@ pub struct MethodCandidate {
     pub func_va: usize,
 }
 
+#[cfg(not(windows))]
 pub fn warmup() {
     SCAN_ONCE.call_once(do_scan);
 }
@@ -74,6 +81,7 @@ pub fn find_interface(iface: &str) -> Option<&'static Interface> {
     Some(&result.interfaces[idx])
 }
 
+#[cfg(not(windows))]
 pub fn slots_of(iface: &str, method: &str) -> Vec<usize> {
     let Some(result) = SCAN_RESULT.get() else {
         return Vec::new();
@@ -89,6 +97,7 @@ pub fn slots_of(iface: &str, method: &str) -> Vec<usize> {
         .collect()
 }
 
+#[cfg(not(windows))]
 pub fn method_address(class: &str, slot: usize) -> Option<usize> {
     let result = SCAN_RESULT.get()?;
     let idx = *result.by_name.get(class)?;
@@ -107,7 +116,6 @@ pub fn install_windows(interfaces: &[(&str, usize)], methods: &[(&str, Vec<(Stri
         .map(|&(name, vtable_va)| Interface {
             name: name.to_owned(),
             vtable_va,
-            candidate_count: 1,
             methods: methods
                 .iter()
                 .filter(|(interface, _)| *interface == name)
@@ -115,8 +123,6 @@ pub fn install_windows(interfaces: &[(&str, usize)], methods: &[(&str, Vec<(Stri
                 .map(|(method, slot)| Method {
                     slot: *slot,
                     name: method.clone(),
-                    func_va: 0,
-                    func_hash: 0,
                 })
                 .collect(),
         })
@@ -129,7 +135,6 @@ pub fn install_windows(interfaces: &[(&str, usize)], methods: &[(&str, Vec<(Stri
     let _ = SCAN_RESULT.set(ScanResult {
         interfaces,
         by_name,
-        class_vtables: HashMap::new(),
     });
 }
 
@@ -155,12 +160,14 @@ pub fn config_store_uint64_method_address(
     })
 }
 
+#[cfg(not(windows))]
 pub fn interface_slot_count(iface: &str) -> Option<usize> {
     let result = SCAN_RESULT.get()?;
     let idx = *result.by_name.get(iface)?;
     Some(result.interfaces[idx].methods.len())
 }
 
+#[cfg(not(windows))]
 pub fn class_method_candidates(class: &str) -> Vec<MethodCandidate> {
     let Some(result) = SCAN_RESULT.get() else {
         return Vec::new();
@@ -191,9 +198,6 @@ const IMPLEMENTING_CLASSES: [&str; 1] = ["CUser"];
 /// locates the other interface methods it hooks.
 #[cfg(not(windows))]
 const SCANNED_INTERFACES: [&str; 3] = ["IClientUser", "IClientUserStats", "IClientConfigStore"];
-
-#[cfg(windows)]
-fn do_scan() {}
 
 #[cfg(not(windows))]
 fn do_scan() {

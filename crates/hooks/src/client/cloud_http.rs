@@ -143,7 +143,7 @@ fn decode_layout(code: &[u8]) -> Result<HttpLayout, &'static str> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn resolve_layout(code: &crate::pattern_resolver::CodeRegion) {
+pub(crate) fn resolve_layout(code: &crate::module_targets::CodeRegion) {
     match decode_layout(code.bytes) {
         Ok(layout) => {
             let _ = HTTP_LAYOUT.set(layout);

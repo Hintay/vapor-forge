@@ -1,9 +1,11 @@
 use core::ffi::c_void;
 use std::sync::OnceLock;
 
+#[cfg(not(windows))]
 use tracing::{debug, error};
 
-use crate::pattern_resolver::CodeRegion;
+#[cfg(not(windows))]
+use crate::module_targets::CodeRegion;
 
 type CurrentAppIdFn = unsafe extern "C" fn(*mut c_void) -> u32;
 
@@ -15,6 +17,7 @@ struct CurrentAppResolver {
 
 static RESOLVER: OnceLock<CurrentAppResolver> = OnceLock::new();
 
+#[cfg(not(windows))]
 pub(crate) fn resolve(code: &CodeRegion) {
     let slots = crate::vtable_scan::slots_of("IClientUserStats", "IndicateAchievementProgress");
     if slots.len() != 1 {
@@ -88,6 +91,7 @@ unsafe { (resolver.get_current_app_id)(engine) } & 0x00ff_ffff;
 }
 
 #[cfg(target_arch = "aarch64")]
+#[cfg(not(windows))]
 fn resolve_site(
     code: &CodeRegion,
     offset: usize,
@@ -101,6 +105,7 @@ fn resolve_site(
 }
 
 #[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(windows))]
 fn resolve_site(
     code: &CodeRegion,
     offset: usize,

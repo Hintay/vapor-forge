@@ -17,7 +17,7 @@ use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_steam_native_abi::steamui::CSteamApp;
 
 use crate::hook_report::{log_drift_summary, log_hook_details, store_results, HookResult};
-use crate::pattern_resolver::CodeRegion;
+use crate::module_targets::CodeRegion;
 use vapor_forge_hook_engine::original::detour_or_return;
 use vapor_forge_hook_engine::plan::{validate_hook_target, AddressRange, HookTargetInput};
 
@@ -242,36 +242,30 @@ pub fn install(
     steamui_code: &CodeRegion,
     registry: &vapor_forge_patterns::registry::PatternRegistry,
 ) -> bool {
-    let names = HOOK_NAMES;
-    let mut addrs = [0usize; 6];
-    let mut all_found = true;
-    for (i, name) in names[..6].iter().enumerate() {
-        // The full name selects the entry's validator when several matches remain.
-        match crate::pattern_resolver::resolve_target(registry, steamui_code, "steamui", name) {
-            Some(a)
-                if crate::pattern_resolver::validate_resolved_pattern(
-                    "steamui",
-                    steamui_code,
-                    name,
-                    a,
-                ) =>
-            {
-                addrs[i] = a;
-            }
-            None => {
-                warn!(name, "steamui: target not found in steamui.so");
-                all_found = false;
-            }
-            Some(_) => {
-                all_found = false;
-            }
-        };
-    }
+    let targets = crate::module_targets::RegistryTargets {
+        module: "steamui",
+        registry,
+        code: steamui_code,
+    };
+    let (addrs, all_found) = hook_addresses(&targets);
     // Resolve RepeatedField<uint32>::Add for BuildComplete protobuf mutation.
     let repeated_field_add = resolve_repeated_field_add(steamui_code, registry);
     install_resolved(steamui_code, addrs, repeated_field_add, all_found, || {
         super::reverse_bridge::install(steamui_code)
     })
+}
+
+/// The addresses of the six library hook targets, 0 where one is missing, and
+/// whether all were found.
+fn hook_addresses(targets: &impl crate::module_targets::ModuleTargets) -> ([usize; 6], bool) {
+    let mut addrs = [0usize; 6];
+    for (addr, name) in addrs.iter_mut().zip(&HOOK_NAMES[..6]) {
+        match targets.address(name) {
+            Some(address) => *addr = address,
+            None => warn!(name, "steamui: target not located"),
+        }
+    }
+    (addrs, addrs.iter().all(|&addr| addr != 0))
 }
 
 /// Install the library hooks at resolved addresses; `REPEATED_FIELD_ADD` and

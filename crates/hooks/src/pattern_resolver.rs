@@ -1,14 +1,13 @@
-#[cfg(not(windows))]
-use tracing::info;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 use vapor_forge_patterns::function_starts::FunctionStarts;
-#[cfg(not(windows))]
 use vapor_forge_patterns::image::Image;
 #[cfg(not(target_arch = "aarch64"))]
 use vapor_forge_patterns::registry::{FollowMode, PatternVariantLookup};
 use vapor_forge_patterns::registry::{PatternArchitecture, PatternLookup, PatternRegistry};
 #[cfg(not(target_arch = "aarch64"))]
 use vapor_forge_patterns::{follow_last_call_before_ret, follow_relative_call, Pattern};
+
+use crate::module_targets::CodeRegion;
 
 #[cfg(not(target_arch = "aarch64"))]
 const MAX_CALLSITE_MATCHES: usize = 256;
@@ -18,11 +17,6 @@ pub(crate) const PLATFORM: PatternArchitecture = match PatternArchitecture::curr
     Some(platform) => platform,
     None => panic!("no Steam client patterns for this target"),
 };
-
-pub(crate) struct CodeRegion {
-    pub(crate) base: usize,
-    pub(crate) bytes: &'static [u8],
-}
 
 /// Reader for relocated GOT entries of `module`, whose code is `code`: given
 /// an entry's offset from `code.base`, the offset of the global it points to.
@@ -173,13 +167,6 @@ pub(crate) fn function_starts_of(code: &CodeRegion) -> FunctionStarts<'static> {
     })
 }
 
-/// Windows targets are located from `.pdata` by `win_targets`, not through
-/// pattern files, so no table is read here.
-#[cfg(windows)]
-pub(crate) fn function_starts_of(_code: &CodeRegion) -> FunctionStarts<'static> {
-    FunctionStarts::default()
-}
-
 /// The module whose code is `code`, as the loader mapped it, and the slide
 /// from its image addresses to the running process's.
 #[cfg(target_os = "linux")]
@@ -292,12 +279,10 @@ fn mapped_image(code: &CodeRegion) -> Result<(Image<'static>, u64), String> {
 }
 
 /// Addresses a table's recipes locate in a module.
-#[cfg(not(windows))]
 type Located = Vec<(String, Result<usize, String>)>;
 
 /// What a table locates depends on the table and on the hotfix patterns its
 /// recipes read.
-#[cfg(not(windows))]
 struct LocatedKey {
     base: usize,
     table: vapor_forge_patterns::recipe::Table,
@@ -308,7 +293,6 @@ struct LocatedKey {
 /// What each evaluated table located, by code region. A hotfix candidate is
 /// evaluated against the live module before it becomes active, so the
 /// active table usually finds its result here.
-#[cfg(not(windows))]
 static LOCATED: std::sync::Mutex<Vec<(LocatedKey, Located)>> = std::sync::Mutex::new(Vec::new());
 
 /// The address of target `name` of `module`, as the registry's table
@@ -342,7 +326,6 @@ pub(crate) fn resolve_target(
 /// `module`, checked by its semantic validator. Every recipe of the module
 /// is evaluated on first use, over the module as mapped; the image and its
 /// indexes are freed before this returns.
-#[cfg(not(windows))]
 pub(crate) fn located_target(
     registry: &PatternRegistry,
     module: &str,
@@ -377,21 +360,9 @@ pub(crate) fn located_target(
     }
 }
 
-/// Windows targets are located by `win_targets`.
-#[cfg(windows)]
-pub(crate) fn located_target(
-    _registry: &PatternRegistry,
-    _module: &str,
-    _code: &CodeRegion,
-    _name: &str,
-) -> Result<usize, String> {
-    Err("Windows targets are located by win_targets".to_owned())
-}
-
 /// Evaluate every recipe of `module` in `table` against its mapping. A
 /// recipe reading a pattern-located target reads the address the target's
 /// patterns resolve to.
-#[cfg(not(windows))]
 fn locate_module(
     registry: &PatternRegistry,
     table: &vapor_forge_patterns::recipe::Table,

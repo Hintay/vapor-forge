@@ -7,15 +7,16 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use tracing::{debug, error, info, warn};
 use vapor_forge_config::AppId;
 use vapor_forge_features::package::ReloadDiff;
-use vapor_forge_patterns::registry::PatternRegistry;
 use vapor_forge_steam_native_abi::{
     package_info, CUtlMemoryGrowFn, GetPackageInfoArchFn, MarkLicenseAsChangedFn,
     RemoveSiteLicensesFn,
 };
 use vapor_forge_steam_protocol::LicensedPackage;
 
-use crate::pattern_resolver::CodeRegion;
+#[cfg(not(windows))]
+use crate::module_targets::{CodeRegion, ModuleTargets};
 use vapor_forge_patterns::appinfo_cache::{AppInfoLookup, TreeLayout};
+#[cfg(not(windows))]
 use vapor_forge_patterns::engine_work_item_site::EngineWorkItemSite;
 
 // ---------------------------------------------------------------------------
@@ -31,6 +32,7 @@ const GROW_BATCH: i32 = 16;
 /// PackageInfo::status value for Available.
 const PKG_STATUS_AVAILABLE: u32 = 0;
 
+#[cfg(not(windows))]
 const MAX_MAPS_ENTRIES: usize = 4096;
 
 #[cfg(unix)]
@@ -45,6 +47,7 @@ static mut FN_REMOVE_SITE_LICENSES: Option<RemoveSiteLicensesFn> = None;
 static mut FN_GROW: Option<CUtlMemoryGrowFn> = None;
 static mut FN_GET_PKG_INFO: Option<GetPackageInfoArchFn> = None;
 
+#[cfg(not(windows))]
 static ENGINE_WORK_ITEM_SITE: OnceLock<EngineWorkItemSite> = OnceLock::new();
 
 /// Captured IClientUser `this` pointer from CheckAppOwnership.
@@ -500,8 +503,9 @@ impl AppInfoCache {
 /// # Safety
 /// The registry must have been validated against `code` from the live
 /// steamclient executable mapping.
-pub unsafe fn resolve_functions(code: &CodeRegion, registry: &PatternRegistry) {
-    if let Some(addr) = resolve_raw_address(registry, code, "CUser::MarkLicenseAsChanged") {
+#[cfg(not(windows))]
+pub unsafe fn resolve_functions(targets: &impl ModuleTargets) {
+    if let Some(addr) = targets.address("CUser::MarkLicenseAsChanged") {
         // SAFETY: the registry entry identifies this concrete Steam function ABI.
         unsafe {
             std::ptr::addr_of_mut!(FN_MARK_LICENSE)
@@ -510,7 +514,7 @@ pub unsafe fn resolve_functions(code: &CodeRegion, registry: &PatternRegistry) {
                 )));
         }
     }
-    if let Some(addr) = resolve_raw_address(registry, code, "CUser::RemoveSiteLicenses") {
+    if let Some(addr) = targets.address("CUser::RemoveSiteLicenses") {
         // SAFETY: the registry entry identifies this concrete Steam function ABI.
         unsafe {
             std::ptr::addr_of_mut!(FN_REMOVE_SITE_LICENSES)
@@ -520,14 +524,14 @@ pub unsafe fn resolve_functions(code: &CodeRegion, registry: &PatternRegistry) {
         }
     }
     // The copy the package parser calls; the template has many instances.
-    if let Some(addr) = resolve_raw_address(registry, code, "CUtlMemory::Grow") {
+    if let Some(addr) = targets.address("CUtlMemory::Grow") {
         // SAFETY: the registry entry identifies this concrete Steam function ABI.
         unsafe {
             std::ptr::addr_of_mut!(FN_GROW)
                 .write(Some(std::mem::transmute::<usize, CUtlMemoryGrowFn>(addr)));
         }
     }
-    if let Some(addr) = resolve_raw_address(registry, code, "CPackageInfo::GetPackageInfo") {
+    if let Some(addr) = targets.address("CPackageInfo::GetPackageInfo") {
         // SAFETY: the registry entry identifies this architecture-specific ABI.
         unsafe {
             std::ptr::addr_of_mut!(FN_GET_PKG_INFO)
@@ -536,9 +540,9 @@ pub unsafe fn resolve_functions(code: &CodeRegion, registry: &PatternRegistry) {
                 )));
         }
     }
-    resolve_engine_work_item_site(code);
+    resolve_engine_work_item_site(targets.code());
     #[cfg(not(windows))]
-    resolve_appinfo_lookup(code);
+    resolve_appinfo_lookup(targets.code());
 }
 
 /// `CUtlVector<uint32>::GrowVector`, which Windows builds provide instead of a
@@ -692,6 +696,7 @@ fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
         .map_err(str::to_owned)
 }
 
+#[cfg(not(windows))]
 fn resolve_engine_work_item_site(code: &CodeRegion) {
     #[cfg(target_arch = "aarch64")]
     let discovered = vapor_forge_patterns::engine_work_item_site::arm64::discover(
@@ -748,12 +753,6 @@ fn resolve_engine_work_item_site(code: &CodeRegion) {
         "package: engine work-item queue discovered"
     );
     let _ = ENGINE_WORK_ITEM_SITE.set(discovered.site);
-}
-
-fn resolve_raw_address(registry: &PatternRegistry, code: &CodeRegion, name: &str) -> Option<usize> {
-    let address = crate::pattern_resolver::resolve_target(registry, code, "steamclient", name)?;
-    crate::pattern_resolver::validate_resolved_pattern("steamclient", code, name, address)
-        .then_some(address)
 }
 
 /// Get the resolved GetPackageInfo function address (for hooking).

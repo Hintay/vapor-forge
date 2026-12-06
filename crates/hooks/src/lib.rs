@@ -35,10 +35,12 @@ pub(crate) mod hook_report;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod ipc_server;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) mod module_targets;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod netpacket;
 #[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 pub(crate) mod packet_capture;
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod pattern_resolver;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod platform;

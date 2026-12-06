@@ -8,6 +8,7 @@ use vapor_forge_patterns::msvc_vtable::PeImage;
 use vapor_forge_patterns::win_targets::{Analysis, SteamUiTargets};
 
 use super::{CodeRegion, RepeatedFieldAddFn, RepeatedFieldReserveFn};
+use crate::module_targets::{ModuleTargets, PeTargets};
 
 /// Locate and install the SteamUI.dll hooks. `Err` carries the reason no hook
 /// could be attempted.
@@ -39,17 +40,14 @@ pub(crate) fn install() -> Result<bool, &'static str> {
         analysis.resolve_steamui(&registry)
     };
     report_targets(&targets);
+    let module = PeTargets {
+        base,
+        code,
+        functions: &targets.functions,
+    };
 
-    let absolute = |rva: &Result<u32, String>| rva.as_ref().map_or(0, |rva| base + *rva as usize);
-    let hook_addrs = [
-        absolute(&targets.run_frame),
-        absolute(&targets.fill_in_app_overview),
-        absolute(&targets.build_complete),
-        absolute(&targets.get_app_by_id),
-        absolute(&targets.mark_app_change),
-        absolute(&targets.is_visible_in_games_list),
-    ];
-    let all_found = hook_addrs.iter().all(|&addr| addr != 0) && targets.repeated_field.is_ok();
+    let (hook_addrs, all_found) = super::hook_addresses(&module);
+    let all_found = all_found && targets.repeated_field.is_ok();
     let repeated_field_add = targets.repeated_field.as_ref().ok().map(|field| {
         let add = base + field.add as usize;
         let reserve = base + field.reserve as usize;
@@ -92,11 +90,11 @@ pub(crate) fn install() -> Result<bool, &'static str> {
         (lifecycle, allocator)
     });
     Ok(super::install_resolved(
-        &code,
+        module.code(),
         hook_addrs,
         repeated_field_add,
         all_found,
-        || crate::ui::reverse_bridge::install_windows(&code, window),
+        || crate::ui::reverse_bridge::install_windows(module.code(), window),
     ))
 }
 
@@ -109,18 +107,9 @@ fn report_targets(targets: &SteamUiTargets) {
         ),
         Err(error) => warn!(target = name, %error, "steamui: not located"),
     };
-    report("CSteamUIAppController::RunFrame", &targets.run_frame);
-    report(
-        "CSteamUIAppController::FillInAppOverview",
-        &targets.fill_in_app_overview,
-    );
-    report("BuildCompleteAppOverviewChange", &targets.build_complete);
-    report("CSteamUIAppController::GetAppByID", &targets.get_app_by_id);
-    report("CUpdateManager::MarkAppChange", &targets.mark_app_change);
-    report(
-        "CSteamApp::IsVisibleInGamesList",
-        &targets.is_visible_in_games_list,
-    );
+    for (name, value) in targets.functions.iter() {
+        report(name, value);
+    }
     match &targets.repeated_field {
         Ok(field) => info!(
             add = format_args!("0x{:x}", field.add),
