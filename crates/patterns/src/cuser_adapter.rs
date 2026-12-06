@@ -17,66 +17,6 @@ fn bounded(code: &[u8], offset: usize, len: usize) -> Option<&[u8]> {
     code.get(offset..end)
 }
 
-fn is_immediate(kind: OpKind) -> bool {
-    matches!(
-        kind,
-        OpKind::Immediate8
-            | OpKind::Immediate8to32
-            | OpKind::Immediate8to64
-            | OpKind::Immediate32
-            | OpKind::Immediate32to64
-    )
-}
-
-/// A secondary-base thunk rewrites the object pointer before jumping: `sub rdi`
-/// on x86_64, `sub dword [esp+4]` on x86.
-fn adjusts_this(instruction: &Instruction) -> bool {
-    match instruction.mnemonic() {
-        Mnemonic::Sub | Mnemonic::Add => {
-            let object_pointer = match instruction.op0_kind() {
-                OpKind::Register => instruction.op0_register() == Register::RDI,
-                OpKind::Memory => {
-                    instruction.memory_base() == Register::ESP
-                        && instruction.memory_displacement64() == 4
-                }
-                _ => false,
-            };
-            object_pointer && is_immediate(instruction.op1_kind())
-        }
-        Mnemonic::Lea => {
-            instruction.op0_register() == Register::RDI
-                && instruction.memory_base() == Register::RDI
-        }
-        _ => false,
-    }
-}
-
-/// Offset of the implementation behind a `this`-adjusting adapter thunk at
-/// `offset`, or `None` when the bytes there are not such a thunk.
-pub fn adapter_thunk_target(
-    code: &[u8],
-    text_vaddr: u64,
-    offset: usize,
-    bitness: u32,
-) -> Option<usize> {
-    let bytes = bounded(code, offset, THUNK_SCAN)?;
-    let ip = text_vaddr.checked_add(offset as u64)?;
-    let mut decoder = Decoder::with_ip(bitness, bytes, ip, DecoderOptions::NONE);
-    let adjust = decoder.decode();
-    if adjust.is_invalid() || !adjusts_this(&adjust) {
-        return None;
-    }
-    let jump = decoder.decode();
-    if jump.is_invalid()
-        || jump.mnemonic() != Mnemonic::Jmp
-        || jump.flow_control() != FlowControl::UnconditionalBranch
-    {
-        return None;
-    }
-    let target = usize::try_from(jump.near_branch_target().checked_sub(text_vaddr)?).ok()?;
-    (target < code.len()).then_some(target)
-}
-
 /// `CUser::RequiresLegacyCDKey(AppId_t, bool *pbHasKey)` clears `*pbHasKey`
 /// through a register before its first early return. That byte store is the
 /// evidence that the out-parameter contract assumed by the hook still holds.
@@ -111,19 +51,6 @@ pub fn validate_requires_legacy_cdkey(code: &[u8], offset: usize, bitness: u32) 
         }
     }
     false
-}
-
-/// Resolve the `CUser::RequiresLegacyCDKey` implementation behind the
-/// IClientUser vtable entry at `offset`. The entry is either an adapter thunk
-/// or the implementation itself; the result is validated either way.
-pub fn resolve_requires_legacy_cdkey_implementation(
-    code: &[u8],
-    text_vaddr: u64,
-    offset: usize,
-    bitness: u32,
-) -> Option<usize> {
-    let target = adapter_thunk_target(code, text_vaddr, offset, bitness).unwrap_or(offset);
-    validate_requires_legacy_cdkey(code, target, bitness).then_some(target)
 }
 
 /// `CUser::GetSteamID` returns the account's CSteamID member and nothing else:
@@ -264,19 +191,6 @@ fn copies_steam_id32(loads: &[(Register, u32)], stores: &[(Register, u32)]) -> b
         && store_base_a != load_base_a
         && (*out_a).min(*out_b) == 0
         && (*out_a).max(*out_b) == 4
-}
-
-/// Resolve the `CUser::GetSteamID` implementation behind the IClientUser
-/// vtable entry at `offset`. Current builds read the member straight through
-/// the adjusted `this`, so the entry is usually the implementation itself.
-pub fn resolve_get_steam_id_implementation(
-    code: &[u8],
-    text_vaddr: u64,
-    offset: usize,
-    bitness: u32,
-) -> Option<usize> {
-    let target = adapter_thunk_target(code, text_vaddr, offset, bitness).unwrap_or(offset);
-    validate_get_steam_id(code, target, bitness).then_some(target)
 }
 
 fn has_seq(bytes: &[u8], needle: &[u8]) -> bool {
@@ -626,13 +540,6 @@ pub mod arm64 {
         }
     }
 
-    /// The implementation an IClientUser entry runs: the target of a
-    /// `this`-adjusting thunk, or the entry itself where GCC emits the body
-    /// there (adjusting `this` inside it, or not at all).
-    fn implementation(code: &[u8], entry: usize) -> usize {
-        adapter_thunk_target(code, entry).unwrap_or(entry)
-    }
-
     /// Offset of the implementation behind a `this`-adjusting adapter thunk at
     /// `offset`, or `None` when the code there is not such a thunk.
     pub fn adapter_thunk_target(code: &[u8], offset: usize) -> Option<usize> {
@@ -703,23 +610,6 @@ pub mod arm64 {
         load && matches!(decode_at(code, ret), Some(Insn::Ret))
     }
 
-    /// Resolve the `CUser::RequiresLegacyCDKey` implementation behind the
-    /// IClientUser vtable entry at `offset`.
-    pub fn resolve_requires_legacy_cdkey_implementation(
-        code: &[u8],
-        offset: usize,
-    ) -> Option<usize> {
-        let target = implementation(code, offset);
-        validate_requires_legacy_cdkey(code, target).then_some(target)
-    }
-
-    /// Resolve the `CUser::GetSteamID` implementation behind the IClientUser
-    /// vtable entry at `offset`.
-    pub fn resolve_get_steam_id_implementation(code: &[u8], offset: usize) -> Option<usize> {
-        let target = implementation(code, offset);
-        validate_get_steam_id(code, target).then_some(target)
-    }
-
     /// Entry argument `argument` copied into a callee-saved register.
     fn retains(steps: &[crate::arm64::Step], argument: u8) -> bool {
         steps.iter().filter(|step| step.reachable).any(|step| {
@@ -728,26 +618,9 @@ pub mod arm64 {
         })
     }
 
-    fn calls(steps: &[crate::arm64::Step]) -> impl Iterator<Item = (&crate::arm64::Step, usize)> {
-        steps
-            .iter()
-            .filter(|step| step.reachable)
-            .filter_map(|step| match step.insn {
-                Insn::Bl { target } => usize::try_from(target).ok().map(|target| (step, target)),
-                _ => None,
-            })
-    }
-
     /// `CUser::GetAppOwnershipTicketExtendedData(this, app, ticket, size,
-    /// app_offset, steam_id_offset, signature_offset, signature_size)` behind
-    /// the adapter thunk at `entry`: it keeps the buffer, its size and all
-    /// four out-parameters.
-    pub fn resolve_ticket_ext_data(code: &[u8], entry: usize) -> Option<usize> {
-        let target = implementation(code, entry);
-        validate_ticket_ext_data(code, target).then_some(target)
-    }
-
-    /// See [`resolve_ticket_ext_data`].
+    /// app_offset, steam_id_offset, signature_offset, signature_size)` keeps
+    /// the buffer, its size and all four out-parameters.
     pub fn validate_ticket_ext_data(code: &[u8], offset: usize) -> bool {
         let steps = trace(code, offset, 0x100);
         (2..=7).all(|argument| retains(&steps, argument))
@@ -807,66 +680,6 @@ pub mod arm64 {
         null_check && (1..=3).all(|argument| retains(&steps, argument))
     }
 
-    /// `CUser::BUpdateAppOwnershipTicket(this, app, only_if_stale)` behind the
-    /// adapter thunk at `entry`: it tests the stale flag and asks
-    /// `CUser::CheckAppOwnership` (at `check_ownership`) about the app, on
-    /// macOS through a helper.
-    pub fn resolve_update_ticket(
-        code: &[u8],
-        entry: usize,
-        check_ownership: usize,
-    ) -> Option<usize> {
-        let target = implementation(code, entry);
-        let steps = trace(code, target, 0x200);
-        let tests_flag = tests_stale_flag(&steps);
-        // Asks CheckAppOwnership directly or through a helper it passes
-        // `(this, app)` to.
-        let checks_ownership = calls(&steps).any(|(step, callee)| {
-            callee == check_ownership
-                || (step.origin(0) == Some(Origin::Argument(0))
-                    && step.origin(1) == Some(Origin::Argument(1))
-                    && calls(&trace(code, callee, 0x200))
-                        .any(|(_, inner)| inner == check_ownership))
-        });
-        (retains(&steps, 1) && tests_flag && checks_ownership).then_some(target)
-    }
-
-    /// `CUser::GetEncryptedAppTicket(this, ticket, max, used)` behind the
-    /// adapter thunk at `entry`: it rejects a null `used` pointer first and
-    /// keeps all three arguments.
-    pub fn resolve_get_encrypted_ticket(code: &[u8], entry: usize) -> Option<usize> {
-        let target = implementation(code, entry);
-        validate_get_encrypted_ticket(code, target).then_some(target)
-    }
-
-    /// `CUser::IsUserSubscribedAppInTicket(this, steam_id, app)` behind the
-    /// adapter thunk at `entry` builds the caller's game ID on the stack and
-    /// forwards to `(this, steam_id, &game_id, app)`; that callee is the hook
-    /// target, as on x86_64.
-    pub fn resolve_is_subscribed(code: &[u8], entry: usize) -> Option<usize> {
-        let wrapper = implementation(code, entry);
-        let steps = trace(code, wrapper, 0x100);
-        let mut targets = calls(&steps)
-            .filter(|(step, _)| {
-                // `this`, or (GCC, wrapper body in the adapter) `this`
-                // adjusted to the CUser.
-                matches!(
-                    step.origin(0),
-                    Some(Origin::Argument(0) | Origin::ArgumentPlus(0, _))
-                ) && step.origin(1) == Some(Origin::Argument(1))
-                    && step.origin(3) == Some(Origin::Argument(2))
-                    && matches!(step.origin(2), Some(Origin::Stack(_)))
-            })
-            .map(|(_, target)| target)
-            .collect::<Vec<_>>();
-        targets.sort_unstable();
-        targets.dedup();
-        match targets.as_slice() {
-            [target] if *target < code.len() => Some(*target),
-            _ => None,
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -875,88 +688,46 @@ pub mod arm64 {
             words.iter().flat_map(|word| word.to_le_bytes()).collect()
         }
 
-        // mov x8, #-0x1fb0; add x0, x0, x8; b +0x10
-        const THUNK: [u32; 3] = [0x9283_F5E8, 0x8B08_0000, 0x1400_0004];
-
         #[test]
-        fn follows_the_secondary_base_thunk() {
-            let mut words = THUNK.to_vec();
-            words.extend([0xD503_201F; 3]); // nop
-            words.extend([0x3900_005F, 0xD65F_03C0]); // strb wzr, [x2]; ret
-            let code = code(&words);
-            assert_eq!(adapter_thunk_target(&code, 0), Some(0x18));
-            assert_eq!(
-                resolve_requires_legacy_cdkey_implementation(&code, 0),
-                Some(0x18)
-            );
-        }
-
-        #[test]
-        fn follows_gcc_subtracting_thunks() {
-            let mut words = vec![
-                0xD283_F30D, // mov x13, #0x1f98
-                0xCB0D_0000, // sub x0, x0, x13
-                0x1400_0004, // b +0x10
-            ];
-            words.extend([0xD503_201F; 3]); // nop
-            words.extend([0x3900_005F, 0xD65F_03C0]); // strb wzr, [x2]; ret
-            assert_eq!(adapter_thunk_target(&code(&words), 0), Some(0x18));
-        }
-
-        #[test]
-        fn takes_gcc_adapter_bodies_as_the_implementation() {
+        fn accepts_gcc_adapter_bodies() {
             // strb wzr, [x2]; ret
             let cdkey = code(&[0x3900_005F, 0xD65F_03C0]);
-            assert_eq!(
-                resolve_requires_legacy_cdkey_implementation(&cdkey, 0),
-                Some(0)
-            );
+            assert!(validate_requires_legacy_cdkey(&cdkey, 0));
             // mov x1, #-0x1d48; add x0, x0, x1; ldur x0, [x0, #-0xe]; ret
             let steam_id = code(&[0x9283_A8E1, 0x8B01_0000, 0xF85F_2000, 0xD65F_03C0]);
-            assert_eq!(resolve_get_steam_id_implementation(&steam_id, 0), Some(0));
+            assert!(validate_get_steam_id(&steam_id, 0));
         }
 
         #[test]
         fn rejects_a_cdkey_body_without_the_flag_clear() {
-            let mut words = THUNK.to_vec();
-            words.extend([0xD503_201F; 3]);
-            words.extend([0x3900_003F, 0xD65F_03C0]); // strb wzr, [x1]; ret
-            assert_eq!(
-                resolve_requires_legacy_cdkey_implementation(&code(&words), 0),
-                None
-            );
+            // strb wzr, [x1]; ret
+            assert!(!validate_requires_legacy_cdkey(
+                &code(&[0x3900_003F, 0xD65F_03C0]),
+                0
+            ));
         }
 
         #[test]
         fn accepts_both_steam_id_member_reads() {
             // mov x8, #-0x1d6e; ldr x0, [x0, x8]; ret
             let folded = code(&[0x9283_ADA8, 0xF868_6800, 0xD65F_03C0]);
-            assert_eq!(resolve_get_steam_id_implementation(&folded, 0), Some(0));
+            assert!(validate_get_steam_id(&folded, 0));
             // ldr x0, [x0, #0x10]; ret
             let direct = code(&[0xF940_0800, 0xD65F_03C0]);
-            assert_eq!(resolve_get_steam_id_implementation(&direct, 0), Some(0));
+            assert!(validate_get_steam_id(&direct, 0));
             // ldr x0, [x0, #0x10]; add x0, x0, #1; ret
             let extra = code(&[0xF940_0800, 0x9100_0400, 0xD65F_03C0]);
-            assert_eq!(resolve_get_steam_id_implementation(&extra, 0), None);
+            assert!(!validate_get_steam_id(&extra, 0));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        resolve_get_steam_id_implementation, resolve_requires_legacy_cdkey_implementation,
-    };
+    use super::{validate_get_steam_id, validate_requires_legacy_cdkey};
     use iced_x86::code_asm::*;
-    use iced_x86::BlockEncoderOptions;
 
     const TEXT_VADDR: u64 = 0x10_0000;
-    const IMPL_OFFSET: usize = 0x40;
-
-    // sub rdi, 0x1fd0
-    const ADJUST_THIS_X64: &[u8] = &[0x48, 0x81, 0xef, 0xd0, 0x1f, 0x00, 0x00];
-    // sub dword [esp + 4], 0x18d4
-    const ADJUST_THIS_X86: &[u8] = &[0x81, 0x6c, 0x24, 0x04, 0xd4, 0x18, 0x00, 0x00];
 
     const IMPLEMENTATION_X64: &[u8] = &[
         0x41, 0x55, // push r13
@@ -982,59 +753,16 @@ mod tests {
         0xc3, // ret
     ];
 
-    fn thunk_image(prefix: &[u8], implementation: &[u8]) -> Vec<u8> {
-        let mut bytes = vec![0xcc; IMPL_OFFSET + implementation.len()];
-        bytes[..prefix.len()].copy_from_slice(prefix);
-        let opcode = prefix.len();
-        bytes[opcode] = 0xe9;
-        let displacement = IMPL_OFFSET as i32 - (opcode as i32 + 5);
-        bytes[opcode + 1..opcode + 5].copy_from_slice(&displacement.to_le_bytes());
-        bytes[IMPL_OFFSET..].copy_from_slice(implementation);
-        bytes
-    }
-
     #[test]
-    fn resolves_x64_implementation_behind_thunk() {
-        let code = thunk_image(ADJUST_THIS_X64, IMPLEMENTATION_X64);
-        assert_eq!(
-            resolve_requires_legacy_cdkey_implementation(&code, TEXT_VADDR, 0, 64),
-            Some(IMPL_OFFSET)
-        );
-    }
-
-    #[test]
-    fn resolves_x86_implementation_behind_thunk() {
-        let code = thunk_image(ADJUST_THIS_X86, IMPLEMENTATION_X86);
-        assert_eq!(
-            resolve_requires_legacy_cdkey_implementation(&code, TEXT_VADDR, 0, 32),
-            Some(IMPL_OFFSET)
-        );
-    }
-
-    #[test]
-    fn accepts_direct_implementation_entry() {
-        assert_eq!(
-            resolve_requires_legacy_cdkey_implementation(IMPLEMENTATION_X64, TEXT_VADDR, 0, 64),
-            Some(0)
-        );
-        assert_eq!(
-            resolve_requires_legacy_cdkey_implementation(IMPLEMENTATION_X86, TEXT_VADDR, 0, 32),
-            Some(0)
-        );
+    fn accepts_the_flag_clearing_implementation() {
+        assert!(validate_requires_legacy_cdkey(IMPLEMENTATION_X64, 0, 64));
+        assert!(validate_requires_legacy_cdkey(IMPLEMENTATION_X86, 0, 32));
     }
 
     #[test]
     fn rejects_implementation_without_flag_reset() {
-        let code = thunk_image(ADJUST_THIS_X64, UNRELATED_X64);
-        assert_eq!(
-            resolve_requires_legacy_cdkey_implementation(&code, TEXT_VADDR, 0, 64),
-            None
-        );
-        let code = thunk_image(ADJUST_THIS_X86, UNRELATED_X86);
-        assert_eq!(
-            resolve_requires_legacy_cdkey_implementation(&code, TEXT_VADDR, 0, 32),
-            None
-        );
+        assert!(!validate_requires_legacy_cdkey(UNRELATED_X64, 0, 64));
+        assert!(!validate_requires_legacy_cdkey(UNRELATED_X86, 0, 32));
     }
 
     fn assemble(
@@ -1077,16 +805,11 @@ mod tests {
     #[test]
     fn get_steam_id_accepts_direct_member_read() {
         assert_eq!(
-            resolve_get_steam_id_implementation(&steam_id_member_read64(), TEXT_VADDR, 0, 64),
+            validate_get_steam_id(&steam_id_member_read64(), 0, 64).then_some(0),
             Some(0)
         );
         assert_eq!(
-            resolve_get_steam_id_implementation(
-                &steam_id_sret_copy32(4, -0x174e),
-                TEXT_VADDR,
-                0,
-                32
-            ),
+            validate_get_steam_id(&steam_id_sret_copy32(4, -0x174e), 0, 32).then_some(0),
             Some(0)
         );
     }
@@ -1109,38 +832,10 @@ mod tests {
                 a.ret_1(4)
             });
             assert_eq!(
-                resolve_get_steam_id_implementation(&code, TEXT_VADDR, 0, 32),
+                validate_get_steam_id(&code, 0, 32).then_some(0),
                 (!clobber && !stack_write).then_some(0)
             );
         }
-    }
-
-    #[test]
-    fn get_steam_id_follows_this_adjusting_thunk() {
-        let implementation;
-        let code = {
-            let mut assembler = CodeAssembler::new(64).unwrap();
-            let mut target = assembler.create_label();
-            assembler.sub(rdi, 0x1fd0).unwrap();
-            assembler.jmp(target).unwrap();
-            assembler.int3().unwrap();
-            assembler.set_label(&mut target).unwrap();
-            assembler.mov(rax, qword_ptr(rdi + 0x27a)).unwrap();
-            assembler.ret().unwrap();
-            let result = assembler
-                .assemble_options(
-                    TEXT_VADDR,
-                    BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
-                )
-                .unwrap();
-            implementation = (result.label_ip(&target).unwrap() - TEXT_VADDR) as usize;
-            result.inner.code_buffer
-        };
-        assert_ne!(implementation, 0);
-        assert_eq!(
-            resolve_get_steam_id_implementation(&code, TEXT_VADDR, 0, 64),
-            Some(implementation)
-        );
     }
 
     #[test]
@@ -1155,41 +850,21 @@ mod tests {
             a.ret()
         });
         assert_eq!(
-            resolve_get_steam_id_implementation(&narrow_read, TEXT_VADDR, 0, 64),
+            validate_get_steam_id(&narrow_read, 0, 64).then_some(0),
             None
         );
         assert_eq!(
-            resolve_get_steam_id_implementation(&side_effect, TEXT_VADDR, 0, 64),
+            validate_get_steam_id(&side_effect, 0, 64).then_some(0),
             None
         );
         // Plain `ret` would leave the hidden result pointer on the stack.
         assert_eq!(
-            resolve_get_steam_id_implementation(
-                &steam_id_sret_copy32(0, -0x174e),
-                TEXT_VADDR,
-                0,
-                32
-            ),
+            validate_get_steam_id(&steam_id_sret_copy32(0, -0x174e), 0, 32).then_some(0),
             None
         );
         // The two halves must come from adjacent dwords.
         assert_eq!(
-            resolve_get_steam_id_implementation(
-                &steam_id_sret_copy32(4, -0x1740),
-                TEXT_VADDR,
-                0,
-                32
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn rejects_thunk_leaving_the_code_region() {
-        let mut code = thunk_image(ADJUST_THIS_X64, IMPLEMENTATION_X64);
-        code.truncate(IMPL_OFFSET);
-        assert_eq!(
-            resolve_requires_legacy_cdkey_implementation(&code, TEXT_VADDR, 0, 64),
+            validate_get_steam_id(&steam_id_sret_copy32(4, -0x1740), 0, 32).then_some(0),
             None
         );
     }
