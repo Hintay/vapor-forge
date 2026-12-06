@@ -55,12 +55,15 @@ pub fn get_injected_dlc_at(
     })
 }
 
+// A DLC is controlled when its parent is listed with it, or when both are
+// controlled apps on their own, as Lua `addappid` registers DLC.
 fn is_controlled_dlc(config: &RuntimeConfig, app_id: AppId, dlc_id: AppId) -> bool {
     config
         .apps
         .inject()
         .iter()
         .any(|a| a.id == app_id && a.dlc.contains(&dlc_id))
+        || (config.is_controlled_app(app_id) && config.is_controlled_app(dlc_id))
 }
 
 fn controlled_dlcs_for(config: &RuntimeConfig, app_id: AppId) -> Vec<AppId> {
@@ -119,6 +122,50 @@ mod tests {
             &config,
             AppId(480),
             AppId(999999),
+            false
+        ));
+    }
+
+    fn config_with_separate_apps(ids: &[u32]) -> RuntimeConfig {
+        RuntimeConfig {
+            apps: vapor_forge_config::AppsSection::with_inject(
+                ids.iter()
+                    .map(|&id| InjectApp {
+                        id: AppId(id),
+                        dlc: Vec::new(),
+                        ticket: Default::default(),
+                        purchase_time: 0,
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dlc_registered_as_separate_app_is_controlled() {
+        let config = config_with_separate_apps(&[2101960, 4768180]);
+        assert!(on_is_dlc_installed(
+            &config,
+            AppId(2101960),
+            AppId(4768180),
+            false
+        ));
+        assert!(on_is_dlc_enabled(
+            &config,
+            AppId(2101960),
+            AppId(4768180),
+            false
+        ));
+    }
+
+    #[test]
+    fn dlc_needs_a_controlled_parent() {
+        let config = config_with_separate_apps(&[4768180]);
+        assert!(!on_is_dlc_installed(
+            &config,
+            AppId(2101960),
+            AppId(4768180),
             false
         ));
     }
