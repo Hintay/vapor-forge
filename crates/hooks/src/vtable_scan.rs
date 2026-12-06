@@ -269,12 +269,53 @@ pub fn class_method_candidates(class: &str) -> Vec<MethodCandidate> {
         .collect()
 }
 
+/// The function `class` runs for `iface::method`: the method's interface slot
+/// in the class's primary vtables, which start with the interface. IPC calls
+/// from game processes reach this function, not the `<Interface>Map` proxy.
+pub fn implementation_method_address(
+    class: &str,
+    iface: &str,
+    method: &str,
+) -> Result<usize, String> {
+    let slots = slots_of(iface, method);
+    let [slot] = slots[..] else {
+        return Err(format!("{iface}::{method} has {} slots", slots.len()));
+    };
+    let width = interface_slot_count(iface).ok_or_else(|| format!("{iface} width unknown"))?;
+    let mut widths: HashMap<usize, usize> = HashMap::new();
+    for candidate in class_method_candidates(class) {
+        if candidate.offset_to_top == 0 {
+            *widths.entry(candidate.vtable_va).or_default() += 1;
+        }
+    }
+    let mut addresses: Vec<usize> = class_method_candidates(class)
+        .into_iter()
+        .filter(|candidate| {
+            candidate.offset_to_top == 0
+                && candidate.slot == slot
+                && widths
+                    .get(&candidate.vtable_va)
+                    .is_some_and(|&n| n >= width)
+        })
+        .map(|candidate| candidate.func_va)
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    match addresses[..] {
+        [address] => Ok(address),
+        _ => Err(format!(
+            "{class} has {} primary implementations of {iface}::{method}",
+            addresses.len()
+        )),
+    }
+}
+
 /// Proxy vtables are named `<Interface>Map`; `CUserStats` is read by slot.
 #[cfg(not(windows))]
 const SLOT_CLASSES: [&str; 1] = ["CUserStats"];
 /// Classes whose every vtable, secondary ones included, is kept.
 #[cfg(not(windows))]
-const IMPLEMENTING_CLASSES: [&str; 2] = ["CUser", "CSteamEngine"];
+const IMPLEMENTING_CLASSES: [&str; 3] = ["CUser", "CSteamEngine", "CUserAppManager"];
 
 #[cfg(windows)]
 fn do_scan() {}

@@ -129,11 +129,13 @@ locate = { proxy_method = { interface = "IClientConfigStore", method = "GetUint6
 [steamclient."IClientConfigStoreMap::SetUint64"]
 locate = { proxy_method = { interface = "IClientConfigStore", method = "SetUint64", slot = 11 }, reads_args = [1, 2, 3] }
 
-[steamclient."IClientAppManagerMap::IsAppDlcInstalled"]
-locate = { proxy_method = { interface = "IClientAppManager", method = "IsAppDlcInstalled" }, reads_args = [1, 2] }
+# CUserAppManager's DLC checks: IPC calls from game processes reach these, not
+# the IClientAppManagerMap proxy.
+[steamclient."IClientAppManager::IsAppDlcInstalled"]
+locate = { impl = { class = "CUserAppManager", interface = "IClientAppManager", method = "IsAppDlcInstalled" }, reads_args = [1, 2] }
 
-[steamclient."IClientAppManagerMap::BIsDlcEnabled"]
-locate = { proxy_method = { interface = "IClientAppManager", method = "BIsDlcEnabled" }, reads_args = [1, 2, 3] }
+[steamclient."IClientAppManager::BIsDlcEnabled"]
+locate = { impl = { class = "CUserAppManager", interface = "IClientAppManager", method = "BIsDlcEnabled" }, reads_args = [1, 2, 3] }
 
 [steamclient."IClientRemoteStorageMap::IsCloudEnabledForApp"]
 locate = { proxy_method = { interface = "IClientRemoteStorage", method = "IsCloudEnabledForApp" }, reads_args = [1] }

@@ -467,6 +467,34 @@ fn resolve_interface_method<F: vapor_forge_hook_engine::detour::HookFn>(
     resolve_from_address(code, name, address, replacement)
 }
 
+fn resolve_implementation_method<F: vapor_forge_hook_engine::detour::HookFn>(
+    code: &CodeRegion,
+    name: &str,
+    class: &str,
+    interface: &str,
+    method: &str,
+    replacement: F,
+) -> Option<PendingDetour<F>> {
+    let address = match crate::vtable_scan::implementation_method_address(class, interface, method)
+    {
+        Ok(address) => address,
+        Err(error) => {
+            error!(hook = name, class, interface, method, %error, "implementation method lookup failed");
+            return None;
+        }
+    };
+    if address < code.base || address >= code.base.saturating_add(code.bytes.len()) {
+        error!(
+            hook = name,
+            class,
+            address = format_args!("0x{address:x}"),
+            "implementation method is outside steamclient executable code"
+        );
+        return None;
+    }
+    resolve_from_address(code, name, address, replacement)
+}
+
 fn resolve_interface_method_address(
     code: &CodeRegion,
     name: &str,
@@ -799,16 +827,18 @@ fn do_install() {
         "IsCloudEnabledForAccount",
         super::cloud::hk_is_cloud_enabled_for_account as super::cloud::IsCloudEnabledForAccountFn,
     );
-    let mut d_is_app_dlc_installed = resolve_interface_method(
+    let mut d_is_app_dlc_installed = resolve_implementation_method(
         &code,
         super::dlc::IS_APP_DLC_INSTALLED_NAME,
+        "CUserAppManager",
         "IClientAppManager",
         "IsAppDlcInstalled",
         super::dlc::hk_is_app_dlc_installed as super::dlc::IsAppDlcInstalledFn,
     );
-    let mut d_b_is_dlc_enabled = resolve_interface_method(
+    let mut d_b_is_dlc_enabled = resolve_implementation_method(
         &code,
         super::dlc::B_IS_DLC_ENABLED_NAME,
+        "CUserAppManager",
         "IClientAppManager",
         "BIsDlcEnabled",
         super::dlc::hk_b_is_dlc_enabled as super::dlc::BIsDlcEnabledFn,

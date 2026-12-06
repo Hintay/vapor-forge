@@ -70,8 +70,8 @@ pub mod names {
     pub const PROXY_GET_STEAM_ID: &str = "IClientUserMap::GetSteamID";
     pub const CONFIG_STORE_GET_UINT64: &str = "IClientConfigStoreMap::GetUint64";
     pub const CONFIG_STORE_SET_UINT64: &str = "IClientConfigStoreMap::SetUint64";
-    pub const IS_APP_DLC_INSTALLED: &str = "IClientAppManagerMap::IsAppDlcInstalled";
-    pub const B_IS_DLC_ENABLED: &str = "IClientAppManagerMap::BIsDlcEnabled";
+    pub const IS_APP_DLC_INSTALLED: &str = "IClientAppManager::IsAppDlcInstalled";
+    pub const B_IS_DLC_ENABLED: &str = "IClientAppManager::BIsDlcEnabled";
     pub const IS_CLOUD_ENABLED_FOR_APP: &str = "IClientRemoteStorageMap::IsCloudEnabledForApp";
     pub const SET_CLOUD_ENABLED_FOR_APP: &str = "IClientRemoteStorageMap::SetCloudEnabledForApp";
     pub const IS_CLOUD_ENABLED_FOR_ACCOUNT: &str =

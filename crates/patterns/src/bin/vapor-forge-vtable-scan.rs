@@ -355,11 +355,8 @@ fn print_pe(
             )
         }),
     );
-    show(
-        "IsAppDlcInstalled proxy",
-        rva(&targets.is_app_dlc_installed),
-    );
-    show("BIsDlcEnabled proxy", rva(&targets.b_is_dlc_enabled));
+    show("IsAppDlcInstalled", rva(&targets.is_app_dlc_installed));
+    show("BIsDlcEnabled", rva(&targets.b_is_dlc_enabled));
     show(
         "IsCloudEnabledForApp proxy",
         rva(&targets.is_cloud_enabled_for_app),
