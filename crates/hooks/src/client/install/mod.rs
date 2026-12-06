@@ -11,6 +11,7 @@ use vapor_forge_hook_engine::plan::{
 };
 
 mod finalize;
+mod hotfix;
 mod package_info;
 mod runtime;
 mod steamclient;

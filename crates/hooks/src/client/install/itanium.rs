@@ -4,7 +4,7 @@
 
 use std::ptr::addr_of_mut;
 
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 use vapor_forge_hook_engine::detour::PendingDetour;
 #[cfg(not(target_os = "macos"))]
 use vapor_forge_memory::{find_proc_self_maps_targets, ProcMapsEntry};
@@ -31,84 +31,11 @@ fn load_pattern_registry(module: &str, code: &CodeRegion) -> Option<PatternRegis
         );
         return None;
     };
-    let targets_url = config().runtime.targets_url.clone();
-    if !targets_url.is_empty() {
-        validate_hotfix_candidate(&targets_url, target, module, code);
-    }
-
-    let registry = vapor_forge_features::online_patterns::pattern_cache_path(target, module)
-        .filter(|path| path.is_file())
-        .and_then(|path| match PatternRegistry::with_hotfix(&path, target) {
-            Ok(registry) => match validate_live_hotfix(&registry, module, code) {
-                Ok(()) => {
-                    info!(
-                        path = %path.display(),
-                        architecture = target.architecture.as_str(),
-                        binary_family = target.binary_family.as_str(),
-                        "patterns: validated active hotfix"
-                    );
-                    Some(registry)
-                }
-                Err(error) => {
-                    warn!(path = %path.display(), %error, "patterns: active hotfix rejected");
-                    None
-                }
-            },
-            Err(error) => {
-                warn!(path = %path.display(), %error, "patterns: active hotfix rejected");
-                None
-            }
-        })
-        .unwrap_or_else(|| PatternRegistry::embedded_for_target(target));
-
-    Some(registry)
-}
-
-fn validate_hotfix_candidate(
-    targets_url: &str,
-    target: PatternTarget,
-    module: &str,
-    code: &CodeRegion,
-) {
-    let result = vapor_forge_features::online_patterns::validate_and_promote_candidate(
-        targets_url,
+    Some(super::hotfix::active_registry(
+        module,
         target,
-        module,
-        |content| validate_hotfix_candidate_content(content, target, module, code),
-    );
-    let active_path = match result {
-        Ok(vapor_forge_features::online_patterns::PromotionResult::NoCandidate) => return,
-        Ok(vapor_forge_features::online_patterns::PromotionResult::AlreadyActive(path)) => {
-            debug!(path = %path.display(), module, "patterns: candidate is already active");
-            return;
-        }
-        Ok(vapor_forge_features::online_patterns::PromotionResult::Published(path)) => path,
-        Err(error) => {
-            warn!(%error, module, "patterns: candidate promotion rejected");
-            return;
-        }
-    };
-    info!(
-        path = %active_path.display(),
-        architecture = target.architecture.as_str(),
-        binary_family = target.binary_family.as_str(),
-        module,
-        "patterns: candidate validated and published"
-    );
-}
-
-fn validate_hotfix_candidate_content(
-    content: &[u8],
-    target: PatternTarget,
-    module: &str,
-    code: &CodeRegion,
-) -> Result<(), String> {
-    let text =
-        std::str::from_utf8(content).map_err(|error| format!("candidate is not UTF-8: {error}"))?;
-    let registry = PatternRegistry::from_hotfix_text(text, target)
-        .map_err(|error| format!("candidate rejected: {error}"))?;
-    validate_live_hotfix(&registry, module, code)
-        .map_err(|error| format!("semantic validation failed: {error}"))
+        &|registry| validate_live_hotfix(registry, module, code),
+    ))
 }
 
 /// Every target of `module` the registry's hotfix changes must resolve in
@@ -255,7 +182,7 @@ fn set_api_call_result_abi_holds(code: &CodeRegion, addr: usize) -> bool {
         );
         return false;
     }
-    debug!(
+    tracing::debug!(
         hook = NAME,
         addr = format_args!("0x{addr:x}"),
         "hook semantic validation passed"
@@ -961,7 +888,7 @@ fn get_steamclient_code() -> Option<CodeRegion> {
 
     let base = exec_entry.range.base.0;
     let size = exec_entry.range.size;
-    debug!(
+    tracing::debug!(
         base = format_args!("0x{:x}", base),
         size = format_args!("0x{:x}", size),
         "hook-install: steamclient exec mapping"
@@ -1121,8 +1048,10 @@ pattern = "C3 C2 C1 C0"
         };
 
         let error =
-            validate_hotfix_candidate_content(content.as_bytes(), target, "steamclient", &code)
-                .unwrap_err();
+            super::super::hotfix::check_candidate(content.as_bytes(), target, &|registry| {
+                validate_live_hotfix(registry, "steamclient", &code)
+            })
+            .unwrap_err();
 
         assert!(error.contains("semantic validation failed"));
     }
