@@ -7,6 +7,7 @@ use vapor_forge_config::DepotId;
 use vapor_forge_features::depot_key::DEPOT_KEY_SIZE;
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_patterns::depot_key_loader::{KeyBufferCalls, KEY_CAPACITY, SEEK_HEAD};
+use vapor_forge_patterns::names;
 
 use vapor_forge_hook_engine::original::detour_or_return;
 
@@ -59,7 +60,7 @@ pub(crate) unsafe extern "C" fn hk_build_depot_dependency(
     p_build_id: *mut u32,
     pb_beta_fallback: *mut bool,
 ) -> bool {
-    let original = detour_or_return!("BuildDepotDependency", BUILD_DEPOT_DETOUR, false);
+    let original = detour_or_return!(names::BUILD_DEPOT_DEPENDENCY, BUILD_DEPOT_DETOUR, false);
     let result = // SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract.
 unsafe { original(
         this,
@@ -191,7 +192,7 @@ pub(crate) unsafe extern "C" fn hk_load_depot_decryption_key(
     depot_id: u32,
     out: *mut c_void,
 ) -> bool {
-    let original = detour_or_return!("LoadDepotDecryptionKey", DEPOT_KEY_DETOUR, false);
+    let original = detour_or_return!(names::LOAD_DEPOT_KEY, DEPOT_KEY_DETOUR, false);
     if !crate::capability::is_ready(crate::capability::Capability::DepotInjection) || out.is_null()
     {
         // SAFETY: forwards Steam's untouched key request.

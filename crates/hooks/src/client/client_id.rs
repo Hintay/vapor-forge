@@ -3,10 +3,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::detour_or_return;
+use vapor_forge_patterns::names;
 
 use super::steam_context::CapturedInterfaces;
 
-pub(crate) const SET_UINT64_NAME: &str = "IClientConfigStore::SetUint64";
 const INSTALL_CONFIG_STORE: u32 = 1;
 const CLIENT_ID_KEY: &[u8] = b"streaming/ClientID\0";
 const SITE_LICENSE_KEY: &[u8] = b"sitelicense/ClientID\0";
@@ -64,7 +64,7 @@ pub(crate) unsafe extern "C" fn hk_set_uint64(
     key: *const c_char,
     value: u64,
 ) -> bool {
-    let original = detour_or_return!(SET_UINT64_NAME, SET_UINT64_DETOUR, false);
+    let original = detour_or_return!(names::CONFIG_STORE_SET_UINT64, SET_UINT64_DETOUR, false);
     // SAFETY: the typed Steam function and arguments satisfy the active hook contract.
     let result = unsafe { original(this, store, key, value) };
 

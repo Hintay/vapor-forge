@@ -8,6 +8,7 @@ use tracing::{debug, info, warn};
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::detour_or_return;
+use vapor_forge_patterns::names;
 
 use super::env::resolve_helper_path;
 use super::install::{config, IPC_SERVER};
@@ -108,14 +109,14 @@ fn env_writer() -> Option<EnvWriter> {
     unsafe {
         if (*std::ptr::addr_of!(SET_ENV_STRING_DETOUR)).is_some() {
             return vapor_forge_hook_engine::original::original_detour(
-                "SetEnvString",
+                names::SET_ENV_STRING,
                 std::ptr::addr_of!(SET_ENV_STRING_DETOUR),
             )
             .map(EnvWriter::KeyValue);
         }
         if (*std::ptr::addr_of!(SET_ENV_STRING_SEP_DETOUR)).is_some() {
             return vapor_forge_hook_engine::original::original_detour(
-                "SetEnvString",
+                names::SET_ENV_STRING,
                 std::ptr::addr_of!(SET_ENV_STRING_SEP_DETOUR),
             )
             .map(EnvWriter::KeyValueSeparator);
@@ -178,7 +179,7 @@ pub(crate) unsafe extern "C" fn hk_set_env_string(
     key: *const c_char,
     value: *const c_char,
 ) {
-    let original = detour_or_return!("SetEnvString", SET_ENV_STRING_DETOUR);
+    let original = detour_or_return!(names::SET_ENV_STRING, SET_ENV_STRING_DETOUR);
     // SAFETY: Steam's strings stay valid for this call.
     let merged = unsafe { merged_preload(env_map, key, value) };
     let value = merged.as_ref().map_or(value, |merged| merged.as_ptr());
@@ -194,7 +195,7 @@ pub(crate) unsafe extern "C" fn hk_set_env_string_sep(
     flag: u32,
     separator: u32,
 ) {
-    let original = detour_or_return!("SetEnvString", SET_ENV_STRING_SEP_DETOUR);
+    let original = detour_or_return!(names::SET_ENV_STRING, SET_ENV_STRING_SEP_DETOUR);
     // Steam writes its preload list in one mode; other writes of the key are
     // forwarded untouched.
     let merged = if flag == PRELOAD_WRITE_MODE {
@@ -453,7 +454,7 @@ unsafe fn inject_spawn_environment(
 
 pub(crate) fn resolve_set_env_string(targets: &impl ModuleTargets) {
     let code = targets.code();
-    let Some(call_addr) = targets.address("SetEnvString") else {
+    let Some(call_addr) = targets.address(names::SET_ENV_STRING) else {
         return;
     };
     let Some(offset) = call_addr.checked_sub(code.base) else {

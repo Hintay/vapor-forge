@@ -20,8 +20,7 @@ use core::ffi::c_void;
 use tracing::{info, warn};
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::detour_or_return;
-
-pub(crate) const HTTP_JOB_START_NAME: &str = "CHTTPRequestJob::Start";
+use vapor_forge_patterns::names;
 
 pub(crate) type HttpJobStartFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, bool);
 
@@ -162,7 +161,7 @@ pub(crate) unsafe extern "C" fn hk_http_job_start(
     request: *mut c_void,
     flag: bool,
 ) {
-    let original = detour_or_return!(HTTP_JOB_START_NAME, HTTP_JOB_START_DETOUR);
+    let original = detour_or_return!(names::HTTP_START, HTTP_JOB_START_DETOUR);
     if !crate::capability::is_ready(crate::capability::Capability::CloudHttp) {
         // SAFETY: forwards Steam's untouched HTTP job arguments.
         unsafe { original(manager, job, request, flag) };

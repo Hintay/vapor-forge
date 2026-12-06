@@ -4,10 +4,9 @@ use tracing::debug;
 use vapor_forge_config::DepotId;
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::detour_or_return;
+use vapor_forge_patterns::names;
 
 use super::install::runtime_snapshot;
-
-pub(crate) const GET_SHADER_CACHE_DEPOT_NAME: &str = "CShaderCacheManager::GetShaderCacheDepot";
 
 pub(crate) type GetShaderCacheDepotFn = unsafe extern "C" fn(*mut c_void) -> u32;
 
@@ -15,7 +14,7 @@ pub(crate) static mut GET_SHADER_CACHE_DEPOT_DETOUR: Option<Detour<GetShaderCach
 
 pub(crate) unsafe extern "C" fn hk_get_shader_cache_depot(app_info: *mut c_void) -> u32 {
     let original = detour_or_return!(
-        GET_SHADER_CACHE_DEPOT_NAME,
+        names::GET_SHADER_CACHE_DEPOT,
         GET_SHADER_CACHE_DEPOT_DETOUR,
         0
     );

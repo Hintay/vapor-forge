@@ -27,24 +27,10 @@ pub(crate) trait ModuleTargets {
     /// when it is an interface implementation.
     fn receiver(&self, name: &str) -> Option<usize>;
 
-    /// A detour of target `name` to `hook`, under the target's own name.
+    /// A detour of target `name` to `hook`, installed and reported under the
+    /// target's name.
     fn detour<F: HookFn>(&self, name: &str, hook: F) -> Option<PendingDetour<F>> {
-        self.detour_as(name, name, hook)
-    }
-
-    /// A detour of target `name` to `hook`, under the hook name `hook_name`.
-    fn detour_as<F: HookFn>(
-        &self,
-        name: &str,
-        hook_name: &str,
-        hook: F,
-    ) -> Option<PendingDetour<F>> {
-        crate::client::install::resolve_from_address(
-            self.code(),
-            hook_name,
-            self.address(name)?,
-            hook,
-        )
+        crate::client::install::resolve_from_address(self.code(), name, self.address(name)?, hook)
     }
 }
 

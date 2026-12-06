@@ -6,13 +6,7 @@ use tracing::{debug, info, warn};
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::original_detour;
-
-/// IPC client proxy for IClientUser::GetSteamID. Only callers inside the
-/// Steam process reach it; games are served by the CUser entry below.
-pub(crate) const GET_STEAM_ID_NAME: &str = "IClientUser::GetSteamID";
-/// CUser implementation behind the IClientUser vtable, called by the IPC
-/// dispatcher for every pipe, including game processes.
-pub(crate) const CUSER_GET_STEAM_ID_NAME: &str = "CUser::GetSteamID";
+use vapor_forge_patterns::names;
 
 #[cfg(target_pointer_width = "32")]
 #[repr(C)]
@@ -52,14 +46,19 @@ fn publish_real_steam_id(steam_id: u64) {
 
 fn original_get_steam_id() -> Option<GetSteamIdFn> {
     // SAFETY: installation stores the detour before enabling it.
-    unsafe { original_detour(GET_STEAM_ID_NAME, std::ptr::addr_of!(GET_STEAM_ID_DETOUR)) }
+    unsafe {
+        original_detour(
+            names::PROXY_GET_STEAM_ID,
+            std::ptr::addr_of!(GET_STEAM_ID_DETOUR),
+        )
+    }
 }
 
 fn original_cuser_get_steam_id() -> Option<CUserGetSteamIdFn> {
     // SAFETY: installation stores the detour before enabling it.
     unsafe {
         original_detour(
-            CUSER_GET_STEAM_ID_NAME,
+            names::CUSER_GET_STEAM_ID,
             std::ptr::addr_of!(CUSER_GET_STEAM_ID_DETOUR),
         )
     }

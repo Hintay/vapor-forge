@@ -7,6 +7,8 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use tracing::{info, warn};
 use vapor_forge_hook_engine::detour::Detour;
 #[cfg(not(windows))]
+use vapor_forge_patterns::names;
+#[cfg(not(windows))]
 use vapor_forge_patterns::registry::PatternRegistry;
 use vapor_forge_patterns::work_item_site::WorkItemSite;
 use vapor_forge_steam_native_abi::cnet_packet;
@@ -81,10 +83,10 @@ fn current_pthread() -> usize {
 #[cfg(not(windows))]
 pub(crate) fn resolve_native_packet_functions(targets: &RegistryTargets<'_>) {
     let code = targets.code;
-    let packet_alloc = targets.address("CNetPacket::Alloc");
-    let packet_init = targets.address("CNetPacket::Init");
-    let packet_release = targets.address("CNetPacket::Release");
-    let add_work_item = targets.address("CWorkThreadPool::AddWorkItem");
+    let packet_alloc = targets.address(names::CNET_PACKET_ALLOC);
+    let packet_init = targets.address(names::CNET_PACKET_INIT);
+    let packet_release = targets.address(names::CNET_PACKET_RELEASE);
+    let add_work_item = targets.address(names::ADD_WORK_ITEM);
 
     if let Some(layout) = packet_init.and_then(|init| decode_packet_layout(code, init)) {
         let _ = PACKET_LAYOUT.set(layout);
@@ -209,9 +211,6 @@ pub(crate) fn native_packet_functions_ready() -> bool {
         && PACKET_RELEASE_ADDR.load(Ordering::Acquire) != 0
 }
 
-#[cfg(not(windows))]
-const WORK_ITEM_SITE_NAME: &str = "CWebSocketConnection::PostDelayedCloseWorkItem";
-
 /// Read back the three build-specific values injection needs from Steam's own
 /// bare-`CWorkItem` post, and admit them only if they are consistent with the
 /// separately resolved enqueue function and with steamclient's own mappings.
@@ -253,7 +252,7 @@ fn resolve_work_item_site(targets: &RegistryTargets<'_>, add_work_item: Option<u
         vapor_forge_patterns::validators::validate_live_pattern(
             "steamclient",
             crate::pattern_resolver::PLATFORM,
-            WORK_ITEM_SITE_NAME,
+            names::WORK_ITEM_SITE,
             code.bytes,
             offset,
         )
@@ -306,7 +305,7 @@ fn resolve_work_item_site(targets: &RegistryTargets<'_>, add_work_item: Option<u
 #[cfg(target_arch = "aarch64")]
 #[cfg(not(windows))]
 fn work_item_site_candidates(targets: &RegistryTargets<'_>) -> Vec<usize> {
-    targets.address(WORK_ITEM_SITE_NAME).into_iter().collect()
+    targets.address(names::WORK_ITEM_SITE).into_iter().collect()
 }
 
 /// A hotfix may replace a target only in a form its installer reads. On x86
@@ -314,7 +313,7 @@ fn work_item_site_candidates(targets: &RegistryTargets<'_>) -> Vec<usize> {
 /// stay a pattern that matches the site directly.
 #[cfg(not(windows))]
 pub(crate) fn check_hotfix_shape(registry: &PatternRegistry, name: &str) -> Result<(), String> {
-    if cfg!(target_arch = "aarch64") || name != WORK_ITEM_SITE_NAME {
+    if cfg!(target_arch = "aarch64") || name != names::WORK_ITEM_SITE {
         return Ok(());
     }
     let direct = registry.get(name).is_some_and(|entry| {
@@ -336,14 +335,17 @@ fn work_item_site_candidates(targets: &RegistryTargets<'_>) -> Vec<usize> {
 
     let (registry, code) = (targets.registry, targets.code);
 
-    let Some(entry) = registry.get(WORK_ITEM_SITE_NAME) else {
-        warn!(hook = WORK_ITEM_SITE_NAME, "pattern not found in registry");
+    let Some(entry) = registry.get(names::WORK_ITEM_SITE) else {
+        warn!(
+            hook = names::WORK_ITEM_SITE,
+            "pattern not found in registry"
+        );
         return Vec::new();
     };
     for variant in entry.variants() {
         if variant.follow() != FollowMode::None {
             warn!(
-                hook = WORK_ITEM_SITE_NAME,
+                hook = names::WORK_ITEM_SITE,
                 "work item post site patterns must match the site directly"
             );
             continue;
@@ -351,7 +353,7 @@ fn work_item_site_candidates(targets: &RegistryTargets<'_>) -> Vec<usize> {
         let pattern = match vapor_forge_patterns::Pattern::parse(variant.pattern()) {
             Ok(pattern) => pattern,
             Err(error) => {
-                warn!(hook = WORK_ITEM_SITE_NAME, %error, "pattern parse failed");
+                warn!(hook = names::WORK_ITEM_SITE, %error, "pattern parse failed");
                 continue;
             }
         };

@@ -4,6 +4,7 @@ use std::sync::Mutex;
 
 use tracing::{debug, error, info};
 use vapor_forge_config::AppId;
+use vapor_forge_patterns::names;
 use vapor_forge_steam_native_abi::steamui::{CAppOverviewChange, CSteamApp};
 
 use vapor_forge_hook_engine::original::detour_or_return;
@@ -239,8 +240,7 @@ fn do_refresh_metadata(controller: *mut c_void, src: usize, app_id: AppId) {
     }
     drop(runtime);
 
-    let get_app_by_id =
-        detour_or_return!("CSteamUIAppController::GetAppByID", GET_APP_BY_ID_DETOUR);
+    let get_app_by_id = detour_or_return!(names::GET_APP_BY_ID, GET_APP_BY_ID_DETOUR);
     // SAFETY: controller is the live UI receiver and the trampoline preserves Steam's ABI.
     let app_ptr = unsafe { get_app_by_id(controller, app_id.0, false) };
     if app_ptr.is_null() {
@@ -249,8 +249,7 @@ fn do_refresh_metadata(controller: *mut c_void, src: usize, app_id: AppId) {
     // SAFETY: app_ptr is a live CSteamApp returned by GetAppByID.
     unsafe { super::install::stamp_purchase_time(app_ptr) };
 
-    let mark_app_change =
-        detour_or_return!("CUpdateManager::MarkAppChange", MARK_APP_CHANGE_DETOUR);
+    let mark_app_change = detour_or_return!(names::MARK_APP_CHANGE, MARK_APP_CHANGE_DETOUR);
     // SAFETY: src is captured from Steam's live update manager callback.
     unsafe { mark_app_change(src as *mut c_void, app_id.0, EAPPCHANGE_ADDED_OR_CREATED) };
 }
@@ -290,8 +289,7 @@ fn do_remove_app(controller: *mut c_void, src: usize, app_id: AppId, generation:
     }
 
     // SAFETY: calling through the trampoline with captured this pointers.
-    let get_app_by_id =
-        detour_or_return!("CSteamUIAppController::GetAppByID", GET_APP_BY_ID_DETOUR);
+    let get_app_by_id = detour_or_return!(names::GET_APP_BY_ID, GET_APP_BY_ID_DETOUR);
     let app_ptr = // SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract.
 unsafe { get_app_by_id(controller, app_id.0, false) };
     if app_ptr.is_null() {
@@ -317,8 +315,7 @@ unsafe { get_app_by_id(controller, app_id.0, false) };
 
     // Notify UI.
     // SAFETY: calling through the trampoline.
-    let mark_app_change =
-        detour_or_return!("CUpdateManager::MarkAppChange", MARK_APP_CHANGE_DETOUR);
+    let mark_app_change = detour_or_return!(names::MARK_APP_CHANGE, MARK_APP_CHANGE_DETOUR);
     /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
     unsafe { mark_app_change(src as *mut c_void, app_id.0, EAPPCHANGE_ADDED_OR_CREATED) };
     info!(app = app_id.0, "steamui: app removed from library");

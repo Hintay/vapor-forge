@@ -8,11 +8,9 @@ use std::sync::RwLock;
 use tracing::{debug, warn};
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::original_detour;
+use vapor_forge_patterns::names;
 
 const OWNER_INTERFACE_SLOTS: usize = 32;
-
-pub(crate) const USER_INTERFACE_INIT_NAME: &str = "CUserInterface::Init";
-pub(crate) const USER_INTERFACE_DESTRUCTOR_NAME: &str = "CUserInterface::~CUserInterface";
 
 pub(crate) type UserInterfaceInitFn = unsafe extern "C" fn(*mut c_void, i32, i32);
 pub(crate) type UserInterfaceDestructorFn = unsafe extern "C" fn(*mut c_void);
@@ -79,7 +77,7 @@ pub(crate) unsafe extern "C" fn hk_user_interface_init(
     // SAFETY: installation initializes the detour before enabling it.
     let Some(original) = (unsafe {
         original_detour(
-            USER_INTERFACE_INIT_NAME,
+            names::USER_INTERFACE_INIT,
             std::ptr::addr_of!(USER_INTERFACE_INIT_DETOUR),
         )
     }) else {
@@ -99,7 +97,7 @@ pub(crate) unsafe extern "C" fn hk_user_interface_destructor(owner: *mut c_void)
     // SAFETY: installation initializes the detour before enabling it.
     let Some(original) = (unsafe {
         original_detour(
-            USER_INTERFACE_DESTRUCTOR_NAME,
+            names::USER_INTERFACE_DESTRUCTOR,
             std::ptr::addr_of!(USER_INTERFACE_DESTRUCTOR_DETOUR),
         )
     }) else {

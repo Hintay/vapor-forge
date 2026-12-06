@@ -13,6 +13,7 @@ use tracing::{debug, info, warn};
 use vapor_forge_config::{AppId, LibraryInjectEntry};
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::detour_or_return;
+use vapor_forge_patterns::names;
 use vapor_forge_pe::{Export, Layout, Pe, PeKind};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_BAD_LENGTH, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
@@ -32,8 +33,6 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
     PROCESS_VM_WRITE,
 };
-
-pub(crate) const IPC_DISPATCH_NAME: &str = "CIPCServer::ProcessMessage";
 
 /// `(server, pipe, read, write) -> handled`.
 pub(crate) type IpcDispatchFn =
@@ -106,7 +105,7 @@ pub(crate) unsafe extern "C" fn hk_ipc_dispatch(
     read: *mut c_void,
     write: *mut c_void,
 ) -> bool {
-    let original = detour_or_return!(IPC_DISPATCH_NAME, IPC_DISPATCH_DETOUR, false);
+    let original = detour_or_return!(names::IPC_DISPATCH, IPC_DISPATCH_DETOUR, false);
     if crate::capability::is_ready(crate::capability::Capability::LaunchEnvironment)
         && injects_libraries()
     {

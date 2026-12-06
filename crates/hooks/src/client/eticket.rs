@@ -11,8 +11,6 @@ use vapor_forge_hook_engine::original::detour_or_return;
 // Detour names (used by resolve_cuser_adapter)
 // ---------------------------------------------------------------------------
 
-pub(crate) const GET_ENCRYPTED_NAME: &str = "IClientUser::GetEncryptedAppTicket";
-
 // ---------------------------------------------------------------------------
 // Function type aliases
 // ---------------------------------------------------------------------------

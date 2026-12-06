@@ -35,6 +35,7 @@ pub mod itanium_targets;
 pub mod macho;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod msvc_vtable;
+pub mod names;
 pub mod recipe;
 pub mod semantic;
 #[cfg(feature = "runtime-semantic")]

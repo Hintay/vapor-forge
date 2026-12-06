@@ -13,8 +13,7 @@ use tracing::{info, warn};
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::original_detour;
-
-pub(crate) const GET_APP_ID_NAME: &str = "CSteamEngine::GetAppID";
+use vapor_forge_patterns::names;
 
 pub(crate) type GetAppIdFn = unsafe extern "C" fn(*mut c_void) -> u32;
 
@@ -25,7 +24,7 @@ static LOGGED: Mutex<Option<HashMap<u32, u32>>> = Mutex::new(None);
 
 fn original_get_app_id() -> Option<GetAppIdFn> {
     // SAFETY: installation stores the detour before enabling it.
-    unsafe { original_detour(GET_APP_ID_NAME, std::ptr::addr_of!(GET_APP_ID_DETOUR)) }
+    unsafe { original_detour(names::GET_APP_ID, std::ptr::addr_of!(GET_APP_ID_DETOUR)) }
 }
 
 pub(crate) unsafe extern "C" fn hk_get_app_id(this: *mut c_void) -> u32 {

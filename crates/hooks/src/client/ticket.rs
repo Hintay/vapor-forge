@@ -4,13 +4,10 @@ use std::sync::{Mutex, OnceLock};
 use tracing::{debug, info, warn};
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
+use vapor_forge_patterns::names;
 
 use super::install::{config, effective_ticket_mode, runtime_snapshot, TICKET_CACHE};
 use vapor_forge_hook_engine::original::detour_or_return;
-
-pub(crate) const TICKET_EXT_DATA_NAME: &str = "IClientUser::GetAppOwnershipTicketExtendedData";
-pub(crate) const UPDATE_TICKET_NAME: &str = "IClientUser::BUpdateAppOwnershipTicket";
-pub(crate) const IS_SUBSCRIBED_IN_TICKET_NAME: &str = "IClientUser::IsUserSubscribedAppInTicket";
 
 // ---------------------------------------------------------------------------
 // Function type aliases
@@ -104,11 +101,7 @@ pub(crate) unsafe extern "C" fn hk_ticket_ext_data(
     pi_signature: *mut u32,
     pcb_signature: *mut u32,
 ) -> u32 {
-    let original = detour_or_return!(
-        "GetAppOwnershipTicketExtendedData",
-        TICKET_EXT_DATA_DETOUR,
-        0
-    );
+    let original = detour_or_return!(names::TICKET_EXT_DATA, TICKET_EXT_DATA_DETOUR, 0);
     if !crate::capability::is_ready(crate::capability::Capability::TicketOverrides) {
         // SAFETY: forwards Steam's untouched ticket arguments.
         return unsafe {
@@ -446,7 +439,7 @@ fn request_source_ticket(user: CUser) {
     // SAFETY: UPDATE_TICKET_DETOUR is set before the hook is enabled.
     let Some(original) = (unsafe {
         vapor_forge_hook_engine::original::original_detour(
-            "BUpdateAppOwnershipTicket",
+            names::UPDATE_TICKET,
             std::ptr::addr_of!(UPDATE_TICKET_DETOUR),
         )
     }) else {
@@ -481,7 +474,7 @@ fn acquire_source_ticket(user: CUser) -> Option<Vec<u8>> {
     // SAFETY: TICKET_EXT_DATA_DETOUR is set before the hook is enabled.
     let original = unsafe {
         vapor_forge_hook_engine::original::original_detour(
-            "GetAppOwnershipTicketExtendedData",
+            names::TICKET_EXT_DATA,
             std::ptr::addr_of!(TICKET_EXT_DATA_DETOUR),
         )
     }?;
@@ -523,7 +516,7 @@ pub(crate) unsafe extern "C" fn hk_update_ticket(
     app_id: u32,
     only_update_if_stale: bool,
 ) -> bool {
-    let original = detour_or_return!("BUpdateAppOwnershipTicket", UPDATE_TICKET_DETOUR, false);
+    let original = detour_or_return!(names::UPDATE_TICKET, UPDATE_TICKET_DETOUR, false);
     if !crate::capability::is_ready(crate::capability::Capability::TicketOverrides) {
         // SAFETY: forwards Steam's untouched ticket update request.
         return unsafe { original(this, app_id, only_update_if_stale) };

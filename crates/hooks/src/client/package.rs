@@ -7,6 +7,8 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use tracing::{debug, error, info, warn};
 use vapor_forge_config::AppId;
 use vapor_forge_features::package::ReloadDiff;
+#[cfg(not(windows))]
+use vapor_forge_patterns::names;
 use vapor_forge_steam_native_abi::{
     package_info, CUtlMemoryGrowFn, GetPackageInfoArchFn, MarkLicenseAsChangedFn,
     RemoveSiteLicensesFn,
@@ -505,7 +507,7 @@ impl AppInfoCache {
 /// steamclient executable mapping.
 #[cfg(not(windows))]
 pub unsafe fn resolve_functions(targets: &impl ModuleTargets) {
-    if let Some(addr) = targets.address("CUser::MarkLicenseAsChanged") {
+    if let Some(addr) = targets.address(names::MARK_LICENSE_AS_CHANGED) {
         // SAFETY: the registry entry identifies this concrete Steam function ABI.
         unsafe {
             std::ptr::addr_of_mut!(FN_MARK_LICENSE)
@@ -514,7 +516,7 @@ pub unsafe fn resolve_functions(targets: &impl ModuleTargets) {
                 )));
         }
     }
-    if let Some(addr) = targets.address("CUser::RemoveSiteLicenses") {
+    if let Some(addr) = targets.address(names::REMOVE_SITE_LICENSES) {
         // SAFETY: the registry entry identifies this concrete Steam function ABI.
         unsafe {
             std::ptr::addr_of_mut!(FN_REMOVE_SITE_LICENSES)
@@ -524,14 +526,14 @@ pub unsafe fn resolve_functions(targets: &impl ModuleTargets) {
         }
     }
     // The copy the package parser calls; the template has many instances.
-    if let Some(addr) = targets.address("CUtlMemory::Grow") {
+    if let Some(addr) = targets.address(names::UTL_MEMORY_GROW) {
         // SAFETY: the registry entry identifies this concrete Steam function ABI.
         unsafe {
             std::ptr::addr_of_mut!(FN_GROW)
                 .write(Some(std::mem::transmute::<usize, CUtlMemoryGrowFn>(addr)));
         }
     }
-    if let Some(addr) = targets.address("CPackageInfo::GetPackageInfo") {
+    if let Some(addr) = targets.address(names::GET_PACKAGE_INFO) {
         // SAFETY: the registry entry identifies this architecture-specific ABI.
         unsafe {
             std::ptr::addr_of_mut!(FN_GET_PKG_INFO)

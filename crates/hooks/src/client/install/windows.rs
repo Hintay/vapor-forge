@@ -6,7 +6,8 @@ use std::ptr::addr_of_mut;
 
 use tracing::{error, info, warn};
 use vapor_forge_patterns::msvc_vtable::PeImage;
-use vapor_forge_patterns::win_targets::{names, Analysis, WindowsTargets};
+use vapor_forge_patterns::names;
+use vapor_forge_patterns::win_targets::{Analysis, WindowsTargets};
 
 use super::finalize::{install, ready, whole_or_none};
 use super::{CodeRegion, CODE_RANGE};
@@ -190,7 +191,7 @@ pub(super) fn install_steamclient() {
         None
     };
     let mut d_run_frame = module.detour(
-        user_frame::USER_RUN_FRAME_NAME,
+        names::USER_RUN_FRAME,
         user_frame::hk_user_run_frame as user_frame::UserRunFrameFn,
     );
     // Ticket overrides: CUser's IClientUser implementations, plus the ticket
@@ -202,20 +203,19 @@ pub(super) fn install_steamclient() {
         ticket::set_receivers(ticket_ext, update_ticket);
     }
     let mut d_ticket_ext = module.detour(
-        ticket::TICKET_EXT_DATA_NAME,
+        names::TICKET_EXT_DATA,
         ticket::hk_ticket_ext_data as ticket::TicketExtDataFn,
     );
     let mut d_update_ticket = module.detour(
-        ticket::UPDATE_TICKET_NAME,
+        names::UPDATE_TICKET,
         ticket::hk_update_ticket as ticket::UpdateTicketFn,
     );
-    let mut d_is_sub_ticket = module.detour_as(
+    let mut d_is_sub_ticket = module.detour(
         names::IS_SUBSCRIBED_IN_TICKET,
-        ticket::IS_SUBSCRIBED_IN_TICKET_NAME,
         ticket::hk_is_subscribed_in_ticket as ticket::IsSubscribedInTicketFn,
     );
     let mut d_get_enc = module.detour(
-        eticket::GET_ENCRYPTED_NAME,
+        names::GET_ENCRYPTED_APP_TICKET,
         eticket::hk_get_encrypted_app_ticket as eticket::GetEncryptedAppTicketFn,
     );
 
@@ -226,7 +226,7 @@ pub(super) fn install_steamclient() {
         );
     }
     let d_cuser_get_steam_id = module.detour(
-        user::CUSER_GET_STEAM_ID_NAME,
+        names::CUSER_GET_STEAM_ID,
         user::hk_cuser_get_steam_id as user::CUserGetSteamIdFn,
     );
 
@@ -258,22 +258,20 @@ pub(super) fn install_steamclient() {
         internal_callbacks::hk_register_internal_callback
             as internal_callbacks::RegisterInternalCallbackFn,
     );
-    let mut d_get_steam_id = module.detour_as(
+    let mut d_get_steam_id = module.detour(
         names::PROXY_GET_STEAM_ID,
-        user::GET_STEAM_ID_NAME,
         user::hk_get_steam_id as user::GetSteamIdFn,
     );
-    let mut d_set_client_id = module.detour_as(
+    let mut d_set_client_id = module.detour(
         names::CONFIG_STORE_SET_UINT64,
-        client_id::SET_UINT64_NAME,
         client_id::hk_set_uint64 as client_id::SetUint64Fn,
     );
     let mut d_user_interface_init = module.detour(
-        steam_context::USER_INTERFACE_INIT_NAME,
+        names::USER_INTERFACE_INIT,
         steam_context::hk_user_interface_init as steam_context::UserInterfaceInitFn,
     );
     let mut d_user_interface_destructor = module.detour(
-        steam_context::USER_INTERFACE_DESTRUCTOR_NAME,
+        names::USER_INTERFACE_DESTRUCTOR,
         steam_context::hk_user_interface_destructor as steam_context::UserInterfaceDestructorFn,
     );
 
@@ -362,32 +360,32 @@ pub(super) fn install_steamclient() {
             d_get_pkg_info,
         );
         run_frame = install(
-            user_frame::USER_RUN_FRAME_NAME,
+            names::USER_RUN_FRAME,
             addr_of_mut!(user_frame::USER_RUN_FRAME_DETOUR),
             d_run_frame,
         );
         ticket_ext = install(
-            "IClientUser::GetAppOwnershipTicketExtendedData",
+            names::TICKET_EXT_DATA,
             addr_of_mut!(ticket::TICKET_EXT_DATA_DETOUR),
             d_ticket_ext,
         );
         update_ticket = install(
-            "IClientUser::BUpdateAppOwnershipTicket",
+            names::UPDATE_TICKET,
             addr_of_mut!(ticket::UPDATE_TICKET_DETOUR),
             d_update_ticket,
         );
         is_sub_ticket = install(
-            "IClientUser::IsUserSubscribedAppInTicket",
+            names::IS_SUBSCRIBED_IN_TICKET,
             addr_of_mut!(ticket::IS_SUBSCRIBED_IN_TICKET_DETOUR),
             d_is_sub_ticket,
         );
         get_enc = install(
-            "IClientUser::GetEncryptedAppTicket",
+            names::GET_ENCRYPTED_APP_TICKET,
             addr_of_mut!(eticket::GET_ENCRYPTED_DETOUR),
             d_get_enc,
         );
         cuser_get_steam_id = install(
-            user::CUSER_GET_STEAM_ID_NAME,
+            names::CUSER_GET_STEAM_ID,
             addr_of_mut!(user::CUSER_GET_STEAM_ID_DETOUR),
             d_cuser_get_steam_id,
         );
@@ -402,22 +400,22 @@ pub(super) fn install_steamclient() {
             d_register_internal_callback,
         );
         get_steam_id = install(
-            user::GET_STEAM_ID_NAME,
+            names::PROXY_GET_STEAM_ID,
             addr_of_mut!(user::GET_STEAM_ID_DETOUR),
             d_get_steam_id,
         );
         set_client_id = install(
-            client_id::SET_UINT64_NAME,
+            names::CONFIG_STORE_SET_UINT64,
             addr_of_mut!(client_id::SET_UINT64_DETOUR),
             d_set_client_id,
         );
         user_interface_init = install(
-            steam_context::USER_INTERFACE_INIT_NAME,
+            names::USER_INTERFACE_INIT,
             addr_of_mut!(steam_context::USER_INTERFACE_INIT_DETOUR),
             d_user_interface_init,
         );
         user_interface_destructor = install(
-            steam_context::USER_INTERFACE_DESTRUCTOR_NAME,
+            names::USER_INTERFACE_DESTRUCTOR,
             addr_of_mut!(steam_context::USER_INTERFACE_DESTRUCTOR_DETOUR),
             d_user_interface_destructor,
         );
@@ -573,11 +571,11 @@ fn install_feature_hooks(
     };
 
     let mut d_dlc_installed = module.detour(
-        dlc::IS_APP_DLC_INSTALLED_NAME,
+        names::IS_APP_DLC_INSTALLED,
         dlc::hk_is_app_dlc_installed as dlc::IsAppDlcInstalledFn,
     );
     let mut d_dlc_enabled = module.detour(
-        dlc::B_IS_DLC_ENABLED_NAME,
+        names::B_IS_DLC_ENABLED,
         dlc::hk_b_is_dlc_enabled as dlc::BIsDlcEnabledFn,
     );
     whole_or_none(true, &mut [&mut d_dlc_installed, &mut d_dlc_enabled]);
@@ -585,14 +583,12 @@ fn install_feature_hooks(
     if let Some(set_cloud) = module.address(names::SET_CLOUD_ENABLED_FOR_APP) {
         cloud::set_set_cloud_function(set_cloud);
     }
-    let mut d_cloud_enabled = module.detour_as(
+    let mut d_cloud_enabled = module.detour(
         names::IS_CLOUD_ENABLED_FOR_APP,
-        cloud::IS_CLOUD_ENABLED_NAME,
         cloud::hk_is_cloud_enabled_for_app as cloud::IsCloudEnabledForAppFn,
     );
-    let d_cloud_account = module.detour_as(
+    let d_cloud_account = module.detour(
         names::IS_CLOUD_ENABLED_FOR_ACCOUNT,
-        cloud::IS_CLOUD_ENABLED_FOR_ACCOUNT_NAME,
         cloud::hk_is_cloud_enabled_for_account as cloud::IsCloudEnabledForAccountFn,
     );
     let mut d_file_write = module.detour(
@@ -605,15 +601,15 @@ fn install_feature_hooks(
     );
 
     let d_legacy_cdkey = module.detour(
-        legacy_cdkey::REQUIRES_LEGACY_CDKEY_NAME,
+        names::REQUIRES_LEGACY_CDKEY,
         legacy_cdkey::hk_requires_legacy_cdkey as legacy_cdkey::RequiresLegacyCdKeyFn,
     );
     let d_shader = module.detour(
-        shader::GET_SHADER_CACHE_DEPOT_NAME,
+        names::GET_SHADER_CACHE_DEPOT,
         shader::hk_get_shader_cache_depot as shader::GetShaderCacheDepotFn,
     );
     let d_family = module.detour(
-        family_lock::GET_LOCKING_ACCOUNT_NAME,
+        names::GET_LOCKING_ACCOUNT,
         family_lock::hk_get_locking_account as family_lock::GetLockingAccountFn,
     );
 
@@ -622,7 +618,7 @@ fn install_feature_hooks(
             cloud_http::set_windows_layout(http, module.base);
             super::resolve_from_address(
                 module.code(),
-                cloud_http::HTTP_JOB_START_NAME,
+                names::HTTP_START,
                 module.base + http.start as usize,
                 cloud_http::hk_http_job_start as cloud_http::HttpJobStartFn,
             )
@@ -638,11 +634,11 @@ fn install_feature_hooks(
         env::hk_spawn_process as env::SpawnProcessFn,
     );
     let d_ipc_dispatch = module.detour(
-        game_inject::IPC_DISPATCH_NAME,
+        names::IPC_DISPATCH,
         game_inject::hk_ipc_dispatch as game_inject::IpcDispatchFn,
     );
     let d_get_app_id = module.detour(
-        app_id::GET_APP_ID_NAME,
+        names::GET_APP_ID,
         app_id::hk_get_app_id as app_id::GetAppIdFn,
     );
 
@@ -663,22 +659,22 @@ fn install_feature_hooks(
     // SAFETY: each process-lifetime detour slot is written once here.
     unsafe {
         dlc_installed = install(
-            dlc::IS_APP_DLC_INSTALLED_NAME,
+            names::IS_APP_DLC_INSTALLED,
             addr_of_mut!(dlc::IS_APP_DLC_INSTALLED_DETOUR),
             d_dlc_installed,
         );
         dlc_enabled = install(
-            dlc::B_IS_DLC_ENABLED_NAME,
+            names::B_IS_DLC_ENABLED,
             addr_of_mut!(dlc::B_IS_DLC_ENABLED_DETOUR),
             d_dlc_enabled,
         );
         cloud_enabled = install(
-            cloud::IS_CLOUD_ENABLED_NAME,
+            names::IS_CLOUD_ENABLED_FOR_APP,
             addr_of_mut!(cloud::IS_CLOUD_ENABLED_DETOUR),
             d_cloud_enabled,
         );
         cloud_account = install(
-            cloud::IS_CLOUD_ENABLED_FOR_ACCOUNT_NAME,
+            names::IS_CLOUD_ENABLED_FOR_ACCOUNT,
             addr_of_mut!(cloud::IS_CLOUD_ENABLED_FOR_ACCOUNT_DETOUR),
             d_cloud_account,
         );
@@ -688,22 +684,22 @@ fn install_feature_hooks(
             d_file_write,
         );
         cdkey = install(
-            legacy_cdkey::REQUIRES_LEGACY_CDKEY_NAME,
+            names::REQUIRES_LEGACY_CDKEY,
             addr_of_mut!(legacy_cdkey::REQUIRES_LEGACY_CDKEY_DETOUR),
             d_legacy_cdkey,
         );
         shader_cache = install(
-            shader::GET_SHADER_CACHE_DEPOT_NAME,
+            names::GET_SHADER_CACHE_DEPOT,
             addr_of_mut!(shader::GET_SHADER_CACHE_DEPOT_DETOUR),
             d_shader,
         );
         family = install(
-            family_lock::GET_LOCKING_ACCOUNT_NAME,
+            names::GET_LOCKING_ACCOUNT,
             addr_of_mut!(family_lock::GET_LOCKING_ACCOUNT_DETOUR),
             d_family,
         );
         http_start = install(
-            cloud_http::HTTP_JOB_START_NAME,
+            names::HTTP_START,
             addr_of_mut!(cloud_http::HTTP_JOB_START_DETOUR),
             d_http_start,
         );
@@ -713,12 +709,12 @@ fn install_feature_hooks(
             d_spawn,
         );
         ipc_dispatch = install(
-            game_inject::IPC_DISPATCH_NAME,
+            names::IPC_DISPATCH,
             addr_of_mut!(game_inject::IPC_DISPATCH_DETOUR),
             d_ipc_dispatch,
         );
         get_app_id = install(
-            app_id::GET_APP_ID_NAME,
+            names::GET_APP_ID,
             addr_of_mut!(app_id::GET_APP_ID_DETOUR),
             d_get_app_id,
         );

@@ -5,10 +5,9 @@ use vapor_forge_config::AppId;
 use vapor_forge_features::apps::AppAuthority;
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::detour_or_return;
+use vapor_forge_patterns::names;
 
 use super::install::config;
-
-pub(crate) const REQUIRES_LEGACY_CDKEY_NAME: &str = "IClientUser::RequiresLegacyCDKey";
 
 /// `bool RequiresLegacyCDKey(AppId_t appId, bool *pbHasKey)`.
 pub(crate) type RequiresLegacyCdKeyFn = unsafe extern "C" fn(*mut c_void, u32, *mut bool) -> bool;
@@ -32,7 +31,7 @@ pub(crate) unsafe extern "C" fn hk_requires_legacy_cdkey(
     has_key: *mut bool,
 ) -> bool {
     let original = detour_or_return!(
-        REQUIRES_LEGACY_CDKEY_NAME,
+        names::REQUIRES_LEGACY_CDKEY,
         REQUIRES_LEGACY_CDKEY_DETOUR,
         false
     );

@@ -14,6 +14,7 @@ mod regparm;
 use tracing::{info, warn};
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
+use vapor_forge_patterns::names;
 use vapor_forge_steam_native_abi::steamui::CSteamApp;
 
 use crate::hook_report::{log_drift_summary, log_hook_details, store_results, HookResult};
@@ -44,7 +45,7 @@ static mut BUILD_COMPLETE_DETOUR: Option<Detour<BuildCompleteChangeFn>> = None;
 
 unsafe extern "C" fn hk_run_frame(controller: *mut c_void) {
     // SAFETY: detour set before hook enabled.
-    let original = detour_or_return!("CSteamUIAppController::RunFrame", RUN_FRAME_DETOUR);
+    let original = detour_or_return!(names::UI_RUN_FRAME, RUN_FRAME_DETOUR);
     /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
     unsafe { original(controller) };
     let ui_work_ready = crate::capability::is_ready(crate::capability::Capability::LibraryUi)
@@ -65,10 +66,7 @@ unsafe extern "C" fn hk_fill_in_app_overview(
     app_overview: *mut c_void,
     app: *mut c_void,
 ) {
-    let original = detour_or_return!(
-        "CSteamUIAppController::FillInAppOverview",
-        FILL_IN_OVERVIEW_DETOUR
-    );
+    let original = detour_or_return!(names::FILL_IN_APP_OVERVIEW, FILL_IN_OVERVIEW_DETOUR);
     static FIRST_CALL: std::sync::Once = std::sync::Once::new();
     FIRST_CALL.call_once(|| info!("steamui: FillInAppOverview hook is running"));
     if crate::capability::is_ready(crate::capability::Capability::OverviewMetadata) {
@@ -124,7 +122,7 @@ pub(super) unsafe fn stamp_purchase_time(app: *mut c_void) {
 
 unsafe extern "C" fn hk_is_visible_in_games_list(app: *mut c_void) -> bool {
     let original = detour_or_return!(
-        "CSteamApp::IsVisibleInGamesList",
+        names::IS_VISIBLE_IN_GAMES_LIST,
         IS_VISIBLE_IN_GAMES_LIST_DETOUR,
         false
     );
@@ -175,10 +173,7 @@ unsafe extern "C" fn hk_build_complete_change(
 ) {
     // Call original first so the full snapshot is built.
     // SAFETY: detour set before hook enabled.
-    let original = detour_or_return!(
-        "CSteamUIAppController::BuildCompleteAppOverviewChange",
-        BUILD_COMPLETE_DETOUR
-    );
+    let original = detour_or_return!(names::BUILD_COMPLETE, BUILD_COMPLETE_DETOUR);
     /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
     unsafe { original(controller, change, callback_slot) };
 
@@ -201,7 +196,7 @@ unsafe extern "C" fn hk_get_app_by_id(
 ) -> *mut c_void {
     // SAFETY: detour set before hook enabled.
     let original = detour_or_return!(
-        "CSteamUIAppController::GetAppByID",
+        names::GET_APP_BY_ID,
         GET_APP_BY_ID_DETOUR,
         std::ptr::null_mut()
     );
@@ -218,7 +213,7 @@ unsafe extern "C" fn hk_mark_app_change(source: *mut c_void, app_id: u32, flags:
         vapor_forge_features::toast::request_ui_work();
     }
     // SAFETY: detour set before hook enabled.
-    let original = detour_or_return!("CUpdateManager::MarkAppChange", MARK_APP_CHANGE_DETOUR);
+    let original = detour_or_return!(names::MARK_APP_CHANGE, MARK_APP_CHANGE_DETOUR);
     /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
     unsafe { original(source, app_id, flags) };
 }
@@ -227,13 +222,13 @@ unsafe extern "C" fn hk_mark_app_change(source: *mut c_void, app_id: u32, flags:
 pub(crate) mod windows;
 
 const HOOK_NAMES: [&str; 7] = [
-    "CSteamUIAppController::RunFrame",
-    "CSteamUIAppController::FillInAppOverview",
-    "CSteamUIAppController::BuildCompleteAppOverviewChange",
-    "CSteamUIAppController::GetAppByID",
-    "CUpdateManager::MarkAppChange",
-    "CSteamApp::IsVisibleInGamesList",
-    "google::protobuf::RepeatedField<uint32>::Add",
+    names::UI_RUN_FRAME,
+    names::FILL_IN_APP_OVERVIEW,
+    names::BUILD_COMPLETE,
+    names::GET_APP_BY_ID,
+    names::MARK_APP_CHANGE,
+    names::IS_VISIBLE_IN_GAMES_LIST,
+    names::REPEATED_FIELD_ADD,
 ];
 
 #[cfg(not(windows))]
@@ -504,11 +499,7 @@ fn resolve_repeated_field_add(
     steamui_code: &CodeRegion,
     registry: &vapor_forge_patterns::registry::PatternRegistry,
 ) -> Option<usize> {
-    let addr = resolve_repeated_field(
-        steamui_code,
-        registry,
-        "google::protobuf::RepeatedField<uint32>::Add",
-    )?;
+    let addr = resolve_repeated_field(steamui_code, registry, names::REPEATED_FIELD_ADD)?;
     // Only the library snapshot needs Reserve; it is gated on this slot.
     if let Some(reserve) = resolve_repeated_field_reserve_address(steamui_code, registry) {
         // SAFETY: reserve passed the live semantic validator for this ABI.
@@ -539,11 +530,7 @@ fn resolve_repeated_field_reserve_address(
     steamui_code: &CodeRegion,
     registry: &vapor_forge_patterns::registry::PatternRegistry,
 ) -> Option<usize> {
-    resolve_repeated_field(
-        steamui_code,
-        registry,
-        "google::protobuf::RepeatedField<uint32>::Reserve",
-    )
+    resolve_repeated_field(steamui_code, registry, names::REPEATED_FIELD_RESERVE)
 }
 
 /// A RepeatedField helper Vapor Forge calls, located by its hotfix pattern or

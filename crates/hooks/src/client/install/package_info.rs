@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tracing::{debug, error};
 use vapor_forge_hook_engine::detour::Detour;
+use vapor_forge_patterns::names;
 
 use crate::module_targets::CodeRegion;
 use vapor_forge_hook_engine::detour::{self, PendingDetour};
@@ -27,7 +28,7 @@ pub(super) fn account_state_is_clear_for_test() -> bool {
 }
 
 pub(super) fn hook_name() -> &'static str {
-    "CPackageInfo::GetPackageInfo"
+    names::GET_PACKAGE_INFO
 }
 
 #[cfg(target_pointer_width = "32")]

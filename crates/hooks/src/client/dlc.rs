@@ -1,6 +1,7 @@
 use core::ffi::c_void;
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
+use vapor_forge_patterns::names;
 
 use vapor_forge_hook_engine::original::detour_or_return;
 
@@ -12,9 +13,6 @@ use super::install::config;
 
 pub(crate) type IsAppDlcInstalledFn = unsafe extern "C" fn(*mut c_void, u32, u32) -> bool;
 pub(crate) type BIsDlcEnabledFn = unsafe extern "C" fn(*mut c_void, u32, u32, *mut c_void) -> bool;
-
-pub(crate) const IS_APP_DLC_INSTALLED_NAME: &str = "IClientAppManager::IsAppDlcInstalled";
-pub(crate) const B_IS_DLC_ENABLED_NAME: &str = "IClientAppManager::BIsDlcEnabled";
 
 // ---------------------------------------------------------------------------
 // Static state
@@ -34,7 +32,7 @@ pub(crate) unsafe extern "C" fn hk_is_app_dlc_installed(
 ) -> bool {
     // SAFETY: installation initializes the detour before enabling it.
     let original = detour_or_return!(
-        IS_APP_DLC_INSTALLED_NAME,
+        names::IS_APP_DLC_INSTALLED,
         IS_APP_DLC_INSTALLED_DETOUR,
         false
     );
@@ -56,7 +54,7 @@ pub(crate) unsafe extern "C" fn hk_b_is_dlc_enabled(
     unknown: *mut c_void,
 ) -> bool {
     // SAFETY: installation initializes the detour before enabling it.
-    let original = detour_or_return!(B_IS_DLC_ENABLED_NAME, B_IS_DLC_ENABLED_DETOUR, false);
+    let original = detour_or_return!(names::B_IS_DLC_ENABLED, B_IS_DLC_ENABLED_DETOUR, false);
     let result = // SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract.
 unsafe { original(this, app_id, dlc_id, unknown) };
 

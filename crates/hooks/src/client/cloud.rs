@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tracing::{debug, info};
 use vapor_forge_config::{AppId, RuntimeConfig};
 use vapor_forge_hook_engine::detour::Detour;
+use vapor_forge_patterns::names;
 
 use vapor_forge_hook_engine::original::detour_or_return;
 
@@ -13,9 +14,6 @@ use super::install::config;
 // Function type aliases
 // ---------------------------------------------------------------------------
 
-pub(crate) const IS_CLOUD_ENABLED_NAME: &str = "IClientRemoteStorage::IsCloudEnabledForApp";
-pub(crate) const IS_CLOUD_ENABLED_FOR_ACCOUNT_NAME: &str =
-    "IClientRemoteStorage::IsCloudEnabledForAccount";
 pub(crate) type IsCloudEnabledForAppFn = unsafe extern "C" fn(*mut c_void, u32) -> bool;
 pub(crate) type IsCloudEnabledForAccountFn = unsafe extern "C" fn(*mut c_void) -> bool;
 pub(crate) type SetCloudEnabledForAppFn = unsafe extern "C" fn(*mut c_void, u32, bool);
@@ -51,7 +49,11 @@ pub(crate) unsafe extern "C" fn hk_is_cloud_enabled_for_app(
     app_id: u32,
 ) -> bool {
     // SAFETY: installation initializes the detour before enabling it.
-    let original = detour_or_return!(IS_CLOUD_ENABLED_NAME, IS_CLOUD_ENABLED_DETOUR, true);
+    let original = detour_or_return!(
+        names::IS_CLOUD_ENABLED_FOR_APP,
+        IS_CLOUD_ENABLED_DETOUR,
+        true
+    );
     let result = // SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract.
 unsafe { original(this, app_id) };
 
@@ -118,7 +120,7 @@ unsafe { original(this, app_id) };
 pub(crate) unsafe extern "C" fn hk_is_cloud_enabled_for_account(this: *mut c_void) -> bool {
     // SAFETY: installation initializes the detour before enabling it.
     let original = detour_or_return!(
-        IS_CLOUD_ENABLED_FOR_ACCOUNT_NAME,
+        names::IS_CLOUD_ENABLED_FOR_ACCOUNT,
         IS_CLOUD_ENABLED_FOR_ACCOUNT_DETOUR,
         true
     );
