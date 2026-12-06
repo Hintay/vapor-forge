@@ -9,7 +9,7 @@ use vapor_forge_patterns::macho::is_macho;
 use vapor_forge_patterns::recipe::{Locate, Table};
 use vapor_forge_patterns::registry::{
     parse_toml_patterns, parse_toml_table, FollowMode, PatternArchitecture, PatternRegistry,
-    PatternVariantLookup, RuntimePatternEntry, SteamBinaryFamily,
+    PatternTarget, PatternVariantLookup, RuntimePatternEntry, SteamBinaryFamily,
 };
 use vapor_forge_patterns::scan::{
     scan_code, CodeView, ModuleScanReport, PatternRef, PatternScanEntry,
@@ -153,6 +153,8 @@ struct PatternSet {
     table: Table,
     /// The targets a hotfix changes.
     hotfix: Vec<String>,
+    /// The Windows table of a hotfix, when one is given for Windows.
+    win64_hotfix: Option<PatternRegistry>,
 }
 
 impl PatternSet {
@@ -162,7 +164,9 @@ impl PatternSet {
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             let registry = PatternRegistry::from_hotfix_text_any_family(&text)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
-            return Self::from_registry(&registry, format!("hotfix={}", path.display()));
+            let mut set = Self::from_registry(&registry, format!("hotfix={}", path.display()))?;
+            set.win64_hotfix = PatternRegistry::from_hotfix_text(&text, WIN64).ok();
+            return Ok(set);
         }
 
         if let Some(arch) = args.arch {
@@ -210,6 +214,7 @@ impl PatternSet {
             entries,
             table,
             hotfix,
+            win64_hotfix: None,
         })
     }
 
@@ -232,6 +237,7 @@ impl PatternSet {
             entries,
             table,
             hotfix: Vec::new(),
+            win64_hotfix: None,
         })
     }
 
@@ -322,6 +328,9 @@ impl From<(String, RuntimePatternEntry)> for ScanEntry {
 
 fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool, String> {
     let data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if data.starts_with(b"MZ") {
+        return scan_pe_module(module, path, &data, patterns);
+    }
     if is_macho(&data) || ElfImage::parse(&data).is_ok_and(|image| image.is_aarch64()) {
         return scan_arm64_module(module, path, &data, patterns);
     }
@@ -515,6 +524,132 @@ fn resolved_targets(report: &ModuleScanReport) -> impl Iterator<Item = (&str, us
 /// Resolve every pattern against an arm64 library (the arm64 slice of a
 /// Mach-O file, or an AArch64 ELF) and check each resolved body with its
 /// arm64 validator.
+const WIN64: PatternTarget = PatternTarget {
+    architecture: PatternArchitecture::Win64,
+    binary_family: SteamBinaryFamily::Ordinary,
+};
+
+/// Locate every target of a Windows module through `win_targets`, which
+/// checks each one, and report it. Fails when a target is not located.
+fn scan_pe_module(
+    module: &str,
+    path: &Path,
+    data: &[u8],
+    patterns: &PatternSet,
+) -> Result<bool, String> {
+    use vapor_forge_patterns::msvc_vtable::PeImage;
+    use vapor_forge_patterns::win_targets::Analysis;
+
+    let image = PeImage::from_file(data).map_err(|error| format!("{}: {error}", path.display()))?;
+    let analysis = Analysis::new(&image)?;
+    let shipped;
+    let registry = match &patterns.win64_hotfix {
+        Some(registry) => registry,
+        None => {
+            shipped = PatternRegistry::embedded_for_target(WIN64);
+            &shipped
+        }
+    };
+    println!(
+        "{}: {} source={} arch=x86_64 PE",
+        module,
+        path.display(),
+        patterns.source
+    );
+    let mut failed = false;
+    let mut report = |name: &str, located: Result<String, &String>| match located {
+        Ok(detail) => println!("  OK   {name:<58} {detail}"),
+        Err(error) => {
+            failed = true;
+            println!("  FAIL {name:<58} required ({error})");
+        }
+    };
+    let rva = |rva: &u32| format!("rva=0x{rva:x}");
+    match module {
+        "steamui" => {
+            let targets = analysis.resolve_steamui(registry);
+            for (name, located) in targets.functions.iter() {
+                report(name, located.as_ref().map(rva));
+            }
+            report(
+                "RepeatedField<uint32>",
+                targets
+                    .repeated_field
+                    .as_ref()
+                    .map(|field| format!("add=0x{:x} reserve=0x{:x}", field.add, field.reserve)),
+            );
+            report(
+                "CHTMLWindow",
+                targets
+                    .html_window
+                    .as_ref()
+                    .map(|window| format!("execute_js=0x{:x}", window.execute_javascript)),
+            );
+        }
+        _ => {
+            let targets = analysis.resolve(registry);
+            for (name, located) in targets.functions.iter() {
+                report(name, located.as_ref().map(rva));
+            }
+            report(
+                "CNetPacket::Init layout",
+                targets
+                    .cnet_packet_init
+                    .as_ref()
+                    .map(|(_, fields)| format!("{fields:?}")),
+            );
+            report(
+                "LoadDepotDecryptionKey calls",
+                targets.load_depot_key.as_ref().map(|(_, calls)| {
+                    format!(
+                        "ensure_capacity=0x{:x} seek_put=0x{:x}",
+                        calls.ensure_capacity, calls.seek_put
+                    )
+                }),
+            );
+            report(
+                "current pipe AppID",
+                targets.current_app.as_ref().map(|site| {
+                    format!("engine=0x{:x} helper=0x{:x}", site.engine_slot, site.helper)
+                }),
+            );
+            report(
+                "proxy vtables",
+                targets.proxy_vtables.as_ref().map(|vtables| {
+                    format!(
+                        "user=0x{:x} stats=0x{:x} config=0x{:x}",
+                        vtables.user, vtables.stats, vtables.config_store
+                    )
+                }),
+            );
+            report(
+                "app-info lookup",
+                targets
+                    .app_info
+                    .as_ref()
+                    .map(|lookup| format!("{lookup:x?}")),
+            );
+            report(
+                "cloud HTTP",
+                targets
+                    .cloud_http
+                    .as_ref()
+                    .map(|http| format!("start=0x{:x}", http.start)),
+            );
+            report(
+                "native delivery",
+                targets.native_delivery.as_ref().map(|delivery| {
+                    format!(
+                        "alloc=0x{:x} release=0x{:x}",
+                        delivery.packet_alloc, delivery.packet_release
+                    )
+                }),
+            );
+        }
+    }
+    Ok(failed)
+}
+
 fn scan_arm64_module(
     module: &str,
     path: &Path,
