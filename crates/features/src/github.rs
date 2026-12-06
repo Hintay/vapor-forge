@@ -11,6 +11,9 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 /// few megabytes when the head is far ahead.
 const MAX_COMPARE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RELEASE_BYTES: u64 = 1024 * 1024;
+/// Releases listed when pre-releases count; the newest comes first.
+const RELEASE_PAGE: usize = 10;
+const MAX_RELEASE_LIST_BYTES: u64 = RELEASE_PAGE as u64 * MAX_RELEASE_BYTES;
 
 /// The repository Vapor Forge is published from.
 pub(crate) const OWNER: &str = "Hintay";
@@ -40,7 +43,7 @@ pub(crate) enum Ancestry {
     Unknown,
 }
 
-/// The latest published release, excluding drafts and prereleases.
+/// A published release.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub(crate) struct Release {
     pub tag_name: String,
@@ -69,11 +72,38 @@ pub(crate) fn compare(owner: &str, repo: &str, base: &str, head: &str) -> Result
     })
 }
 
-/// The repository's latest release, or `None` when it has none.
+/// The repository's latest release, excluding drafts and pre-releases, or
+/// `None` when it has none.
 pub(crate) fn latest_release(owner: &str, repo: &str) -> Result<Option<Release>, String> {
     let url = format!("{API}/repos/{owner}/{repo}/releases/latest");
     get_json(&url, MAX_RELEASE_BYTES)
         .map_err(|error| format!("GitHub release query failed: {error}"))
+}
+
+/// The repository's newest release, pre-releases included and drafts
+/// excluded, or `None` when it has none.
+pub(crate) fn newest_release(owner: &str, repo: &str) -> Result<Option<Release>, String> {
+    let url = format!("{API}/repos/{owner}/{repo}/releases?per_page={RELEASE_PAGE}");
+    let listed: Option<Vec<ListedRelease>> = get_json(&url, MAX_RELEASE_LIST_BYTES)
+        .map_err(|error| format!("GitHub release query failed: {error}"))?;
+    Ok(first_published(listed.unwrap_or_default()))
+}
+
+/// A release as the release list gives it.
+#[derive(serde::Deserialize)]
+struct ListedRelease {
+    #[serde(flatten)]
+    release: Release,
+    #[serde(default)]
+    draft: bool,
+}
+
+/// The first release of a newest-first list that is not a draft.
+fn first_published(listed: Vec<ListedRelease>) -> Option<Release> {
+    listed
+        .into_iter()
+        .find(|listed| !listed.draft)
+        .map(|listed| listed.release)
 }
 
 /// Download a file of at most `limit` bytes.
@@ -270,6 +300,22 @@ fn get_json<T: serde::de::DeserializeOwned>(url: &str, limit: u64) -> Result<Opt
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_newest_non_draft_release_counts_with_pre_releases() {
+        let listed: Vec<ListedRelease> = serde_json::from_str(
+            r#"[
+                {"tag_name": "v0.4.0", "html_url": "u4", "draft": true, "prerelease": false},
+                {"tag_name": "v0.3.0-beta.1", "html_url": "u3", "body": "notes", "draft": false, "prerelease": true},
+                {"tag_name": "v0.2.0", "html_url": "u2", "draft": false, "prerelease": false}
+            ]"#,
+        )
+        .unwrap();
+        let release = first_published(listed).unwrap();
+        assert_eq!(release.tag_name, "v0.3.0-beta.1");
+        assert_eq!(release.body.as_deref(), Some("notes"));
+        assert!(first_published(Vec::new()).is_none());
+    }
     use super::*;
 
     #[test]

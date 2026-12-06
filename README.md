@@ -103,7 +103,7 @@ To install by hand instead, download `vapor-forge-<version>-macos-arm64.zip` fro
 
 ### Updates
 
-When a newer release is published, Vapor Forge announces it with a Steam notification at startup. Clicking it downloads the release, checks it against the signed release manifest, and replaces the installed files, which take effect after a Steam restart. `[toast] update = false` turns this off.
+When a newer release is published, Vapor Forge announces it with a Steam notification at startup. Clicking it downloads the release, checks it against the signed release manifest, and replaces the installed files, which take effect after a Steam restart. `[toast] update = false` turns this off, and `[toast] update_channel = "prerelease"` also offers pre-releases.
 
 ## Configuration
 

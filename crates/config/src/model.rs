@@ -55,6 +55,19 @@ pub struct ToastSection {
     /// Check GitHub for a newer published release at startup and announce it.
     #[serde(default = "default_true")]
     pub update: bool,
+    /// Which releases the update check offers.
+    #[serde(default)]
+    pub update_channel: UpdateChannel,
+}
+
+/// Releases the update check considers: published releases only, or
+/// pre-releases as well.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Release,
+    Prerelease,
 }
 
 /// Development-only local control API.
@@ -906,6 +919,7 @@ impl Default for ToastSection {
             enabled: true,
             init: true,
             update: true,
+            update_channel: UpdateChannel::Release,
         }
     }
 }

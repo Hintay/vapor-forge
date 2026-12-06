@@ -1,7 +1,7 @@
 use crate::template::{parse_commented_section_header, CommentedSectionHeader, TEMPLATE_EXAMPLES};
 use crate::{
     AppCategory, AppId, CloudBackendMode, ManifestProvider, ManifestResponseFormat, ManifestSource,
-    RuntimeConfig, TicketCacheMode, CONFIG_TEMPLATE,
+    RuntimeConfig, TicketCacheMode, UpdateChannel, CONFIG_TEMPLATE,
 };
 
 #[test]
@@ -12,7 +12,16 @@ fn parses_empty_config() {
     assert!(config.toast.enabled);
     assert!(config.toast.init);
     assert!(config.toast.update);
+    assert_eq!(config.toast.update_channel, UpdateChannel::Release);
     assert_eq!(config.debug.control_api, cfg!(debug_assertions));
+}
+
+#[test]
+fn parses_the_update_channel() {
+    let config: RuntimeConfig = toml::from_str("[toast]\nupdate_channel = \"prerelease\"")
+        .expect("pre-release channel should parse");
+    assert_eq!(config.toast.update_channel, UpdateChannel::Prerelease);
+    assert!(toml::from_str::<RuntimeConfig>("[toast]\nupdate_channel = \"nightly\"").is_err());
 }
 
 #[test]

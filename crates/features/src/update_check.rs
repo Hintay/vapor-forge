@@ -1,8 +1,9 @@
 //! Startup check for a newer published Vapor Forge release, and the in-client
 //! update it offers.
 //!
-//! The latest GitHub release counts as newer when its tag is ahead of the
-//! commit this build was made from. A build without a known commit, or one made
+//! The latest GitHub release, or with the pre-release channel the newest one,
+//! counts as newer when its tag is ahead of the commit this build was made
+//! from. A build without a known commit, or one made
 //! from a commit GitHub does not have, is never told to update. The offer is
 //! announced with a toast that opens the update dialog; the dialog starts the
 //! update by handing a random token back through the SteamUI bridge, and only
@@ -14,7 +15,7 @@ use std::sync::{Mutex, Once};
 
 use ring::rand::SecureRandom;
 use tracing::{debug, info, warn};
-use vapor_forge_config::RuntimeConfig;
+use vapor_forge_config::{RuntimeConfig, UpdateChannel};
 use vapor_forge_patterns::registry::EMBEDDED_COMMIT;
 
 use crate::github::{self, Ancestry, Release};
@@ -77,10 +78,15 @@ pub fn spawn(config: &RuntimeConfig, library_dir: Option<PathBuf>) {
             debug!("update-check: this build's commit is unknown");
             return;
         };
+        let channel = config.toast.update_channel;
+        let candidate = match channel {
+            UpdateChannel::Release => github::latest_release,
+            UpdateChannel::Prerelease => github::newest_release,
+        };
         let result = std::thread::Builder::new()
             .name("update-check".into())
             .spawn(move || {
-                match newer_release(commit, github::latest_release, |base, head| {
+                match newer_release(commit, candidate, |base, head| {
                     github::compare(github::OWNER, github::REPO, base, head)
                 }) {
                     Ok(Some(release)) => {
@@ -91,7 +97,7 @@ pub fn spawn(config: &RuntimeConfig, library_dir: Option<PathBuf>) {
                         );
                         publish_offer(release, library_dir, Phase::Offer, "");
                     }
-                    Ok(None) => debug!(commit, "update-check: no newer release"),
+                    Ok(None) => debug!(commit, ?channel, "update-check: no newer release"),
                     Err(error) => warn!(%error, "update-check: failed"),
                 }
             });
@@ -261,7 +267,7 @@ fn new_token() -> Option<String> {
     Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// The latest release when its tag is ahead of `commit`.
+/// The release `latest` gives when its tag is ahead of `commit`.
 fn newer_release(
     commit: &str,
     latest: impl FnOnce(&str, &str) -> Result<Option<Release>, String>,
