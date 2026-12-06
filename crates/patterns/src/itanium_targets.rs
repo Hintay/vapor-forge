@@ -288,6 +288,23 @@ pub fn check_copies(
     copies
 }
 
+/// For each recipe target of `module` that locates an interface
+/// implementation as it is: the offset from the class object to the `this`
+/// that implementation receives.
+pub fn receivers(image: &Image<'_>, table: &Table, module: &str) -> Vec<(String, u64)> {
+    table
+        .entries()
+        .iter()
+        .filter(|entry| entry.module == module)
+        .filter_map(|entry| match &entry.locate {
+            Locate::Recipe(recipe) => {
+                recipe::receiver(image, recipe).map(|receiver| (entry.name.clone(), receiver))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// What the recipes of `module` in `table` locate in the image file `data`,
 /// as scan report entries with offsets into `code`, the image's scanned code.
 /// `patterns` gives the address of a pattern-located target a recipe reads.

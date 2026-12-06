@@ -120,13 +120,6 @@ impl Evidence {
         }
     }
 
-    #[cfg(feature = "tools")]
-    fn reject(&mut self, label: &'static str, present: bool) {
-        if present {
-            self.missing.push(label);
-        }
-    }
-
     fn is_complete(&self) -> bool {
         self.missing.is_empty()
     }

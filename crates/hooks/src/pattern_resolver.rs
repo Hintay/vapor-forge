@@ -278,8 +278,14 @@ fn mapped_image(code: &CodeRegion) -> Result<(Image<'static>, u64), String> {
     mapped_module(name)
 }
 
-/// Addresses a table's recipes locate in a module.
-type Located = Vec<(String, Result<usize, String>)>;
+/// What a table's recipes locate in a module: each target's address, and for
+/// interface implementations the offset from the class object to the `this`
+/// each receives.
+#[derive(Default)]
+struct Located {
+    targets: Vec<(String, Result<usize, String>)>,
+    receivers: Vec<(String, usize)>,
+}
 
 /// What a table locates depends on the table and on the hotfix patterns its
 /// recipes read.
@@ -332,6 +338,41 @@ pub(crate) fn located_target(
     code: &CodeRegion,
     name: &str,
 ) -> Result<usize, String> {
+    with_located(registry, module, code, |located| {
+        match located.targets.iter().find(|(target, _)| target == name) {
+            Some((_, result)) => result.clone(),
+            None => Err("the target has neither a pattern nor a recipe".to_owned()),
+        }
+    })?
+}
+
+/// The offset from the class object to the `this` that target `name`, an
+/// interface implementation its recipe locates, receives.
+pub(crate) fn located_receiver(
+    registry: &PatternRegistry,
+    module: &str,
+    code: &CodeRegion,
+    name: &str,
+) -> Option<usize> {
+    with_located(registry, module, code, |located| {
+        located
+            .receivers
+            .iter()
+            .find(|(target, _)| target == name)
+            .map(|(_, receiver)| *receiver)
+    })
+    .ok()
+    .flatten()
+}
+
+/// Run `read` on what the registry's table locates in `module`, evaluating
+/// the table on first use.
+fn with_located<T>(
+    registry: &PatternRegistry,
+    module: &str,
+    code: &CodeRegion,
+    read: impl FnOnce(&Located) -> T,
+) -> Result<T, String> {
     let table = registry
         .table()
         .map_err(|error| format!("target table: {error}"))?;
@@ -354,10 +395,7 @@ pub(crate) fn located_target(
             located.len() - 1
         }
     };
-    match located[index].1.iter().find(|(target, _)| target == name) {
-        Some((_, result)) => result.clone(),
-        None => Err("the target has neither a pattern nor a recipe".to_owned()),
-    }
+    Ok(read(&located[index].1))
 }
 
 /// Evaluate every recipe of `module` in `table` against its mapping. A
@@ -378,13 +416,13 @@ fn locate_module(
         .iter()
         .any(|entry| entry.module == module && matches!(entry.locate, Locate::Recipe(_)))
     {
-        return Vec::new();
+        return Located::default();
     }
     let (image, slide) = match mapped_image(code) {
         Ok(mapped) => mapped,
         Err(error) => {
             warn!(module, %error, "recipes: the module mapping is unreadable");
-            return Vec::new();
+            return Located::default();
         }
     };
     let absolute = |address: u64| {
@@ -410,7 +448,7 @@ fn locate_module(
             .map(|address| (address as u64).wrapping_sub(slide))
             .ok_or_else(|| format!("the patterns of {name} did not resolve"))
     };
-    let located: Located = itanium_targets::locate(&image, table, module, &check, &patterns)
+    let targets: Vec<_> = itanium_targets::locate(&image, table, module, &check, &patterns)
         .into_iter()
         .map(|(name, result)| {
             let address = result.and_then(|address| {
@@ -419,17 +457,21 @@ fn locate_module(
             (name, address)
         })
         .collect();
+    let receivers = itanium_targets::receivers(&image, table, module)
+        .into_iter()
+        .filter_map(|(name, receiver)| Some((name, usize::try_from(receiver).ok()?)))
+        .collect();
     let index = image.reference_counts();
     drop(image);
     info!(
         module,
-        targets = located.len(),
-        located = located.iter().filter(|(_, result)| result.is_ok()).count(),
+        targets = targets.len(),
+        located = targets.iter().filter(|(_, result)| result.is_ok()).count(),
         index_entries = index.map_or(0, |(loads, calls)| loads + calls),
         elapsed_ms = started.elapsed().as_millis() as u64,
         "recipes evaluated"
     );
-    located
+    Located { targets, receivers }
 }
 
 /// Resolve through the shared scan pipeline, which knows arm64 encodings and

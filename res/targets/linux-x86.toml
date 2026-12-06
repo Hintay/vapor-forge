@@ -152,6 +152,28 @@ locate = { proxy_method = { interface = "IClientRemoteStorage", method = "SetClo
 [steamclient."IClientRemoteStorageMap::IsCloudEnabledForAccount"]
 locate = { proxy_method = { interface = "IClientRemoteStorage", method = "IsCloudEnabledForAccount" } }
 
+# CUser's IClientUser implementations, behind the vtable entry when it is a
+# thunk.
+[steamclient."CUser::GetSteamID"]
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "GetSteamID" } }
+
+[steamclient."IClientUser::RequiresLegacyCDKey"]
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "RequiresLegacyCDKey" } }
+
+[steamclient."IClientUser::GetAppOwnershipTicketExtendedData"]
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "GetAppOwnershipTicketExtendedData" } }
+
+[steamclient."IClientUser::BUpdateAppOwnershipTicket"]
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "BUpdateAppOwnershipTicket" }, calls = "CUser::CheckAppOwnership" }
+
+[steamclient."IClientUser::GetEncryptedAppTicket"]
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "GetEncryptedAppTicket" } }
+
+# The ticket check the IsUserSubscribedAppInTicket adapter forwards to, with
+# the caller's game ID it builds.
+[steamclient."CUser::IsUserSubscribedAppInTicket"]
+locate = { callee_of = { impl = { class = "CUser", interface = "IClientUser", method = "IsUserSubscribedAppInTicket" } }, predicate = "validated" }
+
 # CSteamEngine's IClientUtils::GetAppID, which the IPC dispatcher reaches
 # through the IClientUtils subobject.
 [steamclient."CSteamEngine::GetAppID"]

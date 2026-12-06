@@ -46,6 +46,25 @@ pub fn evaluate<'a>(
     Evaluation { host, resolved }.recipe(recipe)
 }
 
+/// For a recipe that locates an interface implementation as it is, with no
+/// map: the offset from the class object to the `this` that implementation
+/// receives (see [`Image::implementation_receiver`]).
+pub fn receiver(image: &Image<'_>, recipe: &Recipe) -> Option<u64> {
+    if recipe.map.is_some() {
+        return None;
+    }
+    recipe.sources.iter().find_map(|source| match source {
+        Source::Impl(implementation) => image
+            .implementation_receiver(
+                &implementation.class,
+                &implementation.interface,
+                &implementation.method,
+            )
+            .ok(),
+        _ => None,
+    })
+}
+
 /// The candidates `recipe`'s pick settles among, ascending: what its
 /// sources, map and filters leave.
 pub fn candidates<'a>(

@@ -279,6 +279,319 @@ pub fn resolve_get_steam_id_implementation(
     validate_get_steam_id(code, target, bitness).then_some(target)
 }
 
+fn has_seq(bytes: &[u8], needle: &[u8]) -> bool {
+    bytes.windows(needle.len()).any(|window| window == needle)
+}
+
+/// Whether `bytes` holds `prefix`, any four bytes, then `suffix`.
+fn has_seq_around_dword(bytes: &[u8], prefix: &[u8], suffix: &[u8]) -> bool {
+    let width = prefix.len() + 4 + suffix.len();
+    bytes
+        .windows(width)
+        .any(|window| window.starts_with(prefix) && window.ends_with(suffix))
+}
+
+/// `CUser::GetAppOwnershipTicketExtendedData` looks the app's ticket up,
+/// returns 0 when there is none, and compares the ticket's size, a dword of
+/// the record found, with the caller's buffer size before copying: a call,
+/// `test` of its result and a conditional jump, a load through the result and
+/// a `cmp` of the loaded size followed by a signed branch.
+pub fn validate_ticket_ext_data(code: &[u8], offset: usize, bitness: u32) -> bool {
+    let Some(bytes) = bounded(code, offset, 0x100) else {
+        return false;
+    };
+    let instructions: Vec<Instruction> =
+        Decoder::with_ip(bitness, bytes, offset as u64, DecoderOptions::NONE)
+            .into_iter()
+            .take_while(|instruction| !instruction.is_invalid())
+            .collect();
+    let result = if bitness == 64 {
+        Register::RAX
+    } else {
+        Register::EAX
+    };
+    // x86 callers pop the stack arguments right after the call.
+    let pops_arguments = |instruction: &Instruction| {
+        instruction.mnemonic() == Mnemonic::Add
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register() == Register::ESP
+    };
+    instructions.iter().enumerate().any(|(index, call)| {
+        if call.flow_control() != FlowControl::Call {
+            return false;
+        }
+        let after = &instructions[index + 1..];
+        let after = match after.split_first() {
+            Some((first, rest)) if pops_arguments(first) => rest,
+            _ => after,
+        };
+        let [test, branch, rest @ ..] = after else {
+            return false;
+        };
+        let rest = &rest[..rest.len().min(7)];
+        let found = test.mnemonic() == Mnemonic::Test
+            && test.op0_kind() == OpKind::Register
+            && test.op0_register() == result
+            && test.op1_kind() == OpKind::Register
+            && test.op1_register() == result
+            && branch.flow_control() == FlowControl::ConditionalBranch;
+        found && compares_record_size(rest, result)
+    })
+}
+
+/// A dword load through `record` followed by a `cmp` of the loaded register
+/// and a signed conditional branch.
+fn compares_record_size(instructions: &[Instruction], record: Register) -> bool {
+    let Some((index, size)) = instructions.iter().enumerate().find_map(|(index, load)| {
+        (matches!(load.mnemonic(), Mnemonic::Mov | Mnemonic::Movsxd)
+            && load.op0_kind() == OpKind::Register
+            && load.op1_kind() == OpKind::Memory
+            && load.memory_base() == record
+            && load.memory_index() == Register::None
+            && (0x8..0x40).contains(&load.memory_displacement64()))
+        .then(|| (index, load.op0_register().full_register32()))
+    }) else {
+        return false;
+    };
+    instructions[index + 1..].windows(2).any(|pair| {
+        let [compare, branch] = pair else {
+            return false;
+        };
+        compare.mnemonic() == Mnemonic::Cmp
+            && (0..compare.op_count()).any(|operand| {
+                compare.op_kind(operand) == OpKind::Register
+                    && compare.op_register(operand).full_register32() == size
+            })
+            && matches!(
+                branch.mnemonic(),
+                Mnemonic::Jle | Mnemonic::Jg | Mnemonic::Jl | Mnemonic::Jge
+            )
+    })
+}
+
+/// `CUser::BUpdateAppOwnershipTicket(this, app, only_if_stale)` tests the
+/// stale flag, compares the logon state with 4 and marks a request id unset
+/// (-1). The state field moves with the `this` the function receives, so only
+/// the comparison is pinned, not its offset.
+pub fn validate_update_ticket(code: &[u8], offset: usize, bitness: u32) -> bool {
+    if bitness == 64 {
+        let Some(bytes) = bounded(code, offset, 0x330) else {
+            return false;
+        };
+        // test dl, dl; cmp dword [rbx + disp], 4; mov dword [rsp + disp8], -1
+        has_seq(bytes, &[0x84, 0xd2])
+            && has_seq_around_dword(bytes, &[0x83, 0xbb], &[0x04])
+            && bytes
+                .windows(8)
+                .any(|window| window.starts_with(&[0xc7, 0x44, 0x24]) && window[4..] == [0xff; 4])
+    } else {
+        let Some(bytes) = bounded(code, offset, 0x280) else {
+            return false;
+        };
+        // cmp byte [ebp + 0x10], 0; mov dword [ebp + disp8], -1
+        has_seq(bytes, &[0x80, 0x7d, 0x10, 0x00])
+            && bytes
+                .windows(7)
+                .any(|window| window[..2] == [0xc7, 0x45] && window[3..] == [0xff; 4])
+    }
+}
+
+/// `CUser::GetEncryptedAppTicket` looks the app up in the encrypted-ticket
+/// map: it reads the map's root and storage, `distance` apart, then indexes
+/// the node storage and takes the ticket payload.
+pub fn validate_get_encrypted_ticket(code: &[u8], offset: usize, bitness: u32) -> bool {
+    let Some(bytes) = bounded(code, offset, 0x160) else {
+        return false;
+    };
+    if bitness != 64 {
+        return reads_encrypted_ticket_map32(bytes, offset);
+    }
+    // movsxd rdx, [r13 + root]; mov rcx, [r13 + root + 0x18];
+    // lea rdx, [rdx + rdx * 2]; shl rdx, 5; lea r13, [rdx + 0x20]
+    let reachable = reachable_offsets(bytes, offset, bitness);
+    ticket_map_reads(bytes, &[0x49, 0x63, 0x95], &[0x49, 0x8b, 0x8d], 0x18)
+        .iter()
+        .any(|(root, storage)| {
+            ordered_reachable(
+                bytes,
+                &reachable,
+                &[
+                    root,
+                    storage,
+                    &[0x48, 0x8d, 0x14, 0x52, 0x48, 0xc1, 0xe2, 0x05],
+                    &[0x4c, 0x8d, 0x6a, 0x20],
+                ],
+            )
+        })
+}
+
+/// The x86 lookup reads the map's root and, 0x14 further, its storage
+/// through one base register, then scales an index by the 0x44-byte node.
+fn reads_encrypted_ticket_map32(bytes: &[u8], offset: usize) -> bool {
+    let instructions: Vec<Instruction> =
+        Decoder::with_ip(32, bytes, offset as u64, DecoderOptions::NONE)
+            .into_iter()
+            .take_while(|instruction| !instruction.is_invalid())
+            .collect();
+    let field_load = |instruction: &Instruction| {
+        (instruction.mnemonic() == Mnemonic::Mov
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Memory
+            && instruction.memory_index() == Register::None
+            && instruction.memory_base() != Register::ESP)
+            .then(|| {
+                (
+                    instruction.memory_base(),
+                    instruction.memory_displacement32(),
+                )
+            })
+    };
+    instructions.iter().enumerate().any(|(index, root)| {
+        let Some((base, root)) =
+            field_load(root).filter(|&(_, root)| (0x1000..0x10000).contains(&root))
+        else {
+            return false;
+        };
+        let rest = &instructions[index + 1..];
+        let Some(storage) = rest
+            .iter()
+            .position(|load| field_load(load) == Some((base, root + 0x14)))
+        else {
+            return false;
+        };
+        rest[storage + 1..].iter().any(|scale| {
+            scale.mnemonic() == Mnemonic::Imul
+                && scale.op_count() == 3
+                && scale.immediate32() == 0x44
+        })
+    })
+}
+
+/// The ticket check behind `IClientUser::IsUserSubscribedAppInTicket`
+/// filters the ticket status with `and edx, ~2; cmp edx, 1` and returns the
+/// license result 0, 1 or 2; it writes no `CUser` state.
+pub fn validate_ticket_check(code: &[u8], offset: usize, bitness: u32) -> bool {
+    let status_filter = [0x83, 0xe2, 0xfd, 0x83, 0xfa, 0x01];
+    if bitness == 64 {
+        let Some(bytes) = bounded(code, offset, 0x140) else {
+            return false;
+        };
+        let old_returns = has_seq(bytes, &[0xbe, 0x02, 0x00, 0x00, 0x00])
+            && has_seq(bytes, &[0xbe, 0x01, 0x00, 0x00, 0x00])
+            && has_seq(bytes, &[0x31, 0xf6]);
+        let current_returns = has_seq(bytes, &[0x41, 0xb8, 0x02, 0x00, 0x00, 0x00])
+            && has_seq(bytes, &[0x41, 0xb8, 0x01, 0x00, 0x00, 0x00])
+            && has_seq(bytes, &[0x45, 0x31, 0xc0]);
+        has_seq(bytes, &status_filter)
+            && (old_returns || current_returns)
+            && !has_seq(bytes, &[0x41, 0x89, 0x95, 0x60, 0x1f, 0x00, 0x00])
+    } else {
+        let Some(bytes) = bounded(code, offset, 0x1f0) else {
+            return false;
+        };
+        // mov dword [esp + disp8], result
+        let stores_result = |value: u8| {
+            bytes.windows(8).any(|window| {
+                window[..3] == [0xc7, 0x44, 0x24] && window[4] == value && window[5..] == [0, 0, 0]
+            })
+        };
+        has_seq(bytes, &status_filter)
+            && [0u8, 1, 2].into_iter().all(stores_result)
+            && !has_seq(bytes, &[0x89, 0x81, 0x84, 0x18, 0x00, 0x00])
+    }
+}
+
+/// The encrypted-ticket map's root and storage reads, `distance` apart.
+/// Builds move the map inside `CUser` but keep that distance, so each root
+/// read found in the body yields the storage read that has to follow it.
+fn ticket_map_reads(
+    bytes: &[u8],
+    root_prefix: &[u8],
+    storage_prefix: &[u8],
+    distance: u32,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let width = root_prefix.len() + 4;
+    let mut roots = bytes
+        .windows(width)
+        .filter(|window| window.starts_with(root_prefix))
+        .filter_map(|window| {
+            let root = u32::from_le_bytes(window[root_prefix.len()..].try_into().ok()?);
+            (0x1000..0x10000).contains(&root).then_some(root)
+        })
+        .collect::<Vec<_>>();
+    roots.sort_unstable();
+    roots.dedup();
+    roots
+        .into_iter()
+        .map(|root| {
+            (
+                [root_prefix, &root.to_le_bytes()].concat(),
+                [storage_prefix, &(root + distance).to_le_bytes()].concat(),
+            )
+        })
+        .collect()
+}
+
+/// Whether `needles` occur in order, each at a reachable instruction.
+fn ordered_reachable(
+    bytes: &[u8],
+    reachable: &std::collections::HashSet<usize>,
+    needles: &[&[u8]],
+) -> bool {
+    let mut cursor = 0usize;
+    for &needle in needles {
+        let Some(position) = bytes
+            .windows(needle.len())
+            .enumerate()
+            .skip(cursor)
+            .find_map(|(position, window)| {
+                (window == needle && reachable.contains(&position)).then_some(position)
+            })
+        else {
+            return false;
+        };
+        cursor = position.saturating_add(needle.len());
+    }
+    true
+}
+
+/// Offsets into `bytes` of the instructions reachable from its start.
+fn reachable_offsets(bytes: &[u8], ip: usize, bitness: u32) -> std::collections::HashSet<usize> {
+    let mut pending = vec![0usize];
+    let mut reachable = std::collections::HashSet::new();
+    while let Some(offset) = pending.pop() {
+        if offset >= bytes.len() || !reachable.insert(offset) {
+            continue;
+        }
+        let mut decoder = Decoder::with_ip(
+            bitness,
+            &bytes[offset..],
+            ip.saturating_add(offset) as u64,
+            DecoderOptions::NONE,
+        );
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            continue;
+        }
+        let next = offset.saturating_add(instruction.len());
+        let branch = instruction
+            .near_branch_target()
+            .checked_sub(ip as u64)
+            .and_then(|target| usize::try_from(target).ok())
+            .filter(|&target| target < bytes.len());
+        match instruction.flow_control() {
+            FlowControl::Return | FlowControl::IndirectBranch => {}
+            FlowControl::UnconditionalBranch => pending.extend(branch),
+            FlowControl::ConditionalBranch => {
+                pending.push(next);
+                pending.extend(branch);
+            }
+            _ => pending.push(next),
+        }
+    }
+    reachable
+}
+
 /// arm64 forms of the adapter resolution. A secondary-base thunk is
 /// `mov xN, #-adjust; add x0, x0, xN; b implementation` (or `sub x0, x0,
 /// #adjust; b implementation`).
@@ -431,10 +744,67 @@ pub mod arm64 {
     /// four out-parameters.
     pub fn resolve_ticket_ext_data(code: &[u8], entry: usize) -> Option<usize> {
         let target = implementation(code, entry);
-        let steps = trace(code, target, 0x100);
-        (2..=7)
-            .all(|argument| retains(&steps, argument))
-            .then_some(target)
+        validate_ticket_ext_data(code, target).then_some(target)
+    }
+
+    /// See [`resolve_ticket_ext_data`].
+    pub fn validate_ticket_ext_data(code: &[u8], offset: usize) -> bool {
+        let steps = trace(code, offset, 0x100);
+        (2..=7).all(|argument| retains(&steps, argument))
+    }
+
+    /// `CUser::BUpdateAppOwnershipTicket(this, app, only_if_stale)` keeps the
+    /// app and tests the stale flag.
+    pub fn validate_update_ticket(code: &[u8], offset: usize) -> bool {
+        let steps = trace(code, offset, 0x200);
+        retains(&steps, 1) && tests_stale_flag(&steps)
+    }
+
+    fn tests_stale_flag(steps: &[crate::arm64::Step]) -> bool {
+        steps.iter().filter(|step| step.reachable).any(|step| {
+            matches!(step.insn, Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. } | Insn::TstImm { rn: rt, .. }
+                if step.origin(rt) == Some(Origin::Argument(2)))
+        })
+    }
+
+    /// The ticket check behind `IClientUser::IsUserSubscribedAppInTicket`
+    /// accepts a ticket status of 1 or 3, `and w, w, #~2; cmp w, #1` (GCC)
+    /// or `orr w, w, #2; cmp w, #3` (clang), and returns the license result
+    /// 1 or 2 (or 0).
+    pub fn validate_ticket_check(code: &[u8], offset: usize) -> bool {
+        let steps = trace(code, offset, 0x200);
+        let reachable = || steps.iter().filter(|step| step.reachable);
+        let filtered = reachable().filter_map(|step| match step.insn {
+            Insn::AndImm { rd, imm, .. } if imm as u32 == !2 => Some((rd, 1)),
+            Insn::OrrImm { rd, imm: 2, .. } => Some((rd, 3)),
+            _ => None,
+        });
+        let status_filter = filtered.into_iter().any(|(status, accepted)| {
+            reachable().any(
+                |step| matches!(step.insn, Insn::CmpImm { rn, imm } if rn == status && imm == accepted),
+            )
+        });
+        let returns = |value: u64| {
+            reachable().any(
+                |step| matches!(step.insn, Insn::MovImm { value: moved, .. } if moved == value),
+            )
+        };
+        status_filter && returns(1) && returns(2)
+    }
+
+    /// `CUser::GetEncryptedAppTicket(this, ticket, max, used)` rejects a null
+    /// `used` pointer first and keeps all three arguments.
+    pub fn validate_get_encrypted_ticket(code: &[u8], offset: usize) -> bool {
+        let steps = trace(code, offset, 0x100);
+        let null_check = steps
+            .iter()
+            .filter(|step| step.reachable)
+            .take(8)
+            .any(|step| {
+                matches!(step.insn, Insn::Cbz { rt, nonzero: false, .. }
+                if step.origin(rt) == Some(Origin::Argument(3)))
+            });
+        null_check && (1..=3).all(|argument| retains(&steps, argument))
     }
 
     /// `CUser::BUpdateAppOwnershipTicket(this, app, only_if_stale)` behind the
@@ -448,10 +818,7 @@ pub mod arm64 {
     ) -> Option<usize> {
         let target = implementation(code, entry);
         let steps = trace(code, target, 0x200);
-        let tests_flag = steps.iter().filter(|step| step.reachable).any(|step| {
-            matches!(step.insn, Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. } | Insn::TstImm { rn: rt, .. }
-                if step.origin(rt) == Some(Origin::Argument(2)))
-        });
+        let tests_flag = tests_stale_flag(&steps);
         // Asks CheckAppOwnership directly or through a helper it passes
         // `(this, app)` to.
         let checks_ownership = calls(&steps).any(|(step, callee)| {
@@ -469,16 +836,7 @@ pub mod arm64 {
     /// keeps all three arguments.
     pub fn resolve_get_encrypted_ticket(code: &[u8], entry: usize) -> Option<usize> {
         let target = implementation(code, entry);
-        let steps = trace(code, target, 0x100);
-        let null_check = steps
-            .iter()
-            .filter(|step| step.reachable)
-            .take(8)
-            .any(|step| {
-                matches!(step.insn, Insn::Cbz { rt, nonzero: false, .. }
-                if step.origin(rt) == Some(Origin::Argument(3)))
-            });
-        (null_check && (1..=3).all(|argument| retains(&steps, argument))).then_some(target)
+        validate_get_encrypted_ticket(code, target).then_some(target)
     }
 
     /// `CUser::IsUserSubscribedAppInTicket(this, steam_id, app)` behind the

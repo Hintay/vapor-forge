@@ -262,132 +262,6 @@ fn set_api_call_result_abi_holds(code: &CodeRegion, addr: usize) -> bool {
     true
 }
 
-/// A detour of `CUser`'s implementation of `IClientUser::public_method`, and
-/// the offset from the `CUser` to the `this` it receives: the `IClientUser`
-/// subobject's when the hook is on the vtable entry, 0 when it is on the
-/// implementation behind a thunk.
-fn resolve_cuser_adapter<F: vapor_forge_hook_engine::detour::HookFn>(
-    code: &CodeRegion,
-    name: &str,
-    public_method: &str,
-    check_ownership: Option<usize>,
-    replacement: F,
-) -> Option<(PendingDetour<F>, usize)> {
-    let slots = crate::vtable_scan::slots_of("IClientUser", public_method);
-    if slots.len() != 1 {
-        error!(
-            hook = name,
-            public_method,
-            found = slots.len(),
-            "CUser adapter slot lookup failed"
-        );
-        return None;
-    }
-    let public_slot = slots[0];
-    // Pick the CUser secondary vtable whose slot count matches the IClientUser
-    // interface width, then take its entry at public_slot.
-    let Some(iface_slot_count) = crate::vtable_scan::interface_slot_count("IClientUser") else {
-        error!(
-            hook = name,
-            public_method, "IClientUser interface width unknown; cannot resolve CUser adapter"
-        );
-        return None;
-    };
-    let candidates = crate::vtable_scan::class_method_candidates("CUser")
-        .into_iter()
-        .filter(|candidate| candidate.offset_to_top < 0)
-        .collect::<Vec<_>>();
-    let mut by_slot = candidates
-        .iter()
-        .copied()
-        .filter(|candidate| candidate.slot == public_slot)
-        .filter(|candidate| vtable_slot_count(&candidates, candidate.vtable_va) == iface_slot_count)
-        .filter_map(|candidate| {
-            let implementation = crate::client::ticket_adapter::resolve_adapter_implementation(
-                code,
-                name,
-                candidate.func_va,
-                check_ownership,
-                candidate.offset_to_top.unsigned_abs(),
-            );
-            let implementation =
-                adapter_target_or_fallback(name, candidate.func_va, implementation)?;
-            Some((candidate, implementation))
-        })
-        .collect::<Vec<_>>();
-    by_slot.sort_by_key(|(_, implementation)| *implementation);
-    by_slot.dedup_by_key(|(_, implementation)| *implementation);
-
-    if by_slot.len() != 1 {
-        error!(
-            hook = name,
-            public_method,
-            public_slot,
-            iface_slot_count,
-            found = by_slot.len(),
-            "CUser adapter slot resolution did not produce a unique target"
-        );
-        return None;
-    }
-    let (candidate, implementation) = by_slot[0];
-    debug!(
-        hook = name,
-        public_method,
-        public_slot,
-        offset_to_top = candidate.offset_to_top,
-        vtable = format_args!("0x{:x}", candidate.vtable_va),
-        adapter = format_args!("0x{:x}", candidate.func_va),
-        target = format_args!("0x{implementation:x}"),
-        "CUser adapter resolved from vtable"
-    );
-    let receiver = if implementation == candidate.func_va {
-        candidate.offset_to_top.unsigned_abs()
-    } else {
-        0
-    };
-    resolve_from_address(code, name, implementation, replacement).map(|detour| (detour, receiver))
-}
-
-fn adapter_target_or_fallback(
-    name: &str,
-    func_va: usize,
-    implementation: Option<usize>,
-) -> Option<usize> {
-    // IsUserSubscribedAppInTicket's wrapper has a different ABI than the
-    // implementation, and GetSteamID depends on its validated return
-    // convention, so neither falls back to an unvalidated entry. On arm64 the
-    // entry is a bare thunk that receives the IClientUser pointer, while the
-    // ticket hooks pass their receiver to each other as `CUser`, so no hook
-    // falls back there.
-    if cfg!(target_arch = "aarch64") {
-        return implementation;
-    }
-    match implementation {
-        Some(implementation) => Some(implementation),
-        None if matches!(
-            name,
-            crate::client::ticket::IS_SUBSCRIBED_IN_TICKET_NAME
-                | crate::client::user::CUSER_GET_STEAM_ID_NAME
-        ) =>
-        {
-            None
-        }
-        None => Some(func_va),
-    }
-}
-
-fn vtable_slot_count(
-    candidates: &[crate::vtable_scan::MethodCandidate],
-    vtable_va: usize,
-) -> usize {
-    candidates
-        .iter()
-        .filter(|candidate| candidate.vtable_va == vtable_va)
-        .map(|candidate| candidate.slot + 1)
-        .max()
-        .unwrap_or(0)
-}
-
 /// Locate and install the steamclient hooks.
 pub(super) fn install_steamclient() {
     let code = match get_steamclient_code() {
@@ -498,72 +372,40 @@ pub(super) fn install_steamclient() {
     );
     crate::client::current_app::resolve(&code);
     let d_get_pkg_info = super::package_info::create_detour();
-    let check_ownership = d_ownership.as_ref().map(|detour| detour.callee_addr);
-    let ticket_ext = resolve_cuser_adapter(
-        &code,
+    let mut d_ticket_ext = targets.detour(
         crate::client::ticket::TICKET_EXT_DATA_NAME,
-        "GetAppOwnershipTicketExtendedData",
-        check_ownership,
         crate::client::ticket::hk_ticket_ext_data as crate::client::ticket::TicketExtDataFn,
     );
-    let update_ticket = resolve_cuser_adapter(
-        &code,
+    let mut d_update_ticket = targets.detour(
         crate::client::ticket::UPDATE_TICKET_NAME,
-        "BUpdateAppOwnershipTicket",
-        check_ownership,
         crate::client::ticket::hk_update_ticket as crate::client::ticket::UpdateTicketFn,
     );
-    if let (Some((_, ticket_ext)), Some((_, update_ticket))) = (&ticket_ext, &update_ticket) {
-        crate::client::ticket::set_receivers(*ticket_ext, *update_ticket);
+    if let (Some(ticket_ext), Some(update_ticket)) = (
+        targets.receiver(crate::client::ticket::TICKET_EXT_DATA_NAME),
+        targets.receiver(crate::client::ticket::UPDATE_TICKET_NAME),
+    ) {
+        crate::client::ticket::set_receivers(ticket_ext, update_ticket);
     }
-    let mut d_ticket_ext = ticket_ext.map(|(detour, _)| detour);
-    let mut d_update_ticket = update_ticket.map(|(detour, _)| detour);
-    let mut d_is_sub_ticket = resolve_cuser_adapter(
-        &code,
+    let mut d_is_sub_ticket = targets.detour_as(
+        "CUser::IsUserSubscribedAppInTicket",
         crate::client::ticket::IS_SUBSCRIBED_IN_TICKET_NAME,
-        "IsUserSubscribedAppInTicket",
-        check_ownership,
         crate::client::ticket::hk_is_subscribed_in_ticket
             as crate::client::ticket::IsSubscribedInTicketFn,
-    )
-    .map(|(detour, _)| detour);
-    let mut d_get_enc = resolve_cuser_adapter(
-        &code,
+    );
+    let mut d_get_enc = targets.detour(
         crate::client::eticket::GET_ENCRYPTED_NAME,
-        "GetEncryptedAppTicket",
-        check_ownership,
         crate::client::eticket::hk_get_encrypted_app_ticket
             as crate::client::eticket::GetEncryptedAppTicketFn,
-    )
-    .map(|(detour, _)| detour);
-    let d_requires_legacy_cdkey = resolve_cuser_adapter(
-        &code,
+    );
+    let d_requires_legacy_cdkey = targets.detour(
         crate::client::legacy_cdkey::REQUIRES_LEGACY_CDKEY_NAME,
-        "RequiresLegacyCDKey",
-        check_ownership,
         crate::client::legacy_cdkey::hk_requires_legacy_cdkey
             as crate::client::legacy_cdkey::RequiresLegacyCdKeyFn,
-    )
-    .map(|(detour, _)| detour);
-    let mut d_cuser_get_steam_id = resolve_cuser_adapter(
-        &code,
+    );
+    let mut d_cuser_get_steam_id = targets.detour(
         crate::client::user::CUSER_GET_STEAM_ID_NAME,
-        "GetSteamID",
-        check_ownership,
         crate::client::user::hk_cuser_get_steam_id as crate::client::user::CUserGetSteamIdFn,
-    )
-    .map(|(detour, _)| detour)
-    .filter(|pending| {
-        let valid = crate::client::user::validate_cuser_get_steam_id(&code, pending.callee_addr);
-        if !valid {
-            error!(
-                hook = crate::client::user::CUSER_GET_STEAM_ID_NAME,
-                target = format_args!("0x{:x}", pending.callee_addr),
-                "CUser adapter is not the expected member read"
-            );
-        }
-        valid
-    });
+    );
     let mut d_build_depot = targets.detour(
         "BuildDepotDependency",
         crate::client::depot::hk_build_depot_dependency
@@ -1286,35 +1128,6 @@ pattern = "C3 C2 C1 C0"
                 .unwrap_err();
 
         assert!(error.contains("semantic validation failed"));
-    }
-
-    #[test]
-    fn adapter_target_rejects_unvalidated_get_steam_id_and_is_subscribed() {
-        assert_eq!(
-            adapter_target_or_fallback(crate::client::user::CUSER_GET_STEAM_ID_NAME, 0x1000, None),
-            None
-        );
-        assert_eq!(
-            adapter_target_or_fallback(
-                crate::client::user::CUSER_GET_STEAM_ID_NAME,
-                0x1000,
-                Some(0x2000),
-            ),
-            Some(0x2000)
-        );
-        assert_eq!(
-            adapter_target_or_fallback(
-                crate::client::ticket::IS_SUBSCRIBED_IN_TICKET_NAME,
-                0x1000,
-                None,
-            ),
-            None
-        );
-        // arm64 entries are bare thunks, so no hook falls back there.
-        assert_eq!(
-            adapter_target_or_fallback(crate::client::ticket::TICKET_EXT_DATA_NAME, 0x1000, None),
-            (!cfg!(target_arch = "aarch64")).then_some(0x1000)
-        );
     }
 }
 

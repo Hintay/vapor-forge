@@ -431,6 +431,7 @@ impl<'a> Analysis<'a> {
                     module: module.to_owned(),
                     table: Err(format!("target table: {error}")),
                     functions: BTreeMap::new(),
+                    receivers: BTreeMap::new(),
                 }
             }
         };
@@ -460,10 +461,21 @@ impl<'a> Analysis<'a> {
             });
             functions.insert(entry.name.clone(), result);
         }
+        let receivers = table
+            .entries()
+            .iter()
+            .filter(|entry| entry.module == module)
+            .filter_map(|entry| match &entry.locate {
+                Locate::Recipe(recipe) => recipe::receiver(&self.image, recipe)
+                    .map(|receiver| (entry.name.clone(), receiver as u32)),
+                _ => None,
+            })
+            .collect();
         LocatedTargets {
             module: module.to_owned(),
             table: Ok(table),
             functions,
+            receivers,
         }
     }
 
@@ -534,6 +546,9 @@ pub struct LocatedTargets {
     module: String,
     table: Result<Table, String>,
     functions: BTreeMap<String, Result<u32, String>>,
+    /// For targets that are interface implementations: the offset from the
+    /// class object to the `this` each receives.
+    receivers: BTreeMap<String, u32>,
 }
 
 impl LocatedTargets {
@@ -546,6 +561,12 @@ impl LocatedTargets {
             Some(result) => result.clone(),
             None => Err(format!("{name} is not declared as a located function")),
         }
+    }
+
+    /// The offset from the class object to the `this` target `name`
+    /// receives, when it is an interface implementation.
+    pub fn receiver(&self, name: &str) -> Option<u32> {
+        self.receivers.get(name).copied()
     }
 
     /// Every function target of the module, by name.

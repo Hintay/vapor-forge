@@ -17,7 +17,7 @@ use vapor_forge_patterns::scan::{
 use vapor_forge_patterns::validators::{
     self, scan_semantic_coverage,
     x86::report::{
-        scan_config_store_uint64_wrapper_abi, scan_cuser_adapters, scan_cuser_stats_adapters,
+        scan_config_store_uint64_wrapper_abi, scan_cuser_stats_adapters,
         scan_steamclient32_layouts, scan_steamclient64_layouts, scan_steamui32_layouts,
         scan_steamui64_layouts, scan_user_stats_wrapper_abi,
     },
@@ -364,7 +364,6 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
         failed |= scan_config_store_uint64_wrapper_abi(path);
         failed |= scan_user_stats_wrapper_abi(path, &data);
         failed |= scan_cuser_stats_adapters(path, segment.bytes, segment.vaddr, semantic_arch);
-        failed |= scan_cuser_adapters(path, segment.bytes, segment.vaddr, semantic_arch, &resolved);
     } else if module == "steamui" {
         failed |= match semantic_arch {
             SemanticArch::X86_64 => scan_steamui64_layouts(segment.bytes, segment.vaddr, &resolved),

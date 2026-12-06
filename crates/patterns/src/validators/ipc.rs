@@ -87,6 +87,36 @@ macro_rules! with_ipc_checks_x86 {
                 |code, offset| $crate::validators::ipc::member_lookup_x86($bits, code, offset),
                 "leaf member lookup through this",
             ),
+            SemanticCheck::new(
+                "CUser::GetSteamID",
+                |code, offset| $crate::validators::ipc::get_steam_id_x86($bits, code, offset),
+                "member copy + return",
+            ),
+            SemanticCheck::new(
+                "IClientUser::RequiresLegacyCDKey",
+                |code, offset| $crate::validators::ipc::requires_legacy_cdkey_x86($bits, code, offset),
+                "clears the has-key flag",
+            ),
+            SemanticCheck::new(
+                "IClientUser::GetAppOwnershipTicketExtendedData",
+                |code, offset| $crate::validators::ipc::ticket_ext_data_x86($bits, code, offset),
+                "ticket lookup + size check",
+            ),
+            SemanticCheck::new(
+                "IClientUser::BUpdateAppOwnershipTicket",
+                |code, offset| $crate::validators::ipc::update_ticket_x86($bits, code, offset),
+                "stale flag + logon state + unset request",
+            ),
+            SemanticCheck::new(
+                "IClientUser::GetEncryptedAppTicket",
+                |code, offset| $crate::validators::ipc::get_encrypted_ticket_x86($bits, code, offset),
+                "encrypted-ticket map lookup",
+            ),
+            SemanticCheck::new(
+                "CUser::IsUserSubscribedAppInTicket",
+                |code, offset| $crate::validators::ipc::ticket_check_x86($bits, code, offset),
+                "status filter + license results",
+            ),
         ]
     };
 }
@@ -153,6 +183,36 @@ macro_rules! with_ipc_checks_arm64 {
                 "CSteamEngine::GetAppID",
                 $crate::validators::ipc::member_lookup_arm64,
                 "leaf member lookup through this",
+            ),
+            SemanticCheck::new(
+                "CUser::GetSteamID",
+                $crate::validators::ipc::get_steam_id_arm64,
+                "member copy + return",
+            ),
+            SemanticCheck::new(
+                "IClientUser::RequiresLegacyCDKey",
+                $crate::validators::ipc::requires_legacy_cdkey_arm64,
+                "clears the has-key flag",
+            ),
+            SemanticCheck::new(
+                "IClientUser::GetAppOwnershipTicketExtendedData",
+                $crate::validators::ipc::ticket_ext_data_arm64,
+                "keeps the buffer and out-parameters",
+            ),
+            SemanticCheck::new(
+                "IClientUser::BUpdateAppOwnershipTicket",
+                $crate::validators::ipc::update_ticket_arm64,
+                "keeps the app + tests the stale flag",
+            ),
+            SemanticCheck::new(
+                "IClientUser::GetEncryptedAppTicket",
+                $crate::validators::ipc::get_encrypted_ticket_arm64,
+                "null check + keeps the arguments",
+            ),
+            SemanticCheck::new(
+                "CUser::IsUserSubscribedAppInTicket",
+                $crate::validators::ipc::ticket_check_arm64,
+                "status filter + license results",
             ),
         ]
     };
@@ -326,6 +386,77 @@ pub(crate) fn member_lookup_arm64(code: &[u8], offset: usize) -> Option<Evidence
         ("leaf", leaf),
         ("return", returns),
     ]))
+}
+
+/// `CUser::GetSteamID` copies the account's CSteamID member and returns it.
+pub(crate) fn get_steam_id_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
+    let shape = crate::cuser_adapter::validate_get_steam_id(code, offset, bits);
+    Some(Evidence::required([("member copy and return", shape)]))
+}
+
+pub(crate) fn get_steam_id_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
+    let shape = crate::cuser_adapter::arm64::validate_get_steam_id(code, offset);
+    Some(Evidence::required([("member copy and return", shape)]))
+}
+
+/// `CUser::RequiresLegacyCDKey(this, app, has_key)` clears `*has_key` before
+/// it can return.
+pub(crate) fn requires_legacy_cdkey_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
+    let clears = crate::cuser_adapter::validate_requires_legacy_cdkey(code, offset, bits);
+    Some(Evidence::required([("has-key flag cleared", clears)]))
+}
+
+pub(crate) fn requires_legacy_cdkey_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
+    let clears = crate::cuser_adapter::arm64::validate_requires_legacy_cdkey(code, offset);
+    Some(Evidence::required([("has-key flag cleared", clears)]))
+}
+
+/// The ticket functions of `CUser`'s `IClientUser` implementation, checked
+/// whichever `this` they receive.
+pub(crate) fn ticket_ext_data_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
+    let shape = crate::cuser_adapter::validate_ticket_ext_data(code, offset, bits);
+    Some(Evidence::required([("ticket lookup + size check", shape)]))
+}
+
+pub(crate) fn ticket_ext_data_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
+    let shape = crate::cuser_adapter::arm64::validate_ticket_ext_data(code, offset);
+    Some(Evidence::required([("ticket lookup + size check", shape)]))
+}
+
+pub(crate) fn update_ticket_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
+    let shape = crate::cuser_adapter::validate_update_ticket(code, offset, bits);
+    Some(Evidence::required([("update ticket shape", shape)]))
+}
+
+pub(crate) fn update_ticket_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
+    let shape = crate::cuser_adapter::arm64::validate_update_ticket(code, offset);
+    Some(Evidence::required([("update ticket shape", shape)]))
+}
+
+pub(crate) fn get_encrypted_ticket_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
+    let shape = crate::cuser_adapter::validate_get_encrypted_ticket(code, offset, bits);
+    Some(Evidence::required([("encrypted-ticket lookup", shape)]))
+}
+
+pub(crate) fn get_encrypted_ticket_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
+    let shape = crate::cuser_adapter::arm64::validate_get_encrypted_ticket(code, offset);
+    Some(Evidence::required([("encrypted-ticket lookup", shape)]))
+}
+
+pub(crate) fn ticket_check_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
+    let shape = crate::cuser_adapter::validate_ticket_check(code, offset, bits);
+    Some(Evidence::required([(
+        "status filter and license results",
+        shape,
+    )]))
+}
+
+pub(crate) fn ticket_check_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
+    let shape = crate::cuser_adapter::arm64::validate_ticket_check(code, offset);
+    Some(Evidence::required([(
+        "status filter and license results",
+        shape,
+    )]))
 }
 
 #[cfg(test)]

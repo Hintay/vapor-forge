@@ -1,6 +1,7 @@
-//! IPC interface layouts and the vtables of the classes implementing them in
-//! steamclient, read once from the module as the loader mapped it and kept
-//! as plain addresses; the image is freed after the scan.
+//! The IPC interface layouts the runtime reads by name, and the `CUserStats`
+//! vtable it reads by slot. Linux and macOS read them once from steamclient
+//! as the loader mapped it and keep plain addresses; Windows takes them from
+//! its target table.
 
 use std::collections::HashMap;
 #[cfg(not(windows))]
@@ -37,25 +38,6 @@ pub struct Interface {
 struct ScanResult {
     interfaces: Vec<Interface>,
     by_name: HashMap<String, usize>,
-    #[cfg(not(windows))]
-    class_vtables: HashMap<String, Vec<ClassVtable>>,
-}
-
-#[cfg(not(windows))]
-#[derive(Clone, Debug)]
-struct ClassVtable {
-    vtable_va: usize,
-    offset_to_top: isize,
-    methods: Vec<Method>,
-}
-
-#[cfg(not(windows))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct MethodCandidate {
-    pub vtable_va: usize,
-    pub offset_to_top: isize,
-    pub slot: usize,
-    pub func_va: usize,
 }
 
 #[cfg(not(windows))]
@@ -160,40 +142,9 @@ pub fn config_store_uint64_method_address(
     })
 }
 
-#[cfg(not(windows))]
-pub fn interface_slot_count(iface: &str) -> Option<usize> {
-    let result = SCAN_RESULT.get()?;
-    let idx = *result.by_name.get(iface)?;
-    Some(result.interfaces[idx].methods.len())
-}
-
-#[cfg(not(windows))]
-pub fn class_method_candidates(class: &str) -> Vec<MethodCandidate> {
-    let Some(result) = SCAN_RESULT.get() else {
-        return Vec::new();
-    };
-    let Some(vtables) = result.class_vtables.get(class) else {
-        return Vec::new();
-    };
-    vtables
-        .iter()
-        .flat_map(|vtable| {
-            vtable.methods.iter().map(|method| MethodCandidate {
-                vtable_va: vtable.vtable_va,
-                offset_to_top: vtable.offset_to_top,
-                slot: method.slot,
-                func_va: method.func_va,
-            })
-        })
-        .collect()
-}
-
 /// Proxy vtables are named `<Interface>Map`; `CUserStats` is read by slot.
 #[cfg(not(windows))]
 const SLOT_CLASSES: [&str; 1] = ["CUserStats"];
-/// Classes whose every vtable, secondary ones included, is kept.
-#[cfg(not(windows))]
-const IMPLEMENTING_CLASSES: [&str; 1] = ["CUser"];
 /// IPC interfaces whose layout the runtime reads by name; the target table
 /// locates the other interface methods it hooks.
 #[cfg(not(windows))]
@@ -269,21 +220,6 @@ fn do_scan() {
             });
         }
     }
-    let class_vtables: HashMap<String, Vec<ClassVtable>> = IMPLEMENTING_CLASSES
-        .iter()
-        .map(|&class| {
-            let vtables = image
-                .vtables_of(class)
-                .into_iter()
-                .map(|vtable| ClassVtable {
-                    vtable_va: at(vtable.address),
-                    offset_to_top: vtable.offset_to_top as isize,
-                    methods: unnamed(&vtable.slots),
-                })
-                .collect();
-            (class.to_owned(), vtables)
-        })
-        .collect();
     drop(image);
 
     let by_name = interfaces
@@ -299,7 +235,6 @@ fn do_scan() {
     info!(
         found = interfaces.len(),
         expected = SCANNED_INTERFACES.len() + SLOT_CLASSES.len(),
-        class_vtables = class_vtables.values().map(Vec::len).sum::<usize>(),
         func_hashes = func_hash_count,
         elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
         "vtable-scan complete"
@@ -322,6 +257,5 @@ fn do_scan() {
     let _ = SCAN_RESULT.set(ScanResult {
         interfaces,
         by_name,
-        class_vtables,
     });
 }

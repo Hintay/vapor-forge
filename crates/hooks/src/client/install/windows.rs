@@ -194,10 +194,13 @@ pub(super) fn install_steamclient() {
         user_frame::hk_user_run_frame as user_frame::UserRunFrameFn,
     );
     // Ticket overrides: CUser's IClientUser implementations, plus the ticket
-    // check behind IsUserSubscribedAppInTicket. Each implementation receives
-    // the IClientUser subobject, so the two that call each other share one
-    // receiver.
-    ticket::set_receivers(0, 0);
+    // check behind IsUserSubscribedAppInTicket.
+    if let (Some(ticket_ext), Some(update_ticket)) = (
+        module.receiver(names::TICKET_EXT_DATA),
+        module.receiver(names::UPDATE_TICKET),
+    ) {
+        ticket::set_receivers(ticket_ext, update_ticket);
+    }
     let mut d_ticket_ext = module.detour(
         ticket::TICKET_EXT_DATA_NAME,
         ticket::hk_ticket_ext_data as ticket::TicketExtDataFn,

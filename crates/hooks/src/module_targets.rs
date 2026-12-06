@@ -23,6 +23,10 @@ pub(crate) trait ModuleTargets {
     /// semantic check.
     fn address(&self, name: &str) -> Option<usize>;
 
+    /// The offset from the class object to the `this` target `name` receives,
+    /// when it is an interface implementation.
+    fn receiver(&self, name: &str) -> Option<usize>;
+
     /// A detour of target `name` to `hook`, under the target's own name.
     fn detour<F: HookFn>(&self, name: &str, hook: F) -> Option<PendingDetour<F>> {
         self.detour_as(name, name, hook)
@@ -64,6 +68,10 @@ impl ModuleTargets for RegistryTargets<'_> {
         crate::pattern_resolver::validate_resolved_pattern(self.module, self.code, name, address)
             .then_some(address)
     }
+
+    fn receiver(&self, name: &str) -> Option<usize> {
+        crate::pattern_resolver::located_receiver(self.registry, self.module, self.code, name)
+    }
 }
 
 /// Targets of a PE module `win_targets` located, as RVAs from `base`.
@@ -83,5 +91,11 @@ impl ModuleTargets for PeTargets<'_> {
     fn address(&self, name: &str) -> Option<usize> {
         let rva = self.functions.function(name).ok()?;
         Some(self.base + rva as usize)
+    }
+
+    fn receiver(&self, name: &str) -> Option<usize> {
+        self.functions
+            .receiver(name)
+            .map(|receiver| receiver as usize)
     }
 }

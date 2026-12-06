@@ -74,6 +74,36 @@ impl Image<'_> {
         interface: &str,
         method: &str,
     ) -> Result<(u64, u64), String> {
+        let (entry, subobject) = self.implementation_entry(class, interface, method)?;
+        Ok((self.thunk_target(entry), subobject))
+    }
+
+    /// The offset from a `class` object to the `this` its implementation of
+    /// `interface::method` receives: the interface subobject's when the vtable
+    /// entry is the implementation itself, 0 when the entry is a thunk that
+    /// moves `this` to the class first.
+    pub fn implementation_receiver(
+        &self,
+        class: &str,
+        interface: &str,
+        method: &str,
+    ) -> Result<u64, String> {
+        let (entry, subobject) = self.implementation_entry(class, interface, method)?;
+        Ok(if self.thunk_target(entry) == entry {
+            subobject
+        } else {
+            0
+        })
+    }
+
+    /// The `class` vtable entry for `interface::method`, and the offset of the
+    /// interface subobject that vtable belongs to.
+    fn implementation_entry(
+        &self,
+        class: &str,
+        interface: &str,
+        method: &str,
+    ) -> Result<(u64, u64), String> {
         let layout = self.interface(interface)?;
         let slot = single(
             layout.slots_of(method),
@@ -86,7 +116,7 @@ impl Image<'_> {
             .slots
             .get(slot)
             .ok_or_else(|| format!("{class} vtable has no slot {slot}"))?;
-        Ok((self.thunk_target(entry), vtable.subobject_offset()))
+        Ok((entry, vtable.subobject_offset()))
     }
 
     fn read_interface(&self, interface: &str) -> Option<Interface> {

@@ -7,9 +7,6 @@ use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::original_detour;
 
-#[cfg(not(windows))]
-use crate::module_targets::CodeRegion;
-
 /// IPC client proxy for IClientUser::GetSteamID. Only callers inside the
 /// Steam process reach it; games are served by the CUser entry below.
 pub(crate) const GET_STEAM_ID_NAME: &str = "IClientUser::GetSteamID";
@@ -243,46 +240,6 @@ pub(crate) fn forget_stopped_overrides(now_playing: &[AppId]) {
         .as_mut()
     {
         logged.retain(|app_id, _| now_playing.contains(app_id));
-    }
-}
-
-/// The installed entry must still be the bare member read; the hook relies on
-/// its return convention.
-#[cfg(not(windows))]
-pub(crate) fn validate_cuser_get_steam_id(code: &CodeRegion, address: usize) -> bool {
-    let Some(offset) = address.checked_sub(code.base) else {
-        return false;
-    };
-    #[cfg(target_arch = "aarch64")]
-    return vapor_forge_patterns::cuser_adapter::arm64::validate_get_steam_id(code.bytes, offset);
-    #[cfg(not(target_arch = "aarch64"))]
-    vapor_forge_patterns::cuser_adapter::validate_get_steam_id(code.bytes, offset, bitness())
-}
-
-#[cfg(not(windows))]
-pub(crate) fn resolve_cuser_implementation(code: &CodeRegion, entry: usize) -> Option<usize> {
-    let offset = entry.checked_sub(code.base)?;
-    #[cfg(target_arch = "aarch64")]
-    let implementation =
-        vapor_forge_patterns::cuser_adapter::arm64::resolve_get_steam_id_implementation(
-            code.bytes, offset,
-        )?;
-    #[cfg(not(target_arch = "aarch64"))]
-    let implementation = vapor_forge_patterns::cuser_adapter::resolve_get_steam_id_implementation(
-        code.bytes,
-        code.base as u64,
-        offset,
-        bitness(),
-    )?;
-    code.base.checked_add(implementation)
-}
-
-#[cfg(all(not(windows), not(target_arch = "aarch64")))]
-const fn bitness() -> u32 {
-    if cfg!(target_pointer_width = "64") {
-        64
-    } else {
-        32
     }
 }
 
