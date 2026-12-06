@@ -262,13 +262,17 @@ fn set_api_call_result_abi_holds(code: &CodeRegion, addr: usize) -> bool {
     true
 }
 
+/// A detour of `CUser`'s implementation of `IClientUser::public_method`, and
+/// the offset from the `CUser` to the `this` it receives: the `IClientUser`
+/// subobject's when the hook is on the vtable entry, 0 when it is on the
+/// implementation behind a thunk.
 fn resolve_cuser_adapter<F: vapor_forge_hook_engine::detour::HookFn>(
     code: &CodeRegion,
     name: &str,
     public_method: &str,
     check_ownership: Option<usize>,
     replacement: F,
-) -> Option<PendingDetour<F>> {
+) -> Option<(PendingDetour<F>, usize)> {
     let slots = crate::vtable_scan::slots_of("IClientUser", public_method);
     if slots.len() != 1 {
         error!(
@@ -336,7 +340,12 @@ fn resolve_cuser_adapter<F: vapor_forge_hook_engine::detour::HookFn>(
         target = format_args!("0x{implementation:x}"),
         "CUser adapter resolved from vtable"
     );
-    resolve_from_address(code, name, implementation, replacement)
+    let receiver = if implementation == candidate.func_va {
+        candidate.offset_to_top.unsigned_abs()
+    } else {
+        0
+    };
+    resolve_from_address(code, name, implementation, replacement).map(|detour| (detour, receiver))
 }
 
 fn adapter_target_or_fallback(
@@ -490,20 +499,25 @@ pub(super) fn install_steamclient() {
     crate::client::current_app::resolve(&code);
     let d_get_pkg_info = super::package_info::create_detour();
     let check_ownership = d_ownership.as_ref().map(|detour| detour.callee_addr);
-    let mut d_ticket_ext = resolve_cuser_adapter(
+    let ticket_ext = resolve_cuser_adapter(
         &code,
         crate::client::ticket::TICKET_EXT_DATA_NAME,
         "GetAppOwnershipTicketExtendedData",
         check_ownership,
         crate::client::ticket::hk_ticket_ext_data as crate::client::ticket::TicketExtDataFn,
     );
-    let mut d_update_ticket = resolve_cuser_adapter(
+    let update_ticket = resolve_cuser_adapter(
         &code,
         crate::client::ticket::UPDATE_TICKET_NAME,
         "BUpdateAppOwnershipTicket",
         check_ownership,
         crate::client::ticket::hk_update_ticket as crate::client::ticket::UpdateTicketFn,
     );
+    if let (Some((_, ticket_ext)), Some((_, update_ticket))) = (&ticket_ext, &update_ticket) {
+        crate::client::ticket::set_receivers(*ticket_ext, *update_ticket);
+    }
+    let mut d_ticket_ext = ticket_ext.map(|(detour, _)| detour);
+    let mut d_update_ticket = update_ticket.map(|(detour, _)| detour);
     let mut d_is_sub_ticket = resolve_cuser_adapter(
         &code,
         crate::client::ticket::IS_SUBSCRIBED_IN_TICKET_NAME,
@@ -511,7 +525,8 @@ pub(super) fn install_steamclient() {
         check_ownership,
         crate::client::ticket::hk_is_subscribed_in_ticket
             as crate::client::ticket::IsSubscribedInTicketFn,
-    );
+    )
+    .map(|(detour, _)| detour);
     let mut d_get_enc = resolve_cuser_adapter(
         &code,
         crate::client::eticket::GET_ENCRYPTED_NAME,
@@ -519,7 +534,8 @@ pub(super) fn install_steamclient() {
         check_ownership,
         crate::client::eticket::hk_get_encrypted_app_ticket
             as crate::client::eticket::GetEncryptedAppTicketFn,
-    );
+    )
+    .map(|(detour, _)| detour);
     let d_requires_legacy_cdkey = resolve_cuser_adapter(
         &code,
         crate::client::legacy_cdkey::REQUIRES_LEGACY_CDKEY_NAME,
@@ -527,7 +543,8 @@ pub(super) fn install_steamclient() {
         check_ownership,
         crate::client::legacy_cdkey::hk_requires_legacy_cdkey
             as crate::client::legacy_cdkey::RequiresLegacyCdKeyFn,
-    );
+    )
+    .map(|(detour, _)| detour);
     let mut d_cuser_get_steam_id = resolve_cuser_adapter(
         &code,
         crate::client::user::CUSER_GET_STEAM_ID_NAME,
@@ -535,6 +552,7 @@ pub(super) fn install_steamclient() {
         check_ownership,
         crate::client::user::hk_cuser_get_steam_id as crate::client::user::CUserGetSteamIdFn,
     )
+    .map(|(detour, _)| detour)
     .filter(|pending| {
         let valid = crate::client::user::validate_cuser_get_steam_id(&code, pending.callee_addr);
         if !valid {

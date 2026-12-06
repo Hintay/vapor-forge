@@ -1,5 +1,5 @@
 use core::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use tracing::{debug, info, warn};
 use vapor_forge_config::AppId;
@@ -42,6 +42,51 @@ const USER_HAS_LICENSE_FOR_APP_RESULT_HAS_LICENSE: i32 = 0;
 pub(crate) static mut TICKET_EXT_DATA_DETOUR: Option<Detour<TicketExtDataFn>> = None;
 pub(crate) static mut UPDATE_TICKET_DETOUR: Option<Detour<UpdateTicketFn>> = None;
 pub(crate) static mut IS_SUBSCRIBED_IN_TICKET_DETOUR: Option<Detour<IsSubscribedInTicketFn>> = None;
+/// Offsets from a `CUser` to the `this` each of the two ticket functions
+/// receives: 0 when it takes the `CUser`, the `IClientUser` subobject offset
+/// when it takes that subobject. The hooks call each other's originals, so
+/// each converts the pointer it received.
+#[derive(Clone, Copy)]
+struct Receivers {
+    ticket_ext_data: usize,
+    update_ticket: usize,
+}
+
+static RECEIVERS: OnceLock<Receivers> = OnceLock::new();
+
+/// Record the receivers of `GetAppOwnershipTicketExtendedData` and
+/// `BUpdateAppOwnershipTicket`, before their hooks are enabled.
+pub(crate) fn set_receivers(ticket_ext_data: usize, update_ticket: usize) {
+    let _ = RECEIVERS.set(Receivers {
+        ticket_ext_data,
+        update_ticket,
+    });
+}
+
+/// A `CUser`, whichever pointer to it a ticket function received.
+#[derive(Clone, Copy)]
+struct CUser(*mut c_void);
+
+impl CUser {
+    fn from_ticket_ext_data(this: *mut c_void) -> Option<Self> {
+        let receivers = RECEIVERS.get()?;
+        Some(Self(this.wrapping_byte_sub(receivers.ticket_ext_data)))
+    }
+
+    fn from_update_ticket(this: *mut c_void) -> Option<Self> {
+        let receivers = RECEIVERS.get()?;
+        Some(Self(this.wrapping_byte_sub(receivers.update_ticket)))
+    }
+
+    fn ticket_ext_data_this(self) -> Option<*mut c_void> {
+        Some(self.0.wrapping_byte_add(RECEIVERS.get()?.ticket_ext_data))
+    }
+
+    fn update_ticket_this(self) -> Option<*mut c_void> {
+        Some(self.0.wrapping_byte_add(RECEIVERS.get()?.update_ticket))
+    }
+}
+
 /// Forge source ticket, kept once Steam has returned one.
 pub(crate) static SOURCE_TICKET: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 
@@ -218,7 +263,8 @@ unsafe { copy_ticket_to_buffer(
     // matches. Don't stamp `delegate_steamid` here — OpenSteamTool's
     // `IsAuthorizedPipe` is false past the DenuvoAuth window and its
     // GetSteamID handler falls through to the original.
-    if let Some(forged) = try_forge_ticket(this, app_id) {
+    let forged = CUser::from_ticket_ext_data(this).and_then(|user| try_forge_ticket(user, app_id));
+    if let Some(forged) = forged {
         let layout = TicketLayout {
             reported_size: forged.total_size,
             app_id_offset: forged.app_id_offset,
@@ -358,18 +404,18 @@ pub(crate) unsafe fn copy_ticket_to_buffer(
 }
 
 /// Try to forge a ticket for `target_app_id` from the source app's ticket.
-pub(crate) fn try_forge_ticket(
-    this: *mut c_void,
+fn try_forge_ticket(
+    user: CUser,
     target_app_id: u32,
 ) -> Option<vapor_forge_features::ticket::forge::ForgedTicket> {
     use vapor_forge_features::ticket::forge;
 
-    let Some(source_data) = source_ticket(this) else {
+    let Some(source_data) = source_ticket(user) else {
         warn!(
             source_app_id = forge::SOURCE_APP_ID,
             "ticket: failed to acquire source ticket"
         );
-        request_source_ticket(this);
+        request_source_ticket(user);
         return None;
     };
     let forged = forge::forge_from_source(&source_data, target_app_id);
@@ -381,7 +427,7 @@ pub(crate) fn try_forge_ticket(
 
 /// Return the forge source ticket, reading Steam's ticket cache until it
 /// holds one.
-fn source_ticket(this: *mut c_void) -> Option<Vec<u8>> {
+fn source_ticket(user: CUser) -> Option<Vec<u8>> {
     if let Some(ticket) = SOURCE_TICKET
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -389,14 +435,14 @@ fn source_ticket(this: *mut c_void) -> Option<Vec<u8>> {
     {
         return Some(ticket);
     }
-    let ticket = acquire_source_ticket(this)?;
+    let ticket = acquire_source_ticket(user)?;
     *SOURCE_TICKET.lock().unwrap_or_else(|e| e.into_inner()) = Some(ticket.clone());
     Some(ticket)
 }
 
 /// Ask Steam to fetch the source app's ticket. Steam does not always cache it on
 /// its own, and `GetAppOwnershipTicketExtendedData` only reads the cache.
-fn request_source_ticket(this: *mut c_void) {
+fn request_source_ticket(user: CUser) {
     // SAFETY: UPDATE_TICKET_DETOUR is set before the hook is enabled.
     let Some(original) = (unsafe {
         vapor_forge_hook_engine::original::original_detour(
@@ -406,7 +452,10 @@ fn request_source_ticket(this: *mut c_void) {
     }) else {
         return;
     };
-    // SAFETY: `this` is the same CUser adapter both ticket hooks receive.
+    let Some(this) = user.update_ticket_this() else {
+        return;
+    };
+    // SAFETY: `this` is the receiver BUpdateAppOwnershipTicket takes.
     let requested = unsafe {
         original(
             this,
@@ -421,7 +470,7 @@ fn request_source_ticket(this: *mut c_void) {
 }
 
 /// Acquire the source app's ticket by calling the original function directly.
-pub(crate) fn acquire_source_ticket(this: *mut c_void) -> Option<Vec<u8>> {
+fn acquire_source_ticket(user: CUser) -> Option<Vec<u8>> {
     const BUF_SIZE: u32 = 4096;
     let mut buf = vec![0u8; BUF_SIZE as usize];
     let mut app_id_off: u32 = 0;
@@ -436,6 +485,7 @@ pub(crate) fn acquire_source_ticket(this: *mut c_void) -> Option<Vec<u8>> {
             std::ptr::addr_of!(TICKET_EXT_DATA_DETOUR),
         )
     }?;
+    let this = user.ticket_ext_data_this()?;
     // SAFETY: the trampoline holds the original function's relocated prologue.
     let size = unsafe {
         original(
@@ -485,8 +535,10 @@ pub(crate) unsafe extern "C" fn hk_update_ticket(
     let cfg = config();
     let controlled =
         vapor_forge_features::apps::classify_app(&cfg, AppId(app_id)).requires_injected_ownership();
-    if controlled && source_ticket(this).is_none() {
-        request_source_ticket(this);
+    if let Some(user) = CUser::from_update_ticket(this).filter(|_| controlled) {
+        if source_ticket(user).is_none() {
+            request_source_ticket(user);
+        }
     }
     let only_update_if_stale = if controlled && !TICKET_CACHE.has_app_ticket(AppId(app_id)) {
         debug!(
@@ -576,7 +628,21 @@ fn is_controlled_unowned_ticket_app(app_id: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{cached_ticket_layout, copy_ticket_to_buffer};
+    use super::{cached_ticket_layout, copy_ticket_to_buffer, set_receivers, CUser};
+
+    #[test]
+    fn ticket_functions_get_their_own_receiver() {
+        // GetAppOwnershipTicketExtendedData takes the IClientUser subobject,
+        // BUpdateAppOwnershipTicket the CUser behind a thunk.
+        set_receivers(0x1f90, 0);
+        let cuser = 0x10_0000usize as *mut core::ffi::c_void;
+        let subobject = cuser.wrapping_byte_add(0x1f90);
+        let user = CUser::from_ticket_ext_data(subobject).unwrap();
+        assert_eq!(user.update_ticket_this(), Some(cuser));
+        assert_eq!(user.ticket_ext_data_this(), Some(subobject));
+        let user = CUser::from_update_ticket(cuser).unwrap();
+        assert_eq!(user.ticket_ext_data_this(), Some(subobject));
+    }
 
     /// Build a plausible AppOwnershipTicket: 256-byte payload whose first four
     /// bytes carry the signature offset (128 = payload starts at 0, signature
