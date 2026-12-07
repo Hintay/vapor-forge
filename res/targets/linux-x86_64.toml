@@ -3,7 +3,7 @@
 #
 # An entry carries either a byte `pattern` or a `locate` recipe built from
 # structural anchors: strings, RTTI, IPC interface names and the calls between
-# targets (grammar in crates/patterns/src/recipe/syntax.rs). The predicate
+# targets (grammar in crates/targets/src/recipe/syntax.rs). The predicate
 # "validated" keeps the candidates the target's check accepts;
 # every located address must pass that check however it was found.
 #

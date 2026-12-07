@@ -13,7 +13,7 @@ use tracing::{info, warn};
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::original_detour;
-use vapor_forge_patterns::names;
+use vapor_forge_targets::names;
 
 pub(crate) type GetAppIdFn = unsafe extern "C" fn(*mut c_void) -> u32;
 

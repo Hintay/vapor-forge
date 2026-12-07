@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::elf::ElfClass;
-use crate::registry::{parse_toml_patterns, PatternArchitecture, EMBEDDED_X86, EMBEDDED_X86_64};
+use crate::registry::{parse_toml_patterns, Architecture, EMBEDDED_X86, EMBEDDED_X86_64};
 use crate::unix::checks;
 
 fn validate(
@@ -242,11 +242,11 @@ fn http_consumer32_accepts_inline_headers_but_requires_the_same_handle() {
         code
     };
     assert_eq!(
-        vapor_forge_patterns::unix::http::decode_request32(&consumers(edx))
+        vapor_forge_targets::unix::http::decode_request32(&consumers(edx))
             .map(|layout| layout.download_handler),
         Ok(0xa0)
     );
-    assert!(vapor_forge_patterns::unix::http::decode_request32(&consumers(esi)).is_err());
+    assert!(vapor_forge_targets::unix::http::decode_request32(&consumers(esi)).is_err());
 }
 
 #[test]
@@ -340,7 +340,7 @@ fn packet_allocator32_accepts_both_allocator_lookup_forms() {
         code.extend(packet_allocator32(from_global, size));
         checks::check(
             "steamclient",
-            PatternArchitecture::X86,
+            Architecture::X86,
             "CNetPacket::Alloc",
             &code,
             0x20,
@@ -925,7 +925,7 @@ fn license_vector_base32_must_be_the_license_block() {
 fn rejects_unregistered_runtime_semantics() {
     let error = checks::check(
         "steamclient",
-        PatternArchitecture::X86_64,
+        Architecture::X86_64,
         "Unknown::Function",
         &[0xc3],
         0,
@@ -938,7 +938,7 @@ fn rejects_unregistered_runtime_semantics() {
 fn rejects_unrelated_function_body() {
     assert!(checks::check(
         "steamclient",
-        PatternArchitecture::X86_64,
+        Architecture::X86_64,
         "CSteamEngine::SetAPICallResult",
         &[0xc3; 128],
         0,
@@ -949,7 +949,7 @@ fn rejects_unrelated_function_body() {
 #[test]
 fn every_embedded_pattern_has_x86_and_x64_runtime_validation() {
     for entry in EMBEDDED_X86.iter().chain(EMBEDDED_X86_64) {
-        for platform in [PatternArchitecture::X86, PatternArchitecture::X86_64] {
+        for platform in [Architecture::X86, Architecture::X86_64] {
             assert!(
                 checks::has_check(entry.module, platform, entry.name),
                 "missing {} check for {}",

@@ -1,7 +1,7 @@
 use core::ffi::c_void;
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
-use vapor_forge_patterns::names;
+use vapor_forge_targets::names;
 
 use vapor_forge_hook_engine::original::detour_or_return;
 

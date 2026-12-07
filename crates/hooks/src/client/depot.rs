@@ -6,8 +6,8 @@ use tracing::{debug, info, warn};
 use vapor_forge_config::DepotId;
 use vapor_forge_features::depot_key::DEPOT_KEY_SIZE;
 use vapor_forge_hook_engine::detour::Detour;
-use vapor_forge_patterns::depot_key_loader::{KeyBufferCalls, KEY_CAPACITY, SEEK_HEAD};
-use vapor_forge_patterns::names;
+use vapor_forge_targets::depot_key_loader::{KeyBufferCalls, KEY_CAPACITY, SEEK_HEAD};
+use vapor_forge_targets::names;
 
 use vapor_forge_hook_engine::original::detour_or_return;
 
@@ -249,7 +249,7 @@ unsafe fn write_key(out: *mut c_void, calls: &KeyBufferCalls, key: &[u8; DEPOT_K
 /// Record the loader's buffer helpers, located by the Windows target resolver.
 #[cfg(windows)]
 pub(crate) fn set_key_buffer_calls(
-    calls: vapor_forge_patterns::depot_key_loader::KeyBufferCalls,
+    calls: vapor_forge_targets::depot_key_loader::KeyBufferCalls,
 ) -> bool {
     info!(
         ensure_capacity = format_args!("0x{:x}", calls.ensure_capacity),
@@ -265,10 +265,10 @@ pub(crate) fn set_key_buffer_calls(
 pub(crate) fn resolve_key_buffer_calls(code: &CodeRegion, loader: usize) -> bool {
     #[cfg(target_arch = "aarch64")]
     let decoded =
-        vapor_forge_patterns::depot_key_loader::arm64::decode(code.base, code.bytes, loader);
+        vapor_forge_targets::depot_key_loader::arm64::decode(code.base, code.bytes, loader);
     #[cfg(not(target_arch = "aarch64"))]
     let decoded =
-        vapor_forge_patterns::depot_key_loader::decode(usize::BITS, code.base, code.bytes, loader);
+        vapor_forge_targets::depot_key_loader::decode(usize::BITS, code.base, code.bytes, loader);
     match decoded {
         Ok(calls) => {
             info!(

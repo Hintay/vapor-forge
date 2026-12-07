@@ -12,7 +12,7 @@ pub mod inject_wake;
 pub(crate) mod launch_options;
 pub mod library_inject;
 pub mod manifest;
-pub mod online_patterns;
+pub mod online_targets;
 pub mod package;
 pub mod playtime;
 pub mod request_code;

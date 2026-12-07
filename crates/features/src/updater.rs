@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use vapor_forge_patterns::registry::EMBEDDED_COMMIT;
+use vapor_forge_targets::registry::EMBEDDED_COMMIT;
 
 use crate::github::{self, Ancestry};
 

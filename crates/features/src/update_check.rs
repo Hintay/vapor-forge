@@ -16,7 +16,7 @@ use std::sync::{Mutex, Once};
 use ring::rand::SecureRandom;
 use tracing::{debug, info, warn};
 use vapor_forge_config::{RuntimeConfig, UpdateChannel};
-use vapor_forge_patterns::registry::EMBEDDED_COMMIT;
+use vapor_forge_targets::registry::EMBEDDED_COMMIT;
 
 use crate::github::{self, Ancestry, Release};
 use crate::updater::{self, Prepared};

@@ -1985,10 +1985,10 @@ mod tests {
 
     #[test]
     fn every_arm64_target_has_a_check() {
-        use crate::registry::{embedded_patterns, embedded_recipes, PatternArchitecture};
+        use crate::registry::{embedded_patterns, embedded_recipes, Architecture};
         for (platform, architecture) in [
-            (Platform::Macos, PatternArchitecture::MacosArm64),
-            (Platform::Linux, PatternArchitecture::LinuxArm64),
+            (Platform::Macos, Architecture::MacosArm64),
+            (Platform::Linux, Architecture::LinuxArm64),
         ] {
             let patterns = embedded_patterns(architecture)
                 .iter()

@@ -760,7 +760,7 @@ mod tests {
         let table = text.function_starts.expect("libSystem has function starts");
         // SAFETY: the table is mapped read-only in libSystem's __LINKEDIT.
         let table = unsafe { std::slice::from_raw_parts(table.start as *const u8, table.len()) };
-        let starts = vapor_forge_patterns::macho::decode_function_starts(table, 0);
+        let starts = vapor_forge_targets::macho::decode_function_starts(table, 0);
         assert!(!starts.is_empty());
         assert!(starts.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(starts.iter().all(|&start| start < text.size as u64));

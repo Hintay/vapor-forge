@@ -6,7 +6,7 @@ use tracing::{debug, info, warn};
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::original_detour;
-use vapor_forge_patterns::names;
+use vapor_forge_targets::names;
 
 #[cfg(target_pointer_width = "32")]
 #[repr(C)]

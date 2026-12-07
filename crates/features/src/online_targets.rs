@@ -26,8 +26,8 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use crate::github::{self, Ancestry};
-use vapor_forge_patterns::registry::{
-    PatternRegistry, PatternTarget, EMBEDDED_COMMIT, EMBEDDED_SOURCE,
+use vapor_forge_targets::registry::{
+    TableTarget, TargetRegistry, EMBEDDED_COMMIT, EMBEDDED_SOURCE,
 };
 
 const MAX_HOTFIX_BYTES: u64 = 1024 * 1024;
@@ -54,8 +54,8 @@ pub enum PromotionResult {
 }
 
 /// Fetch and atomically cache one target-specific candidate.
-pub fn fetch_and_cache(url: &str, target: PatternTarget) -> FetchResult {
-    let candidate_path = match pattern_candidate_path(target, url) {
+pub fn fetch_and_cache(url: &str, target: TableTarget) -> FetchResult {
+    let candidate_path = match candidate_path(target, url) {
         Some(path) => path,
         None => {
             return FetchResult::Failed(
@@ -102,7 +102,7 @@ pub fn fetch_and_cache(url: &str, target: PatternTarget) -> FetchResult {
 }
 
 /// Spawn a background thread that fetches and caches the online hotfix.
-pub fn spawn_fetch(url_template: String, target: PatternTarget) {
+pub fn spawn_fetch(url_template: String, target: TableTarget) {
     let result = std::thread::Builder::new()
         .name("online-patterns".into())
         .spawn(move || {
@@ -223,12 +223,12 @@ fn compare_on_github(source: &GithubSource, commit: &str) -> Result<Ancestry, St
 
 /// Remove the candidate cached from `expanded_url` and every active hotfix for
 /// `target`.
-fn discard_cached_hotfixes(target: PatternTarget, expanded_url: &str) -> Result<(), String> {
-    let candidate = pattern_candidate_path(target, expanded_url)
+fn discard_cached_hotfixes(target: TableTarget, expanded_url: &str) -> Result<(), String> {
+    let candidate = candidate_path(target, expanded_url)
         .ok_or_else(|| "candidate path is unavailable".to_owned())?;
     let actives = MODULES
         .iter()
-        .filter_map(|module| pattern_cache_path(target, module));
+        .filter_map(|module| cache_path(target, module));
     for path in std::iter::once(candidate).chain(actives) {
         remove_cached(&path)?;
     }
@@ -269,38 +269,37 @@ fn do_fetch(url: &str) -> Result<String, String> {
     Ok(body)
 }
 
-pub fn pattern_cache_path(target: PatternTarget, module: &str) -> Option<PathBuf> {
+pub fn cache_path(target: TableTarget, module: &str) -> Option<PathBuf> {
     if !matches!(module, "steamclient" | "steamui") {
         return None;
     }
-    vapor_forge_core::paths::config_dir()
-        .map(|dir| dir.join(active_pattern_file_name(target, module)))
+    vapor_forge_core::paths::config_dir().map(|dir| dir.join(active_file_name(target, module)))
 }
 
-pub fn pattern_candidate_path(target: PatternTarget, expanded_url: &str) -> Option<PathBuf> {
+pub fn candidate_path(target: TableTarget, expanded_url: &str) -> Option<PathBuf> {
     if !expanded_url.starts_with("https://") {
         return None;
     }
     vapor_forge_core::paths::config_dir()
-        .map(|dir| dir.join(candidate_pattern_file_name(target, expanded_url)))
+        .map(|dir| dir.join(candidate_file_name(target, expanded_url)))
 }
 
 pub fn validate_and_promote_candidate(
     url_template: &str,
-    target: PatternTarget,
+    target: TableTarget,
     module: &str,
     validate: impl FnOnce(&[u8]) -> Result<(), String>,
 ) -> Result<PromotionResult, String> {
     let expanded_url = expand_source_url(url_template, target)?;
-    let candidate_path = pattern_candidate_path(target, &expanded_url).ok_or_else(|| {
+    let candidate_path = candidate_path(target, &expanded_url).ok_or_else(|| {
         "the configuration directory is unavailable; candidate path cannot be resolved".to_owned()
     })?;
-    let active_path = pattern_cache_path(target, module)
+    let active_path = cache_path(target, module)
         .ok_or_else(|| format!("unsupported pattern module {module:?}"))?;
     validate_and_promote_candidate_at(&candidate_path, &active_path, target, validate)
 }
 
-fn active_pattern_file_name(target: PatternTarget, module: &str) -> String {
+fn active_file_name(target: TableTarget, module: &str) -> String {
     format!(
         "targets.{}.{}.{}.toml",
         target.architecture.as_str(),
@@ -309,7 +308,7 @@ fn active_pattern_file_name(target: PatternTarget, module: &str) -> String {
     )
 }
 
-fn candidate_pattern_file_name(target: PatternTarget, expanded_url: &str) -> String {
+fn candidate_file_name(target: TableTarget, expanded_url: &str) -> String {
     format!(
         "targets.{}.{}.{}.candidate.toml",
         target.architecture.as_str(),
@@ -318,7 +317,7 @@ fn candidate_pattern_file_name(target: PatternTarget, expanded_url: &str) -> Str
     )
 }
 
-fn expand_source_url(template: &str, target: PatternTarget) -> Result<String, String> {
+fn expand_source_url(template: &str, target: TableTarget) -> Result<String, String> {
     for placeholder in ["{platform}", "{arch}"] {
         if !template.contains(placeholder) {
             return Err(format!("targets_url must contain {placeholder}"));
@@ -351,7 +350,7 @@ fn source_sha256(source: &str) -> String {
 fn cache_candidate(
     path: &std::path::Path,
     content: &[u8],
-    target: PatternTarget,
+    target: TableTarget,
 ) -> Result<bool, String> {
     with_path_lock(path, || {
         let incoming_revision = hotfix_revision(content, target, "downloaded candidate")?;
@@ -384,7 +383,7 @@ fn cache_candidate(
 fn validate_and_promote_candidate_at(
     candidate_path: &std::path::Path,
     active_path: &std::path::Path,
-    target: PatternTarget,
+    target: TableTarget,
     validate: impl FnOnce(&[u8]) -> Result<(), String>,
 ) -> Result<PromotionResult, String> {
     with_path_lock(candidate_path, move || {
@@ -450,12 +449,12 @@ fn check_order(incoming: Option<u64>, existing: Option<u64>, kind: &str) -> Resu
 /// declares one.
 fn hotfix_revision(
     content: &[u8],
-    target: PatternTarget,
+    target: TableTarget,
     description: &str,
 ) -> Result<Option<u64>, String> {
     let text = std::str::from_utf8(content)
         .map_err(|error| format!("{description} is not UTF-8: {error}"))?;
-    Ok(PatternRegistry::from_hotfix_text(text, target)
+    Ok(TargetRegistry::from_hotfix_text(text, target)
         .map_err(|error| format!("invalid {description}: {error}"))?
         .hotfix_revision())
 }
@@ -550,23 +549,23 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use std::sync::{Arc, Barrier};
-    use vapor_forge_patterns::registry::{PatternArchitecture, PatternTarget, SteamBinaryFamily};
+    use vapor_forge_targets::registry::{Architecture, SteamBinaryFamily, TableTarget};
 
     /// The hotfix architecture of this build, whose shipped table decides
     /// which targets a hotfix may name.
     #[cfg(not(windows))]
-    const ARCHITECTURE: PatternArchitecture = PatternArchitecture::X86_64;
+    const ARCHITECTURE: Architecture = Architecture::X86_64;
     #[cfg(windows)]
-    const ARCHITECTURE: PatternArchitecture = PatternArchitecture::Win64;
+    const ARCHITECTURE: Architecture = Architecture::Win64;
 
-    const TARGET: PatternTarget = PatternTarget {
+    const TARGET: TableTarget = TableTarget {
         architecture: ARCHITECTURE,
         binary_family: SteamBinaryFamily::SteamRt,
     };
 
     /// A fixed target for naming URLs and cache files.
-    const NAMED: PatternTarget = PatternTarget {
-        architecture: PatternArchitecture::X86_64,
+    const NAMED: TableTarget = TableTarget {
+        architecture: Architecture::X86_64,
         binary_family: SteamBinaryFamily::SteamRt,
     };
 
@@ -790,22 +789,13 @@ pattern = "{pattern}"
         );
 
         for (architecture, expected) in [
-            (PatternArchitecture::X86, "res/targets/linux-x86.toml"),
-            (PatternArchitecture::X86_64, "res/targets/linux-x86_64.toml"),
-            (
-                PatternArchitecture::LinuxArm64,
-                "res/targets/linux-arm64.toml",
-            ),
-            (
-                PatternArchitecture::MacosArm64,
-                "res/targets/macos-arm64.toml",
-            ),
-            (
-                PatternArchitecture::Win64,
-                "res/targets/windows-x86_64.toml",
-            ),
+            (Architecture::X86, "res/targets/linux-x86.toml"),
+            (Architecture::X86_64, "res/targets/linux-x86_64.toml"),
+            (Architecture::LinuxArm64, "res/targets/linux-arm64.toml"),
+            (Architecture::MacosArm64, "res/targets/macos-arm64.toml"),
+            (Architecture::Win64, "res/targets/windows-x86_64.toml"),
         ] {
-            let target = PatternTarget {
+            let target = TableTarget {
                 architecture,
                 binary_family: SteamBinaryFamily::SteamRt,
             };
@@ -837,8 +827,8 @@ pattern = "{pattern}"
 
     #[test]
     fn candidate_isolated_by_source_while_active_is_source_independent() {
-        let candidate_a = candidate_pattern_file_name(NAMED, SOURCE_A);
-        let candidate_b = candidate_pattern_file_name(NAMED, SOURCE_B);
+        let candidate_a = candidate_file_name(NAMED, SOURCE_A);
+        let candidate_b = candidate_file_name(NAMED, SOURCE_B);
         assert_ne!(candidate_a, candidate_b);
         assert!(candidate_a.starts_with("targets.linux-x86_64.steamrt."));
         assert!(candidate_a.ends_with(".candidate.toml"));
@@ -847,7 +837,7 @@ pattern = "{pattern}"
             "targets.linux-x86_64.steamrt.".len() + 64 + ".candidate.toml".len()
         );
         assert_eq!(
-            active_pattern_file_name(NAMED, "steamui"),
+            active_file_name(NAMED, "steamui"),
             "targets.linux-x86_64.steamrt.steamui.toml"
         );
     }
@@ -855,38 +845,38 @@ pattern = "{pattern}"
     #[test]
     fn active_cache_is_isolated_by_module() {
         assert_ne!(
-            active_pattern_file_name(TARGET, "steamclient"),
-            active_pattern_file_name(TARGET, "steamui")
+            active_file_name(TARGET, "steamclient"),
+            active_file_name(TARGET, "steamui")
         );
     }
 
     #[test]
     fn cache_namespaces_cover_every_architecture_and_family() {
         let targets = [
-            PatternTarget {
-                architecture: PatternArchitecture::X86,
+            TableTarget {
+                architecture: Architecture::X86,
                 binary_family: SteamBinaryFamily::Ordinary,
             },
-            PatternTarget {
-                architecture: PatternArchitecture::X86,
+            TableTarget {
+                architecture: Architecture::X86,
                 binary_family: SteamBinaryFamily::SteamRt,
             },
-            PatternTarget {
-                architecture: PatternArchitecture::X86_64,
+            TableTarget {
+                architecture: Architecture::X86_64,
                 binary_family: SteamBinaryFamily::Ordinary,
             },
-            PatternTarget {
-                architecture: PatternArchitecture::X86_64,
+            TableTarget {
+                architecture: Architecture::X86_64,
                 binary_family: SteamBinaryFamily::SteamRt,
             },
         ];
         let active_names = targets
             .iter()
-            .map(|target| active_pattern_file_name(*target, "steamclient"))
+            .map(|target| active_file_name(*target, "steamclient"))
             .collect::<BTreeSet<_>>();
         let candidate_names = targets
             .iter()
-            .map(|target| candidate_pattern_file_name(*target, SOURCE_A))
+            .map(|target| candidate_file_name(*target, SOURCE_A))
             .collect::<BTreeSet<_>>();
 
         assert_eq!(active_names.len(), targets.len());
@@ -993,12 +983,8 @@ pattern = "{pattern}"
     #[test]
     fn source_switch_reads_only_the_selected_candidate() {
         let directory = tempfile::tempdir().unwrap();
-        let source_a = directory
-            .path()
-            .join(candidate_pattern_file_name(TARGET, SOURCE_A));
-        let source_b = directory
-            .path()
-            .join(candidate_pattern_file_name(TARGET, SOURCE_B));
+        let source_a = directory.path().join(candidate_file_name(TARGET, SOURCE_A));
+        let source_b = directory.path().join(candidate_file_name(TARGET, SOURCE_B));
         let active = directory.path().join("active.toml");
         std::fs::write(&source_a, hotfix(1, "AA BB CC")).unwrap();
 
@@ -1016,9 +1002,7 @@ pattern = "{pattern}"
     #[test]
     fn missing_selected_candidate_keeps_existing_active_cache() {
         let directory = tempfile::tempdir().unwrap();
-        let selected = directory
-            .path()
-            .join(candidate_pattern_file_name(TARGET, SOURCE_B));
+        let selected = directory.path().join(candidate_file_name(TARGET, SOURCE_B));
         let active = directory.path().join("active.toml");
         let active_content = hotfix(4, "AA BB CC");
         std::fs::write(&active, &active_content).unwrap();

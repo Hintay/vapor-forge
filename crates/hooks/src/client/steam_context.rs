@@ -8,7 +8,7 @@ use std::sync::RwLock;
 use tracing::{debug, warn};
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::original_detour;
-use vapor_forge_patterns::names;
+use vapor_forge_targets::names;
 
 const OWNER_INTERFACE_SLOTS: usize = 32;
 

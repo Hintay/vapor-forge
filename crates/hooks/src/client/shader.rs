@@ -4,7 +4,7 @@ use tracing::debug;
 use vapor_forge_config::DepotId;
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::detour_or_return;
-use vapor_forge_patterns::names;
+use vapor_forge_targets::names;
 
 use super::install::runtime_snapshot;
 

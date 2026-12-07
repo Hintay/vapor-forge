@@ -6,12 +6,12 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use tracing::{info, warn};
 use vapor_forge_hook_engine::detour::Detour;
-#[cfg(not(windows))]
-use vapor_forge_patterns::names;
-#[cfg(not(windows))]
-use vapor_forge_patterns::registry::PatternRegistry;
-use vapor_forge_patterns::work_item_site::WorkItemSite;
 use vapor_forge_steam_native_abi::cnet_packet;
+#[cfg(not(windows))]
+use vapor_forge_targets::names;
+#[cfg(not(windows))]
+use vapor_forge_targets::registry::TargetRegistry;
+use vapor_forge_targets::work_item_site::WorkItemSite;
 
 #[cfg(not(windows))]
 use super::cxx_rtti::{CxxVtable, TypeInfo};
@@ -96,8 +96,8 @@ pub(crate) fn resolve_native_packet_functions(targets: &RegistryTargets<'_>) {
     // Injection allocates, fills and frees its own packets, so Alloc and Release
     // must describe the same object Init fills in before any of them is used.
     if let (Some(alloc), Some(init), Some(release)) = (packet_alloc, packet_init, packet_release) {
-        match vapor_forge_patterns::cnet_packet::decode_api_for(
-            vapor_forge_patterns::scan::CodeArch::CURRENT,
+        match vapor_forge_targets::cnet_packet::decode_api_for(
+            vapor_forge_targets::scan::CodeArch::CURRENT,
             code.bytes,
             alloc - code.base,
             init - code.base,
@@ -137,8 +137,8 @@ pub(crate) fn resolve_native_packet_functions(targets: &RegistryTargets<'_>) {
 /// build states them.
 #[cfg(not(windows))]
 fn decode_packet_layout(code: &CodeRegion, init: usize) -> Option<cnet_packet::Layout> {
-    let fields = match vapor_forge_patterns::cnet_packet::decode_init_for(
-        vapor_forge_patterns::scan::CodeArch::CURRENT,
+    let fields = match vapor_forge_targets::cnet_packet::decode_init_for(
+        vapor_forge_targets::scan::CodeArch::CURRENT,
         code.bytes,
         init - code.base,
     ) {
@@ -188,7 +188,7 @@ pub(crate) fn set_native_functions(alloc: usize, init: usize, release: usize, si
 
 /// Record the packet field offsets decoded from this build's `CNetPacket::Init`.
 #[cfg(windows)]
-pub(crate) fn set_packet_layout(fields: vapor_forge_patterns::cnet_packet::PacketFields) {
+pub(crate) fn set_packet_layout(fields: vapor_forge_targets::cnet_packet::PacketFields) {
     match cnet_packet::Layout::new(fields.conn_id, fields.data, fields.size, fields.owned_data) {
         Some(layout) => {
             let _ = PACKET_LAYOUT.set(layout);
@@ -251,7 +251,7 @@ fn resolve_work_item_site(targets: &RegistryTargets<'_>, add_work_item: Option<u
     let got = crate::module_targets::unix::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE);
     let mut accepted = candidates.iter().filter_map(|&site| {
         let offset = site.checked_sub(code.base)?;
-        vapor_forge_patterns::unix::checks::check(
+        vapor_forge_targets::unix::checks::check(
             "steamclient",
             crate::module_targets::unix::PLATFORM,
             names::WORK_ITEM_SITE,
@@ -261,11 +261,11 @@ fn resolve_work_item_site(targets: &RegistryTargets<'_>, add_work_item: Option<u
         .ok()?;
         #[cfg(target_arch = "aarch64")]
         let decoded =
-            vapor_forge_patterns::work_item_site::arm64::decode(code.base, code.bytes, site, &got)
+            vapor_forge_targets::work_item_site::arm64::decode(code.base, code.bytes, site, &got)
                 .ok()?;
         #[cfg(not(target_arch = "aarch64"))]
         let decoded =
-            vapor_forge_patterns::work_item_site::decode(usize::BITS, code.base, code.bytes, site)
+            vapor_forge_targets::work_item_site::decode(usize::BITS, code.base, code.bytes, site)
                 .ok()?;
         (decoded.add_work_item == add_work_item
             && is_data(decoded.pool_slot)
@@ -314,14 +314,14 @@ fn work_item_site_candidates(targets: &RegistryTargets<'_>) -> Vec<usize> {
 /// the work item post site is decoded where its pattern matches, so it has to
 /// stay a pattern that matches the site directly.
 #[cfg(not(windows))]
-pub(crate) fn check_hotfix_shape(registry: &PatternRegistry, name: &str) -> Result<(), String> {
+pub(crate) fn check_hotfix_shape(registry: &TargetRegistry, name: &str) -> Result<(), String> {
     if cfg!(target_arch = "aarch64") || name != names::WORK_ITEM_SITE {
         return Ok(());
     }
     let direct = registry.get(name).is_some_and(|entry| {
         entry
             .variants()
-            .all(|variant| variant.follow() == vapor_forge_patterns::registry::FollowMode::None)
+            .all(|variant| variant.follow() == vapor_forge_targets::registry::FollowMode::None)
     });
     direct
         .then_some(())
@@ -333,7 +333,7 @@ pub(crate) fn check_hotfix_shape(registry: &PatternRegistry, name: &str) -> Resu
 #[cfg(not(target_arch = "aarch64"))]
 #[cfg(not(windows))]
 fn work_item_site_candidates(targets: &RegistryTargets<'_>) -> Vec<usize> {
-    use vapor_forge_patterns::registry::FollowMode;
+    use vapor_forge_targets::registry::FollowMode;
 
     let (registry, code) = (targets.registry, targets.code);
 
@@ -352,7 +352,7 @@ fn work_item_site_candidates(targets: &RegistryTargets<'_>) -> Vec<usize> {
             );
             continue;
         }
-        let pattern = match vapor_forge_patterns::Pattern::parse(variant.pattern()) {
+        let pattern = match vapor_forge_targets::Pattern::parse(variant.pattern()) {
             Ok(pattern) => pattern,
             Err(error) => {
                 warn!(hook = names::WORK_ITEM_SITE, %error, "pattern parse failed");

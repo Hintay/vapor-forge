@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use tracing::{debug, info};
 use vapor_forge_config::{AppId, RuntimeConfig};
 use vapor_forge_hook_engine::detour::Detour;
-use vapor_forge_patterns::names;
+use vapor_forge_targets::names;
 
 use vapor_forge_hook_engine::original::detour_or_return;
 

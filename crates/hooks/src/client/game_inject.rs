@@ -13,8 +13,8 @@ use tracing::{debug, info, warn};
 use vapor_forge_config::{AppId, LibraryInjectEntry};
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::detour_or_return;
-use vapor_forge_patterns::names;
 use vapor_forge_pe::{Export, Layout, Pe, PeKind};
+use vapor_forge_targets::names;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_BAD_LENGTH, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
 };

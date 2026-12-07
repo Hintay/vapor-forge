@@ -4,7 +4,7 @@ use std::sync::{Mutex, OnceLock};
 use tracing::{debug, info, warn};
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
-use vapor_forge_patterns::names;
+use vapor_forge_targets::names;
 
 use super::install::{config, effective_ticket_mode, runtime_snapshot, TICKET_CACHE};
 use vapor_forge_hook_engine::original::detour_or_return;

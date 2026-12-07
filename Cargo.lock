@@ -1379,8 +1379,8 @@ dependencies = [
  "ureq",
  "vapor-forge-config",
  "vapor-forge-core",
- "vapor-forge-patterns",
  "vapor-forge-steam-protocol",
+ "vapor-forge-targets",
  "vapor-forge-tool-support",
 ]
 
@@ -1431,12 +1431,12 @@ dependencies = [
  "vapor-forge-hook-engine",
  "vapor-forge-memory",
  "vapor-forge-packet-capture",
- "vapor-forge-patterns",
  "vapor-forge-pe",
  "vapor-forge-scripting",
  "vapor-forge-steam-native-abi",
  "vapor-forge-steam-protocol",
  "vapor-forge-sync-journal",
+ "vapor-forge-targets",
  "windows-sys 0.61.2",
 ]
 
@@ -1448,7 +1448,7 @@ dependencies = [
  "object",
  "thiserror",
  "vapor-forge-core",
- "vapor-forge-patterns",
+ "vapor-forge-targets",
 ]
 
 [[package]]
@@ -1463,23 +1463,6 @@ dependencies = [
  "vapor-forge-features",
  "vapor-forge-steam-protocol",
  "vapor-forge-tool-support",
-]
-
-[[package]]
-name = "vapor-forge-patterns"
-version = "0.1.0"
-dependencies = [
- "iced-x86",
- "keyvalues-parser",
- "memchr",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "toml",
- "ureq",
- "vapor-forge-pe",
- "zip",
 ]
 
 [[package]]
@@ -1535,6 +1518,23 @@ dependencies = [
  "thiserror",
  "vapor-forge-cloud-core",
  "vapor-forge-core",
+]
+
+[[package]]
+name = "vapor-forge-targets"
+version = "0.1.0"
+dependencies = [
+ "iced-x86",
+ "keyvalues-parser",
+ "memchr",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "toml",
+ "ureq",
+ "vapor-forge-pe",
+ "zip",
 ]
 
 [[package]]

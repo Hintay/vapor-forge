@@ -7,19 +7,19 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use tracing::{debug, error, info, warn};
 use vapor_forge_config::AppId;
 use vapor_forge_features::package::ReloadDiff;
-#[cfg(not(windows))]
-use vapor_forge_patterns::names;
 use vapor_forge_steam_native_abi::{
     package_info, CUtlMemoryGrowFn, GetPackageInfoArchFn, MarkLicenseAsChangedFn,
     RemoveSiteLicensesFn,
 };
 use vapor_forge_steam_protocol::LicensedPackage;
+#[cfg(not(windows))]
+use vapor_forge_targets::names;
 
 #[cfg(not(windows))]
 use crate::module_targets::{CodeRegion, ModuleTargets};
-use vapor_forge_patterns::appinfo_cache::{AppInfoLookup, TreeLayout};
+use vapor_forge_targets::appinfo_cache::{AppInfoLookup, TreeLayout};
 #[cfg(not(windows))]
-use vapor_forge_patterns::unix::engine_work_item_site::EngineWorkItemSite;
+use vapor_forge_targets::unix::engine_work_item_site::EngineWorkItemSite;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -665,7 +665,7 @@ fn resolve_appinfo_lookup(code: &CodeRegion) {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
     let (image, slide) = crate::module_targets::unix::mapped_image(code)?;
-    let lookup = vapor_forge_patterns::appinfo_cache::locate_by_scopes(&image)?;
+    let lookup = vapor_forge_targets::appinfo_cache::locate_by_scopes(&image)?;
     let slide = slide as usize;
     Ok(AppInfoLookup {
         rebuild: lookup.rebuild + slide,
@@ -679,7 +679,7 @@ fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
 /// name, reading GOT-indirect globals through the loader's relocations.
 #[cfg(target_arch = "aarch64")]
 fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
-    vapor_forge_patterns::appinfo_cache::arm64::locate_by_scopes(
+    vapor_forge_targets::appinfo_cache::arm64::locate_by_scopes(
         code.base,
         code.bytes,
         &crate::module_targets::unix::function_starts_of(code),
@@ -694,20 +694,20 @@ fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
     // SAFETY: written above during install and read-only afterward.
     let remove = unsafe { *std::ptr::addr_of!(FN_REMOVE_SITE_LICENSES) }
         .ok_or("RemoveSiteLicenses is unresolved")?;
-    vapor_forge_patterns::appinfo_cache::decode(usize::BITS, code.base, code.bytes, remove as usize)
+    vapor_forge_targets::appinfo_cache::decode(usize::BITS, code.base, code.bytes, remove as usize)
         .map_err(str::to_owned)
 }
 
 #[cfg(not(windows))]
 fn resolve_engine_work_item_site(code: &CodeRegion) {
     #[cfg(target_arch = "aarch64")]
-    let discovered = vapor_forge_patterns::unix::engine_work_item_site::arm64::discover(
+    let discovered = vapor_forge_targets::unix::engine_work_item_site::arm64::discover(
         code.base,
         code.bytes,
         &crate::module_targets::unix::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
     );
     #[cfg(not(target_arch = "aarch64"))]
-    let discovered = vapor_forge_patterns::unix::engine_work_item_site::discover(
+    let discovered = vapor_forge_targets::unix::engine_work_item_site::discover(
         usize::BITS,
         code.base,
         code.bytes,

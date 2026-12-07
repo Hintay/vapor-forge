@@ -2,19 +2,19 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use vapor_forge_patterns::elf::{ElfImage, ExecutableSegment};
-use vapor_forge_patterns::image::Image;
-use vapor_forge_patterns::macho::is_macho;
-use vapor_forge_patterns::recipe::{Locate, Table};
-use vapor_forge_patterns::registry::{
-    parse_toml_patterns, parse_toml_table, FollowMode, PatternArchitecture, PatternRegistry,
-    PatternTarget, PatternVariantLookup, RuntimePatternEntry, SteamBinaryFamily,
+use vapor_forge_targets::elf::{ElfImage, ExecutableSegment};
+use vapor_forge_targets::image::Image;
+use vapor_forge_targets::macho::is_macho;
+use vapor_forge_targets::recipe::{Locate, Table};
+use vapor_forge_targets::registry::{
+    parse_toml_patterns, parse_toml_table, Architecture, FollowMode, PatternVariantLookup,
+    RuntimePatternEntry, SteamBinaryFamily, TableTarget, TargetRegistry,
 };
-use vapor_forge_patterns::scan::{
+use vapor_forge_targets::scan::{
     scan_code, CodeView, ModuleScanReport, PatternRef, PatternScanEntry,
 };
-use vapor_forge_patterns::unix;
-use vapor_forge_patterns::unix::checks::{
+use vapor_forge_targets::unix;
+use vapor_forge_targets::unix::checks::{
     self, scan_coverage,
     x86::report::{
         scan_config_store_uint64_wrapper_abi, scan_cuser_stats_adapters,
@@ -23,7 +23,7 @@ use vapor_forge_patterns::unix::checks::{
     },
     x86::Isa,
 };
-use vapor_forge_patterns::unix::vtable_scan::{self, ElfClass};
+use vapor_forge_targets::unix::vtable_scan::{self, ElfClass};
 
 fn main() {
     if let Err(error) = run() {
@@ -53,7 +53,7 @@ fn run() -> Result<(), String> {
 
 #[derive(Debug)]
 struct Args {
-    arch: Option<PatternArchitecture>,
+    arch: Option<Architecture>,
     patterns: Option<PathBuf>,
     steamclient: Option<PathBuf>,
     steamui: Option<PathBuf>,
@@ -130,16 +130,16 @@ fn usage() -> String {
 
 /// The target file `--arch` names. Windows targets are located without
 /// patterns, so there is no Windows file to scan.
-fn parse_arch(value: &str) -> Result<PatternArchitecture, String> {
-    match PatternArchitecture::from_name(value) {
-        Ok(PatternArchitecture::Win64) | Err(_) => {
+fn parse_arch(value: &str) -> Result<Architecture, String> {
+    match Architecture::from_name(value) {
+        Ok(Architecture::Win64) | Err(_) => {
             Err(format!("unsupported --arch {value:?}\n{}", usage()))
         }
         Ok(architecture) => Ok(architecture),
     }
 }
 
-fn target_file_path(architecture: PatternArchitecture) -> PathBuf {
+fn target_file_path(architecture: Architecture) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../res/targets")
         .join(format!("{}.toml", architecture.as_str()))
@@ -154,7 +154,7 @@ struct PatternSet {
     /// The targets a hotfix changes.
     hotfix: Vec<String>,
     /// The Windows table of a hotfix, when one is given for Windows.
-    win64_hotfix: Option<PatternRegistry>,
+    win64_hotfix: Option<TargetRegistry>,
 }
 
 impl PatternSet {
@@ -162,10 +162,10 @@ impl PatternSet {
         if let Some(path) = args.patterns.as_deref() {
             let text = std::fs::read_to_string(path)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
-            let registry = PatternRegistry::from_hotfix_text_any_family(&text)
+            let registry = TargetRegistry::from_hotfix_text_any_family(&text)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             let mut set = Self::from_registry(&registry, format!("hotfix={}", path.display()))?;
-            set.win64_hotfix = PatternRegistry::from_hotfix_text(&text, WIN64).ok();
+            set.win64_hotfix = TargetRegistry::from_hotfix_text(&text, WIN64).ok();
             return Ok(set);
         }
 
@@ -178,16 +178,16 @@ impl PatternSet {
             );
         }
 
-        let architecture = PatternArchitecture::current()
+        let architecture = Architecture::current()
             .ok_or("this host has no shipped target file; use --arch or --patterns")?;
         Self::from_registry(
-            &PatternRegistry::embedded_any_family(architecture),
+            &TargetRegistry::embedded_any_family(architecture),
             "embedded patterns".to_owned(),
         )
     }
 
     /// The effective table of `registry`, every family's shapes included.
-    fn from_registry(registry: &PatternRegistry, source: String) -> Result<Self, String> {
+    fn from_registry(registry: &TargetRegistry, source: String) -> Result<Self, String> {
         let table = registry.table()?;
         let mut entries = Vec::new();
         for entry in table.entries() {
@@ -219,11 +219,7 @@ impl PatternSet {
     }
 
     /// A complete target file for `architecture`.
-    fn load_file(
-        path: &Path,
-        architecture: PatternArchitecture,
-        source: String,
-    ) -> Result<Self, String> {
+    fn load_file(path: &Path, architecture: Architecture, source: String) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let mut entries: Vec<_> = parse_toml_patterns(&text)?
@@ -349,8 +345,8 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
 
     let code = CodeView::from_file(&data)?;
     let (platform, isa) = match segment.elf_class {
-        ElfClass::Elf64 => (PatternArchitecture::X86_64, Isa::X86_64),
-        ElfClass::Elf32 => (PatternArchitecture::X86, Isa::X86),
+        ElfClass::Elf64 => (Architecture::X86_64, Isa::X86_64),
+        ElfClass::Elf32 => (Architecture::X86, Isa::X86),
     };
     let report = resolve_and_report(module, path, &data, &code, platform, &variants, patterns)?;
     let mut failed = report.failure_count() > 0;
@@ -391,7 +387,7 @@ fn resolve_and_report(
     path: &Path,
     data: &[u8],
     code: &CodeView<'_>,
-    platform: PatternArchitecture,
+    platform: Architecture,
     variants: &[PatternRef<'_>],
     patterns: &PatternSet,
 ) -> Result<ModuleScanReport, String> {
@@ -459,7 +455,7 @@ fn locate_recipes(
     module: &str,
     data: &[u8],
     code: &CodeView<'_>,
-    platform: PatternArchitecture,
+    platform: Architecture,
     patterns: &PatternSet,
     scanned: &ModuleScanReport,
 ) -> Result<Vec<PatternScanEntry>, String> {
@@ -486,11 +482,7 @@ fn locate_recipes(
 
 /// Report every recipe target of `module` that has no check.
 /// Returns true when any is missing.
-fn scan_recipe_coverage(
-    module: &str,
-    platform: PatternArchitecture,
-    patterns: &PatternSet,
-) -> bool {
+fn scan_recipe_coverage(module: &str, platform: Architecture, patterns: &PatternSet) -> bool {
     let mut failed = false;
     for entry in patterns
         .table
@@ -517,8 +509,8 @@ fn resolved_targets(report: &ModuleScanReport) -> impl Iterator<Item = (&str, us
 /// Resolve every pattern against an arm64 library (the arm64 slice of a
 /// Mach-O file, or an AArch64 ELF) and check each resolved body with its
 /// arm64 check.
-const WIN64: PatternTarget = PatternTarget {
-    architecture: PatternArchitecture::Win64,
+const WIN64: TableTarget = TableTarget {
+    architecture: Architecture::Win64,
     binary_family: SteamBinaryFamily::Ordinary,
 };
 
@@ -530,8 +522,8 @@ fn scan_pe_module(
     data: &[u8],
     patterns: &PatternSet,
 ) -> Result<bool, String> {
-    use vapor_forge_patterns::msvc_vtable::PeImage;
-    use vapor_forge_patterns::windows::Analysis;
+    use vapor_forge_targets::msvc_vtable::PeImage;
+    use vapor_forge_targets::windows::Analysis;
 
     let image = PeImage::from_file(data).map_err(|error| format!("{}: {error}", path.display()))?;
     let analysis = Analysis::new(&image)?;
@@ -539,7 +531,7 @@ fn scan_pe_module(
     let registry = match &patterns.win64_hotfix {
         Some(registry) => registry,
         None => {
-            shipped = PatternRegistry::embedded_for_target(WIN64);
+            shipped = TargetRegistry::embedded_for_target(WIN64);
             &shipped
         }
     };
@@ -651,9 +643,9 @@ fn scan_arm64_module(
 ) -> Result<bool, String> {
     let code = CodeView::from_file(data)?;
     let platform = if is_macho(data) {
-        PatternArchitecture::MacosArm64
+        Architecture::MacosArm64
     } else {
-        PatternArchitecture::LinuxArm64
+        Architecture::LinuxArm64
     };
     let variants = patterns.module_variants(module)?;
     println!(
@@ -682,7 +674,7 @@ fn scan_arm64_module(
         target("CNetPacket::Release"),
     ) {
         let label = "CNetPacket layout";
-        match vapor_forge_patterns::cnet_packet::decode_api_for(code.arch, code.bytes, alloc, init, release) {
+        match vapor_forge_targets::cnet_packet::decode_api_for(code.arch, code.bytes, alloc, init, release) {
             Ok(api) => println!(
                 "  OK   {label:<58} conn_id=0x{:x} data=0x{:x} size=0x{:x} owned=0x{:x} refcount=0x{:x} object=0x{:x}",
                 api.fields.conn_id,
@@ -739,10 +731,10 @@ fn scan_arm64_module(
 fn scan_arm64_steamclient_layouts(
     code: &CodeView<'_>,
     resolved_at: &dyn Fn(&str) -> Option<usize>,
-    got: vapor_forge_patterns::arm64::GotReader<'_>,
+    got: vapor_forge_targets::arm64::GotReader<'_>,
 ) -> bool {
-    use vapor_forge_patterns::unix::{engine_work_item_site, env_writer, http};
-    use vapor_forge_patterns::{appinfo_cache, depot_key_loader, work_item_site};
+    use vapor_forge_targets::unix::{engine_work_item_site, env_writer, http};
+    use vapor_forge_targets::{appinfo_cache, depot_key_loader, work_item_site};
     let base = code.vaddr as usize;
     let bytes = code.bytes;
     let mut failed = false;
@@ -853,7 +845,7 @@ fn scan_arm64_steamclient_layouts(
 
 fn scan_engine_work_item_layout(data: &[u8], segment: &ExecutableSegment<'_>) -> bool {
     let label = "CSteamEngine work-item queue and allocator";
-    let result = vapor_forge_patterns::unix::engine_work_item_site::discover(
+    let result = vapor_forge_targets::unix::engine_work_item_site::discover(
         u32::from(segment.elf_class.bits()),
         segment.vaddr as usize,
         segment.bytes,
@@ -901,7 +893,7 @@ fn scan_engine_work_item_layout(data: &[u8], segment: &ExecutableSegment<'_>) ->
 fn scan_appinfo_lookup(data: &[u8], segment: &ExecutableSegment<'_>) -> bool {
     let label = "app-info lookup (MarkUnknownEntries)";
     let located = Image::parse(data)
-        .and_then(|image| vapor_forge_patterns::appinfo_cache::locate_by_scopes(&image));
+        .and_then(|image| vapor_forge_targets::appinfo_cache::locate_by_scopes(&image));
     let lookup = match located {
         Ok(lookup) => lookup,
         Err(error) => {
@@ -909,7 +901,7 @@ fn scan_appinfo_lookup(data: &[u8], segment: &ExecutableSegment<'_>) -> bool {
             return true;
         }
     };
-    let engine = vapor_forge_patterns::unix::engine_work_item_site::discover(
+    let engine = vapor_forge_targets::unix::engine_work_item_site::discover(
         u32::from(segment.elf_class.bits()),
         segment.vaddr as usize,
         segment.bytes,
@@ -1249,19 +1241,10 @@ mod tests {
 
     #[test]
     fn parses_arch_names() {
-        assert_eq!(parse_arch("linux-x86").unwrap(), PatternArchitecture::X86);
-        assert_eq!(
-            parse_arch("linux-x86_64").unwrap(),
-            PatternArchitecture::X86_64
-        );
-        assert_eq!(
-            parse_arch("linux-arm64").unwrap(),
-            PatternArchitecture::LinuxArm64
-        );
-        assert_eq!(
-            parse_arch("macos-arm64").unwrap(),
-            PatternArchitecture::MacosArm64
-        );
+        assert_eq!(parse_arch("linux-x86").unwrap(), Architecture::X86);
+        assert_eq!(parse_arch("linux-x86_64").unwrap(), Architecture::X86_64);
+        assert_eq!(parse_arch("linux-arm64").unwrap(), Architecture::LinuxArm64);
+        assert_eq!(parse_arch("macos-arm64").unwrap(), Architecture::MacosArm64);
         assert!(parse_arch("x86_64").is_err());
         assert!(parse_arch("windows-x86_64").is_err());
     }
@@ -1278,7 +1261,7 @@ mod tests {
         ])
         .unwrap();
 
-        assert_eq!(args.arch, Some(PatternArchitecture::X86_64));
+        assert_eq!(args.arch, Some(Architecture::X86_64));
         assert!(args.patterns.is_none());
         assert_eq!(args.steamclient.unwrap(), PathBuf::from("steamclient.so"));
         assert_eq!(args.steamui.unwrap(), PathBuf::from("steamui.so"));

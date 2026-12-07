@@ -165,7 +165,7 @@ fn current_hook_architecture() -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// Pattern registry
+// Target registry
 // ---------------------------------------------------------------------------
 
 /// Upper bound on Steam module mappings read from /proc/self/maps. Every page

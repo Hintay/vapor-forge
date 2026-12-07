@@ -5,7 +5,7 @@
 use std::ptr::addr_of_mut;
 
 use vapor_forge_hook_engine::detour::PendingDetour;
-use vapor_forge_patterns::names;
+use vapor_forge_targets::names;
 
 use super::finalize::{install, ready, whole_or_none};
 use super::package_info::{self, GetPackageInfoHookFn};

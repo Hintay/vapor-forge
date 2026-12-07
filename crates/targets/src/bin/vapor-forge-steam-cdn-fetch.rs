@@ -7,13 +7,13 @@ use std::time::Duration;
 use keyvalues_parser::Obj;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use vapor_forge_patterns::elf::{ElfClass, ElfImage};
-use vapor_forge_patterns::macho::is_macho;
-use vapor_forge_patterns::registry::{parse_toml_patterns, parse_toml_table, PatternArchitecture};
-use vapor_forge_patterns::scan::{
+use vapor_forge_targets::elf::{ElfClass, ElfImage};
+use vapor_forge_targets::macho::is_macho;
+use vapor_forge_targets::registry::{parse_toml_patterns, parse_toml_table, Architecture};
+use vapor_forge_targets::scan::{
     scan_module, CodeView, ModuleScanReport, PatternRef, PatternScanEntry,
 };
-use vapor_forge_patterns::unix;
+use vapor_forge_targets::unix;
 use zip::ZipArchive;
 
 const CDN_BASE: &str = "https://client-update.akamai.steamstatic.com";
@@ -724,32 +724,26 @@ fn scan_library(
 ) -> Result<ModuleScanReport, String> {
     let data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let (patterns, platform) = if is_macho(&data) {
-        (
-            patterns_arm64.macos.as_slice(),
-            PatternArchitecture::MacosArm64,
-        )
+        (patterns_arm64.macos.as_slice(), Architecture::MacosArm64)
     } else {
         let image = ElfImage::parse(&data)?;
         match image.class {
-            _ if image.is_aarch64() => (
-                patterns_arm64.linux.as_slice(),
-                PatternArchitecture::LinuxArm64,
-            ),
-            ElfClass::Elf32 => (patterns_x86, PatternArchitecture::X86),
-            ElfClass::Elf64 => (patterns_x86_64, PatternArchitecture::X86_64),
+            _ if image.is_aarch64() => (patterns_arm64.linux.as_slice(), Architecture::LinuxArm64),
+            ElfClass::Elf32 => (patterns_x86, Architecture::X86),
+            ElfClass::Elf64 => (patterns_x86_64, Architecture::X86_64),
         }
     };
     // Several matches of one pattern are settled by the entry's registered
     // body check, the rule the runtime applies as well.
     let accept = |code: &[u8], name: &str, offset: usize| {
-        vapor_forge_patterns::unix::checks::check(module, platform, name, code, offset).is_ok()
+        vapor_forge_targets::unix::checks::check(module, platform, name, code, offset).is_ok()
     };
     let mut report = scan_module(module, path, &data, patterns, Some(&accept))?;
     // Recipe targets are located from the image and checked the same way.
     let text = match platform {
-        PatternArchitecture::X86 => PATTERNS_X86,
-        PatternArchitecture::X86_64 => PATTERNS_X86_64,
-        PatternArchitecture::MacosArm64 => PATTERNS_MACOS_ARM64,
+        Architecture::X86 => PATTERNS_X86,
+        Architecture::X86_64 => PATTERNS_X86_64,
+        Architecture::MacosArm64 => PATTERNS_MACOS_ARM64,
         _ => PATTERNS_LINUX_ARM64,
     };
     let table = parse_toml_table(text, platform)?;
@@ -1023,10 +1017,10 @@ mod tests {
     #[test]
     fn embedded_target_sets_cover_both_modules() {
         for (text, architecture) in [
-            (PATTERNS_X86, PatternArchitecture::X86),
-            (PATTERNS_X86_64, PatternArchitecture::X86_64),
-            (PATTERNS_MACOS_ARM64, PatternArchitecture::MacosArm64),
-            (PATTERNS_LINUX_ARM64, PatternArchitecture::LinuxArm64),
+            (PATTERNS_X86, Architecture::X86),
+            (PATTERNS_X86_64, Architecture::X86_64),
+            (PATTERNS_MACOS_ARM64, Architecture::MacosArm64),
+            (PATTERNS_LINUX_ARM64, Architecture::LinuxArm64),
         ] {
             let table = parse_toml_table(text, architecture).expect("embedded targets check");
             for module in ["steamclient", "steamui"] {

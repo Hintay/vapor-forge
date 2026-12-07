@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "runtime-semantic")]
-extern crate self as vapor_forge_patterns;
+extern crate self as vapor_forge_targets;
 
 use thiserror::Error;
 
@@ -350,7 +350,7 @@ pub fn follow_last_call_before_ret(
 }
 
 // ---------------------------------------------------------------------------
-// Pattern registry loaded from TOML file
+// Target registry loaded from TOML file
 // ---------------------------------------------------------------------------
 
 pub mod registry;

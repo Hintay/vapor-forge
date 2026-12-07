@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tracing::{debug, error};
 use vapor_forge_hook_engine::detour::Detour;
-use vapor_forge_patterns::names;
+use vapor_forge_targets::names;
 
 use crate::module_targets::CodeRegion;
 use vapor_forge_hook_engine::detour::{self, PendingDetour};

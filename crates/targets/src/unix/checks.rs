@@ -11,7 +11,7 @@ pub mod x86;
 
 use std::borrow::Cow;
 
-use crate::registry::PatternArchitecture;
+use crate::registry::Architecture;
 use crate::scan::{group_variants, PatternRef};
 use x86::Isa;
 
@@ -135,18 +135,18 @@ impl Evidence {
 
 /// Checks registered for one library and platform. Windows has none here:
 /// its targets are checked by [`crate::windows`].
-pub fn table(module: &str, platform: PatternArchitecture) -> &'static [BodyCheck] {
+pub fn table(module: &str, platform: Architecture) -> &'static [BodyCheck] {
     match platform {
-        PatternArchitecture::X86 => x86::table(module, Isa::X86),
-        PatternArchitecture::X86_64 => x86::table(module, Isa::X86_64),
-        PatternArchitecture::MacosArm64 => arm64::table(module, arm64::Platform::Macos),
-        PatternArchitecture::LinuxArm64 => arm64::table(module, arm64::Platform::Linux),
-        PatternArchitecture::Win64 => &[],
+        Architecture::X86 => x86::table(module, Isa::X86),
+        Architecture::X86_64 => x86::table(module, Isa::X86_64),
+        Architecture::MacosArm64 => arm64::table(module, arm64::Platform::Macos),
+        Architecture::LinuxArm64 => arm64::table(module, arm64::Platform::Linux),
+        Architecture::Win64 => &[],
     }
 }
 
 /// The body check registered for one pattern entry, if any.
-pub fn find(module: &str, platform: PatternArchitecture, name: &str) -> Option<&'static BodyCheck> {
+pub fn find(module: &str, platform: Architecture, name: &str) -> Option<&'static BodyCheck> {
     table(module, platform)
         .iter()
         .find(|check| check.name == name)
@@ -172,33 +172,29 @@ fn check_registered(
 /// evidence.
 pub fn check(
     module: &str,
-    platform: PatternArchitecture,
+    platform: Architecture,
     name: &str,
     code: &[u8],
     offset: usize,
 ) -> Result<(), String> {
     match platform {
-        PatternArchitecture::X86 => x86::check(module, Isa::X86, name, code, offset),
-        PatternArchitecture::X86_64 => x86::check(module, Isa::X86_64, name, code, offset),
+        Architecture::X86 => x86::check(module, Isa::X86, name, code, offset),
+        Architecture::X86_64 => x86::check(module, Isa::X86_64, name, code, offset),
         _ => check_registered(table(module, platform), name, code, offset),
     }
 }
 
-pub fn has_check(module: &str, platform: PatternArchitecture, name: &str) -> bool {
+pub fn has_check(module: &str, platform: Architecture, name: &str) -> bool {
     match platform {
-        PatternArchitecture::X86 => x86::has_check(module, Isa::X86, name),
-        PatternArchitecture::X86_64 => x86::has_check(module, Isa::X86_64, name),
+        Architecture::X86 => x86::has_check(module, Isa::X86, name),
+        Architecture::X86_64 => x86::has_check(module, Isa::X86_64, name),
         _ => find(module, platform, name).is_some(),
     }
 }
 
 /// Report every pattern group of `module` that has no check.
 /// Returns true when any is missing.
-pub fn scan_coverage(
-    module: &str,
-    platform: PatternArchitecture,
-    variants: &[PatternRef<'_>],
-) -> bool {
+pub fn scan_coverage(module: &str, platform: Architecture, variants: &[PatternRef<'_>]) -> bool {
     let mut failed = false;
     for group in group_variants(variants) {
         let entry = group[0];

@@ -428,7 +428,7 @@ fn scan_current_app_resolver(
         .and_then(|func_va| func_va.checked_sub(text_vaddr))
         .and_then(|offset| usize::try_from(offset).ok())
         .and_then(|offset| {
-            vapor_forge_patterns::unix::current_app::resolve(code, text_vaddr, offset, bitness)
+            vapor_forge_targets::unix::current_app::resolve(code, text_vaddr, offset, bitness)
         });
     match site {
         Some(site) => {
@@ -696,7 +696,7 @@ fn scan_work_item_site(
         return false;
     };
     let base = vaddr as usize;
-    let decoded = vapor_forge_patterns::work_item_site::decode(bitness, base, code, base + site)
+    let decoded = vapor_forge_targets::work_item_site::decode(bitness, base, code, base + site)
         .and_then(|decoded| {
             if decoded.add_work_item == base + add_work_item {
                 Ok(decoded)
@@ -741,13 +741,13 @@ fn scan_env_writer_abi(
     let Some(&offset) = resolved.get("SetEnvString") else {
         return false;
     };
-    match vapor_forge_patterns::unix::env_writer::decode_abi(bitness, code, offset) {
+    match vapor_forge_targets::unix::env_writer::decode_abi(bitness, code, offset) {
         Some(abi) => {
             let form = match abi {
-                vapor_forge_patterns::unix::env_writer::EnvWriterAbi::KeyValue => {
+                vapor_forge_targets::unix::env_writer::EnvWriterAbi::KeyValue => {
                     "(envMap, key, value)"
                 }
-                vapor_forge_patterns::unix::env_writer::EnvWriterAbi::KeyValueSeparator => {
+                vapor_forge_targets::unix::env_writer::EnvWriterAbi::KeyValueSeparator => {
                     "(envMap, key, value, flag, separator)"
                 }
             };
@@ -781,7 +781,7 @@ fn scan_cnet_packet_layout(
         // Each unresolved function is already reported on its own line.
         return false;
     };
-    match vapor_forge_patterns::cnet_packet::decode_api(bitness, code, alloc, init, release) {
+    match vapor_forge_targets::cnet_packet::decode_api(bitness, code, alloc, init, release) {
         Ok(api) => {
             println!(
                 "  OK   {:<58} conn_id=0x{:x} data=0x{:x} size=0x{:x} owned=0x{:x} refs=0x{:x} object=0x{:x}",

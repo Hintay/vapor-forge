@@ -4,8 +4,8 @@ use std::sync::Mutex;
 
 use tracing::{debug, error, info};
 use vapor_forge_config::AppId;
-use vapor_forge_patterns::names;
 use vapor_forge_steam_native_abi::steamui::{CAppOverviewChange, CSteamApp};
+use vapor_forge_targets::names;
 
 use vapor_forge_hook_engine::original::detour_or_return;
 

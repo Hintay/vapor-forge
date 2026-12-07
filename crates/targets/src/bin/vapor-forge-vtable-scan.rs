@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use serde_json::json;
-use vapor_forge_patterns::unix::vtable_scan::{scan_file, DEFAULT_INTERFACES};
+use vapor_forge_targets::unix::vtable_scan::{scan_file, DEFAULT_INTERFACES};
 
 fn main() {
     if let Err(error) = run() {
@@ -33,10 +33,8 @@ fn run() -> Result<(), String> {
             .iter()
             .any(|interface| interface.name == "IClientConfigStore")
         {
-            vapor_forge_patterns::unix::vtable_scan::validate_config_store_uint64_abi(
-                path, &report,
-            )
-            .map_err(|error| format!("{}: {error}", path.display()))?;
+            vapor_forge_targets::unix::vtable_scan::validate_config_store_uint64_abi(path, &report)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
         }
         reports.push(report);
     }
@@ -132,15 +130,15 @@ fn usage() -> String {
         .to_owned()
 }
 
-const WIN64: vapor_forge_patterns::registry::PatternTarget =
-    vapor_forge_patterns::registry::PatternTarget {
-        architecture: vapor_forge_patterns::registry::PatternArchitecture::Win64,
-        binary_family: vapor_forge_patterns::registry::SteamBinaryFamily::Ordinary,
+const WIN64: vapor_forge_targets::registry::TableTarget =
+    vapor_forge_targets::registry::TableTarget {
+        architecture: vapor_forge_targets::registry::Architecture::Win64,
+        binary_family: vapor_forge_targets::registry::SteamBinaryFamily::Ordinary,
     };
 
 /// The shipped Windows table.
-fn shipped() -> vapor_forge_patterns::registry::PatternRegistry {
-    vapor_forge_patterns::registry::PatternRegistry::embedded_for_target(WIN64)
+fn shipped() -> vapor_forge_targets::registry::TargetRegistry {
+    vapor_forge_targets::registry::TargetRegistry::embedded_for_target(WIN64)
 }
 
 /// Check a Windows hotfix against this DLL: every target it changes must
@@ -152,11 +150,11 @@ fn print_patterns(
     patterns: &std::path::Path,
     interfaces: Option<&[String]>,
 ) -> Result<(), String> {
-    use vapor_forge_patterns::msvc_vtable::PeImage;
-    use vapor_forge_patterns::registry::PatternRegistry;
-    use vapor_forge_patterns::windows::Analysis;
+    use vapor_forge_targets::msvc_vtable::PeImage;
+    use vapor_forge_targets::registry::TargetRegistry;
+    use vapor_forge_targets::windows::Analysis;
 
-    let registry = PatternRegistry::with_hotfix(patterns, WIN64)?;
+    let registry = TargetRegistry::with_hotfix(patterns, WIN64)?;
     let image =
         PeImage::from_file(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
     let analysis = Analysis::new(&image)?;
@@ -171,8 +169,8 @@ fn print_patterns(
     }
     for (name, function) in &checked {
         let by = match table.get(module, name).map(|entry| &entry.locate) {
-            Some(vapor_forge_patterns::recipe::Locate::Pattern) => "pattern",
-            Some(vapor_forge_patterns::recipe::Locate::Decoder { .. }) => "decoder",
+            Some(vapor_forge_targets::recipe::Locate::Pattern) => "pattern",
+            Some(vapor_forge_targets::recipe::Locate::Decoder { .. }) => "decoder",
             _ => "recipe",
         };
         match function {
@@ -187,9 +185,9 @@ fn print_patterns(
 /// For each target of this DLL, the functions its check accepts; a specific
 /// check accepts exactly one. Leaf targets have no function entry to sweep.
 fn print_checks(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    use vapor_forge_patterns::msvc_vtable::PeImage;
-    use vapor_forge_patterns::recipe::Locate;
-    use vapor_forge_patterns::windows::Analysis;
+    use vapor_forge_targets::msvc_vtable::PeImage;
+    use vapor_forge_targets::recipe::Locate;
+    use vapor_forge_targets::windows::Analysis;
 
     let image =
         PeImage::from_file(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -242,10 +240,10 @@ fn print_pe(
     path: &std::path::Path,
     bytes: &[u8],
     interfaces: Option<&[String]>,
-    registry: &vapor_forge_patterns::registry::PatternRegistry,
+    registry: &vapor_forge_targets::registry::TargetRegistry,
 ) -> Result<(), String> {
-    use vapor_forge_patterns::msvc_vtable::{base_class_offset, PeImage};
-    use vapor_forge_patterns::windows::Analysis;
+    use vapor_forge_targets::msvc_vtable::{base_class_offset, PeImage};
+    use vapor_forge_targets::windows::Analysis;
 
     let image =
         PeImage::from_file(bytes).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -378,8 +376,8 @@ fn print_pe(
 }
 
 /// "steamui" for SteamUI.dll, else "steamclient".
-fn module_of(analysis: &vapor_forge_patterns::windows::Analysis<'_>) -> &'static str {
-    let app_controller = vapor_forge_patterns::windows::APP_CONTROLLER_TYPE;
+fn module_of(analysis: &vapor_forge_targets::windows::Analysis<'_>) -> &'static str {
+    let app_controller = vapor_forge_targets::windows::APP_CONTROLLER_TYPE;
     if analysis
         .vtables()
         .iter()
@@ -392,8 +390,8 @@ fn module_of(analysis: &vapor_forge_patterns::windows::Analysis<'_>) -> &'static
 }
 
 fn print_steamui(
-    analysis: &vapor_forge_patterns::windows::Analysis<'_>,
-    registry: &vapor_forge_patterns::registry::PatternRegistry,
+    analysis: &vapor_forge_targets::windows::Analysis<'_>,
+    registry: &vapor_forge_targets::registry::TargetRegistry,
 ) {
     let targets = analysis.resolve_steamui(registry);
     let show = |name: &str, value: &Result<u32, String>| match value {
@@ -427,7 +425,7 @@ fn print_steamui(
     }
 }
 
-fn print_text(reports: &[vapor_forge_patterns::unix::vtable_scan::VtableScanReport]) {
+fn print_text(reports: &[vapor_forge_targets::unix::vtable_scan::VtableScanReport]) {
     for report in reports {
         println!(
             "{}: {} candidates={} interfaces={}",
@@ -474,7 +472,7 @@ fn print_text(reports: &[vapor_forge_patterns::unix::vtable_scan::VtableScanRepo
 }
 
 fn print_json(
-    reports: &[vapor_forge_patterns::unix::vtable_scan::VtableScanReport],
+    reports: &[vapor_forge_targets::unix::vtable_scan::VtableScanReport],
 ) -> Result<(), String> {
     let value = json!({
         "modules": reports.iter().map(|report| {
@@ -517,14 +515,14 @@ fn print_json(
 }
 
 fn config_store_summary(
-    report: &vapor_forge_patterns::unix::vtable_scan::VtableScanReport,
-) -> Option<vapor_forge_patterns::unix::vtable_scan::ConfigStoreUint64AbiSummary> {
+    report: &vapor_forge_targets::unix::vtable_scan::VtableScanReport,
+) -> Option<vapor_forge_targets::unix::vtable_scan::ConfigStoreUint64AbiSummary> {
     report
         .interfaces
         .iter()
         .any(|interface| interface.name == "IClientConfigStore")
         .then(|| {
-            vapor_forge_patterns::unix::vtable_scan::validate_config_store_uint64_abi(
+            vapor_forge_targets::unix::vtable_scan::validate_config_store_uint64_abi(
                 &PathBuf::from(&report.path),
                 report,
             )

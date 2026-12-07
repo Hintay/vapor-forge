@@ -3,7 +3,7 @@ use core::ffi::c_void;
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::detour_or_return;
-use vapor_forge_patterns::names;
+use vapor_forge_targets::names;
 
 pub(crate) type GetLockingAccountFn = unsafe extern "C" fn(*mut c_void, u32) -> u32;
 

@@ -1,17 +1,15 @@
 //! steamclient64.dll hook batch, and the online hotfix table of both Windows
 //! libraries. Targets come from
-//! [`vapor_forge_patterns::windows`], which reads the mapped module's RTTI,
+//! [`vapor_forge_targets::windows`], which reads the mapped module's RTTI,
 //! IPC interface tables and profiling scope names instead of byte patterns.
 
 use std::ptr::addr_of_mut;
 
 use tracing::{debug, error, info, warn};
-use vapor_forge_patterns::msvc_vtable::PeImage;
-use vapor_forge_patterns::names;
-use vapor_forge_patterns::registry::{
-    PatternArchitecture, PatternRegistry, PatternTarget, SteamBinaryFamily,
-};
-use vapor_forge_patterns::windows::{Analysis, WindowsTargets};
+use vapor_forge_targets::msvc_vtable::PeImage;
+use vapor_forge_targets::names;
+use vapor_forge_targets::registry::{Architecture, SteamBinaryFamily, TableTarget, TargetRegistry};
+use vapor_forge_targets::windows::{Analysis, WindowsTargets};
 
 use super::client_hooks::{ClientHooks, PlatformDetours};
 use super::finalize::{install, ready, whole_or_none};
@@ -27,13 +25,13 @@ use crate::module_targets::ModuleTargets;
 const MODULE: &str = "steamclient64.dll";
 
 /// Windows ships one build of each library.
-pub(crate) const TARGET: PatternTarget = PatternTarget {
-    architecture: PatternArchitecture::Win64,
+pub(crate) const TARGET: TableTarget = TableTarget {
+    architecture: Architecture::Win64,
     binary_family: SteamBinaryFamily::Ordinary,
 };
 
 /// The table to resolve `module` ("steamclient" or "steamui") with.
-pub(crate) fn registry(module: &str, analysis: &Analysis<'_>) -> PatternRegistry {
+pub(crate) fn registry(module: &str, analysis: &Analysis<'_>) -> TargetRegistry {
     super::hotfix::active_registry(module, TARGET, &|registry| {
         for (name, function) in analysis.check_hotfix(module, registry)? {
             match function {
@@ -155,7 +153,7 @@ pub(super) fn install_steamclient() {
         .as_ref()
         .ok()
         .filter(|(_, calls)| {
-            depot::set_key_buffer_calls(vapor_forge_patterns::depot_key_loader::KeyBufferCalls {
+            depot::set_key_buffer_calls(vapor_forge_targets::depot_key_loader::KeyBufferCalls {
                 ensure_capacity: base + calls.ensure_capacity,
                 seek_put: base + calls.seek_put,
             })

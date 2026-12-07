@@ -1,5 +1,5 @@
 //! Linux and macOS hook batches: targets are located in the mapped ELF or
-//! Mach-O image through the pattern registry, whose table may carry a
+//! Mach-O image through the target registry, whose table may carry a
 //! validated online hotfix.
 
 use std::ptr::addr_of_mut;
@@ -8,11 +8,9 @@ use tracing::{error, info, warn};
 use vapor_forge_hook_engine::detour::PendingDetour;
 #[cfg(not(target_os = "macos"))]
 use vapor_forge_memory::{find_proc_self_maps_targets, ProcMapsEntry};
-use vapor_forge_patterns::names;
-use vapor_forge_patterns::registry::{
-    PatternArchitecture, PatternRegistry, PatternTarget, SteamBinaryFamily,
-};
-use vapor_forge_patterns::unix::env_writer::EnvWriterAbi;
+use vapor_forge_targets::names;
+use vapor_forge_targets::registry::{Architecture, SteamBinaryFamily, TableTarget, TargetRegistry};
+use vapor_forge_targets::unix::env_writer::EnvWriterAbi;
 
 use super::client_hooks::{ClientHooks, PlatformDetours};
 use super::finalize::{install, ready, whole_or_none};
@@ -27,7 +25,7 @@ use crate::module_targets::CodeRegion;
 use crate::module_targets::ModuleTargets;
 
 /// Load a target-specific hotfix after validating it against the live module.
-fn load_pattern_registry(module: &str, code: &CodeRegion) -> Option<PatternRegistry> {
+fn load_pattern_registry(module: &str, code: &CodeRegion) -> Option<TargetRegistry> {
     let Some(target) = current_pattern_target(module, code) else {
         error!(
             module,
@@ -45,7 +43,7 @@ fn load_pattern_registry(module: &str, code: &CodeRegion) -> Option<PatternRegis
 /// Every target of `module` the registry's hotfix changes must resolve in
 /// the live module, by its pattern or its recipe in the registry's table,
 /// and pass its check.
-fn check_hotfix(registry: &PatternRegistry, module: &str, code: &CodeRegion) -> Result<(), String> {
+fn check_hotfix(registry: &TargetRegistry, module: &str, code: &CodeRegion) -> Result<(), String> {
     for name in registry.hotfix_names(module) {
         crate::client::network::check_hotfix_shape(registry, name)?;
         let address = match registry.get(name) {
@@ -57,7 +55,7 @@ fn check_hotfix(registry: &PatternRegistry, module: &str, code: &CodeRegion) -> 
         let offset = address
             .checked_sub(code.base)
             .ok_or_else(|| format!("hotfix target {name:?} resolved outside the module"))?;
-        vapor_forge_patterns::unix::checks::check(
+        vapor_forge_targets::unix::checks::check(
             module,
             crate::module_targets::unix::PLATFORM,
             name,
@@ -71,19 +69,19 @@ fn check_hotfix(registry: &PatternRegistry, module: &str, code: &CodeRegion) -> 
 
 /// macOS ships one build of each library; its patterns tag no family.
 #[cfg(target_os = "macos")]
-fn current_pattern_target(_module: &str, _code: &CodeRegion) -> Option<PatternTarget> {
-    Some(PatternTarget {
-        architecture: PatternArchitecture::current()?,
+fn current_pattern_target(_module: &str, _code: &CodeRegion) -> Option<TableTarget> {
+    Some(TableTarget {
+        architecture: Architecture::current()?,
         binary_family: SteamBinaryFamily::Ordinary,
     })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn current_pattern_target(module: &str, code: &CodeRegion) -> Option<PatternTarget> {
-    let architecture = PatternArchitecture::current()?;
+fn current_pattern_target(module: &str, code: &CodeRegion) -> Option<TableTarget> {
+    let architecture = Architecture::current()?;
     let entries = find_proc_self_maps_targets(MAX_TARGET_MAPPINGS).ok()?;
     let binary_family = binary_family_for_code_region(&entries, module, code)?;
-    Some(PatternTarget {
+    Some(TableTarget {
         architecture,
         binary_family,
     })
@@ -253,7 +251,7 @@ pub(super) fn install_steamclient() {
     let Some(registry) = load_pattern_registry("steamclient", &code) else {
         disable_hook_batch_capabilities(
             HookBatch::SteamClient,
-            "steamclient pattern target is unavailable",
+            "steamclient target table is unavailable",
         );
         return;
     };
@@ -485,8 +483,8 @@ mod pattern_target_tests {
 
     #[test]
     fn candidate_content_passes_through_the_live_semantic_gate() {
-        let architecture = PatternArchitecture::current().unwrap();
-        let target = PatternTarget {
+        let architecture = Architecture::current().unwrap();
+        let target = TableTarget {
             architecture,
             binary_family: SteamBinaryFamily::SteamRt,
         };
@@ -530,10 +528,10 @@ pub(super) fn install_steamui() -> bool {
         return false;
     };
     let Some(registry) = load_pattern_registry("steamui", &ui_code) else {
-        warn!("hook-install: steamui pattern target rejected");
+        warn!("hook-install: steamui target table rejected");
         disable_hook_batch_capabilities(
             HookBatch::SteamUi,
-            "steamui pattern target is unavailable",
+            "steamui target table is unavailable",
         );
         return false;
     };

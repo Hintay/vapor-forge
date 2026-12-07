@@ -1,7 +1,7 @@
 //! Hook targets of the mapped PE modules of Windows, located by
-//! [`vapor_forge_patterns::windows`].
+//! [`vapor_forge_targets::windows`].
 
-use vapor_forge_patterns::windows::LocatedTargets;
+use vapor_forge_targets::windows::LocatedTargets;
 
 use super::{CodeRegion, ModuleTargets};
 

@@ -2,15 +2,15 @@
 //! from the target tables through [`RegistryTargets`].
 
 use tracing::info;
-use vapor_forge_patterns::names;
-use vapor_forge_patterns::registry::PatternRegistry;
+use vapor_forge_targets::names;
+use vapor_forge_targets::registry::TargetRegistry;
 
 use super::{hook_addresses, install_resolved, RepeatedFieldReserveFn, REPEATED_FIELD_RESERVE};
 use crate::module_targets::unix::RegistryTargets;
 use crate::module_targets::CodeRegion;
 
 /// Install the steamui.so hooks after the loader reaches a consistent state.
-pub(crate) fn install(steamui_code: &CodeRegion, registry: &PatternRegistry) -> bool {
+pub(crate) fn install(steamui_code: &CodeRegion, registry: &TargetRegistry) -> bool {
     let targets = RegistryTargets {
         module: "steamui",
         registry,
@@ -30,7 +30,7 @@ pub(crate) fn install(steamui_code: &CodeRegion, registry: &PatternRegistry) -> 
 #[cfg(target_arch = "aarch64")]
 fn resolve_repeated_field_add(
     steamui_code: &CodeRegion,
-    registry: &PatternRegistry,
+    registry: &TargetRegistry,
 ) -> Option<usize> {
     let reserve = resolve_repeated_field_reserve_address(steamui_code, registry)?;
     // SAFETY: reserve passed the runtime check for this ABI.
@@ -48,7 +48,7 @@ fn resolve_repeated_field_add(
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 fn resolve_repeated_field_add(
     steamui_code: &CodeRegion,
-    registry: &PatternRegistry,
+    registry: &TargetRegistry,
 ) -> Option<usize> {
     let addr = resolve_repeated_field(steamui_code, registry, names::REPEATED_FIELD_ADD)?;
     // Only the library snapshot needs Reserve; it is gated on this slot.
@@ -78,7 +78,7 @@ fn resolve_repeated_field_add(
 /// target recipe takes the lowest copy.
 fn resolve_repeated_field_reserve_address(
     steamui_code: &CodeRegion,
-    registry: &PatternRegistry,
+    registry: &TargetRegistry,
 ) -> Option<usize> {
     resolve_repeated_field(steamui_code, registry, names::REPEATED_FIELD_RESERVE)
 }
@@ -87,7 +87,7 @@ fn resolve_repeated_field_reserve_address(
 /// recipe and passing its check.
 fn resolve_repeated_field(
     steamui_code: &CodeRegion,
-    registry: &PatternRegistry,
+    registry: &TargetRegistry,
     name: &str,
 ) -> Option<usize> {
     let address =

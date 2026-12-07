@@ -1,11 +1,11 @@
 //! SteamUI.dll library and reverse bridge hooks. Targets come from
-//! [`vapor_forge_patterns::windows::Analysis::resolve_steamui`].
+//! [`vapor_forge_targets::windows::Analysis::resolve_steamui`].
 
 use core::ffi::c_void;
 
 use tracing::{error, info, warn};
-use vapor_forge_patterns::msvc_vtable::PeImage;
-use vapor_forge_patterns::windows::{Analysis, SteamUiTargets};
+use vapor_forge_targets::msvc_vtable::PeImage;
+use vapor_forge_targets::windows::{Analysis, SteamUiTargets};
 
 use super::{CodeRegion, RepeatedFieldAddFn, RepeatedFieldReserveFn};
 use crate::module_targets::windows::PeTargets;

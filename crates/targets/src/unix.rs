@@ -323,7 +323,7 @@ pub fn scan_recipes(
     module: &str,
     data: &[u8],
     code: &crate::scan::CodeView<'_>,
-    platform: crate::registry::PatternArchitecture,
+    platform: crate::registry::Architecture,
     table: &Table,
     patterns: PatternAddress<'_>,
 ) -> Result<Vec<crate::scan::PatternScanEntry>, String> {

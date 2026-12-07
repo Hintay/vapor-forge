@@ -1,7 +1,7 @@
 //! The code each platform registers for its recipes to name.
 
 use super::Vocabulary;
-use crate::registry::PatternArchitecture;
+use crate::registry::Architecture;
 
 /// The predicate holding for the functions the target's check
 /// accepts.
@@ -55,13 +55,13 @@ pub const WINDOWS: Vocabulary = Vocabulary {
 
 impl Vocabulary {
     /// What the recipes of `architecture` may name.
-    pub const fn of(architecture: PatternArchitecture) -> &'static Self {
+    pub const fn of(architecture: Architecture) -> &'static Self {
         match architecture {
-            PatternArchitecture::Win64 => &WINDOWS,
-            PatternArchitecture::X86
-            | PatternArchitecture::X86_64
-            | PatternArchitecture::MacosArm64
-            | PatternArchitecture::LinuxArm64 => &ITANIUM,
+            Architecture::Win64 => &WINDOWS,
+            Architecture::X86
+            | Architecture::X86_64
+            | Architecture::MacosArm64
+            | Architecture::LinuxArm64 => &ITANIUM,
         }
     }
 }

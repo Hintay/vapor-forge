@@ -1546,19 +1546,19 @@ fn has_x64_add_imm32_field(bytes: &[u8], opcode: &[u8; 3], range: std::ops::Rang
     })
 }
 
-/// `LoadDepotDecryptionKey`; see `vapor_forge_patterns::depot_key_loader` for
+/// `LoadDepotDecryptionKey`; see `vapor_forge_targets::depot_key_loader` for
 /// the buffer calls the hook repeats.
 fn load_depot_key32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     Some(Evidence::required([(
         "key buffer reservation, config-store read and put-position calls",
-        vapor_forge_patterns::depot_key_loader::decode(32, 0, code, offset).is_ok(),
+        vapor_forge_targets::depot_key_loader::decode(32, 0, code, offset).is_ok(),
     )]))
 }
 
 fn load_depot_key64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     Some(Evidence::required([(
         "key buffer reservation, config-store read and put-position calls",
-        vapor_forge_patterns::depot_key_loader::decode(64, 0, code, offset).is_ok(),
+        vapor_forge_targets::depot_key_loader::decode(64, 0, code, offset).is_ok(),
     )]))
 }
 
@@ -1868,7 +1868,7 @@ fn ccm_recv_pkt64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
 /// sequence.
 fn cnet_packet_alloc_evidence(bitness: u32, code: &[u8], offset: usize) -> Option<Evidence> {
     Some(decoded_evidence(
-        vapor_forge_patterns::cnet_packet::decode_alloc(bitness, code, offset),
+        vapor_forge_targets::cnet_packet::decode_alloc(bitness, code, offset),
     ))
 }
 
@@ -1876,7 +1876,7 @@ fn cnet_packet_alloc_evidence(bitness: u32, code: &[u8], offset: usize) -> Optio
 /// call keeps one shape in every sampled build and family.
 fn cnet_packet_init_evidence(bitness: u32, code: &[u8], offset: usize) -> Option<Evidence> {
     Some(decoded_evidence(
-        vapor_forge_patterns::cnet_packet::decode_init(bitness, code, offset),
+        vapor_forge_targets::cnet_packet::decode_init(bitness, code, offset),
     ))
 }
 
@@ -1884,7 +1884,7 @@ fn cnet_packet_init_evidence(bitness: u32, code: &[u8], offset: usize) -> Option
 /// wildcard.
 fn cnet_packet_release_evidence(bitness: u32, code: &[u8], offset: usize) -> Option<Evidence> {
     Some(decoded_evidence(
-        vapor_forge_patterns::cnet_packet::decode_release(bitness, code, offset),
+        vapor_forge_targets::cnet_packet::decode_release(bitness, code, offset),
     ))
 }
 
@@ -2094,11 +2094,11 @@ fn http_request_job_start64_evidence(code: &[u8], offset: usize) -> Option<Evide
 /// Steam's header and body download consumers must name one handler slot;
 /// the hook derives the request tail from it.
 fn has_http_download_consumer32(code: &[u8]) -> bool {
-    vapor_forge_patterns::unix::http::decode_request32(code).is_ok()
+    vapor_forge_targets::unix::http::decode_request32(code).is_ok()
 }
 
 fn has_http_download_consumer64(code: &[u8]) -> bool {
-    vapor_forge_patterns::unix::http::decode_request64(code).is_ok()
+    vapor_forge_targets::unix::http::decode_request64(code).is_ok()
 }
 
 fn mark_license_changed32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -2201,7 +2201,7 @@ fn remove_site_licenses32_evidence(code: &[u8], offset: usize) -> Option<Evidenc
         ),
         (
             "rebuild app-info lookup",
-            vapor_forge_patterns::appinfo_cache::decode(32, 0, code, offset).is_ok(),
+            vapor_forge_targets::appinfo_cache::decode(32, 0, code, offset).is_ok(),
         ),
     ]))
 }
@@ -2253,7 +2253,7 @@ fn remove_site_licenses64_evidence(code: &[u8], offset: usize) -> Option<Evidenc
         ("rebuild and notify", rebuild_and_notify),
         (
             "rebuild app-info lookup",
-            vapor_forge_patterns::appinfo_cache::decode(64, 0, code, offset).is_ok(),
+            vapor_forge_targets::appinfo_cache::decode(64, 0, code, offset).is_ok(),
         ),
     ]))
 }
@@ -2626,7 +2626,7 @@ fn build_spawn_env_block64_evidence(code: &[u8], offset: usize) -> Option<Eviden
 
 /// `SetEnvString`: an older three-argument writer and a five-argument writer
 /// that also takes a mode flag and a separator. The calling convention really
-/// changed, so both shapes are kept; `vapor_forge_patterns::unix::env_writer`
+/// changed, so both shapes are kept; `vapor_forge_targets::unix::env_writer`
 /// tells them apart.
 /// `mov <r32>, [ebp + disp]`, whichever register the build happened to pick.
 fn has_x86_ebp_arg_load(bytes: &[u8], disp: u8) -> bool {

@@ -1,14 +1,14 @@
 //! Hook targets of the mapped ELF or Mach-O modules of Linux and macOS,
-//! located through the target tables of [`vapor_forge_patterns::unix`].
+//! located through the target tables of [`vapor_forge_targets::unix`].
 
 use tracing::{debug, error, info, warn};
-use vapor_forge_patterns::function_starts::FunctionStarts;
-use vapor_forge_patterns::image::Image;
+use vapor_forge_targets::function_starts::FunctionStarts;
+use vapor_forge_targets::image::Image;
+use vapor_forge_targets::registry::{Architecture, PatternLookup, TargetRegistry};
 #[cfg(not(target_arch = "aarch64"))]
-use vapor_forge_patterns::registry::{FollowMode, PatternVariantLookup};
-use vapor_forge_patterns::registry::{PatternArchitecture, PatternLookup, PatternRegistry};
+use vapor_forge_targets::registry::{FollowMode, PatternVariantLookup};
 #[cfg(not(target_arch = "aarch64"))]
-use vapor_forge_patterns::{follow_last_call_before_ret, follow_relative_call, Pattern};
+use vapor_forge_targets::{follow_last_call_before_ret, follow_relative_call, Pattern};
 
 use super::{CodeRegion, ModuleTargets};
 
@@ -16,7 +16,7 @@ use super::{CodeRegion, ModuleTargets};
 const MAX_CALLSITE_MATCHES: usize = 256;
 
 /// The platform whose checks apply to this build's Steam modules.
-pub(crate) const PLATFORM: PatternArchitecture = match PatternArchitecture::current() {
+pub(crate) const PLATFORM: Architecture = match Architecture::current() {
     Some(platform) => platform,
     None => panic!("no Steam client patterns for this target"),
 };
@@ -62,7 +62,7 @@ pub(crate) fn check_resolved_target(
         error!(hook = name, "pattern resolved outside the module");
         return false;
     };
-    match vapor_forge_patterns::unix::checks::check(module, PLATFORM, name, code.bytes, offset) {
+    match vapor_forge_targets::unix::checks::check(module, PLATFORM, name, code.bytes, offset) {
         Ok(()) => {
             debug!(hook = name, "pattern check passed");
             true
@@ -100,7 +100,7 @@ pub(crate) fn loaded_image_code(name: &str) -> Option<CodeRegion> {
         // SAFETY: the table lies in __LINKEDIT of a loaded image, which stays
         // mapped and readable while the image is loaded.
         let table = unsafe { std::slice::from_raw_parts(table.start as *const u8, table.len()) };
-        vapor_forge_patterns::macho::decode_function_starts(table, 0)
+        vapor_forge_targets::macho::decode_function_starts(table, 0)
             .into_iter()
             .map(|start| start as usize)
             .collect()
@@ -133,7 +133,7 @@ pub(crate) fn function_starts_of(code: &CodeRegion) -> FunctionStarts<'static> {
 #[cfg(target_os = "linux")]
 pub(crate) fn function_starts_of(code: &CodeRegion) -> FunctionStarts<'static> {
     use std::sync::Mutex;
-    use vapor_forge_patterns::elf_module::EhFrameHdr;
+    use vapor_forge_targets::elf_module::EhFrameHdr;
 
     type Table = Option<(EhFrameHdr<'static>, u64)>;
     static TABLES: Mutex<Vec<(usize, Table)>> = Mutex::new(Vec::new());
@@ -292,9 +292,9 @@ struct Located {
 /// recipes read.
 struct LocatedKey {
     base: usize,
-    table: vapor_forge_patterns::recipe::Table,
+    table: vapor_forge_targets::recipe::Table,
     patterns:
-        std::collections::HashMap<String, Vec<vapor_forge_patterns::registry::RuntimePatternEntry>>,
+        std::collections::HashMap<String, Vec<vapor_forge_targets::registry::RuntimePatternEntry>>,
 }
 
 /// What each evaluated table located, by code region. A hotfix candidate is
@@ -305,7 +305,7 @@ static LOCATED: std::sync::Mutex<Vec<(LocatedKey, Located)>> = std::sync::Mutex:
 /// The address of target `name` of `module`, as the registry's table
 /// locates it: by the target's patterns or by its recipe.
 pub(crate) fn resolve_target(
-    registry: &PatternRegistry,
+    registry: &TargetRegistry,
     code: &CodeRegion,
     module: &str,
     name: &str,
@@ -334,7 +334,7 @@ pub(crate) fn resolve_target(
 /// is evaluated on first use, over the module as mapped; the image and its
 /// indexes are freed before this returns.
 pub(crate) fn located_target(
-    registry: &PatternRegistry,
+    registry: &TargetRegistry,
     module: &str,
     code: &CodeRegion,
     name: &str,
@@ -350,7 +350,7 @@ pub(crate) fn located_target(
 /// The offset from the class object to the `this` that target `name`, an
 /// interface implementation its recipe locates, receives.
 pub(crate) fn located_receiver(
-    registry: &PatternRegistry,
+    registry: &TargetRegistry,
     module: &str,
     code: &CodeRegion,
     name: &str,
@@ -369,7 +369,7 @@ pub(crate) fn located_receiver(
 /// Run `read` on what the registry's table locates in `module`, evaluating
 /// the table on first use.
 fn with_located<T>(
-    registry: &PatternRegistry,
+    registry: &TargetRegistry,
     module: &str,
     code: &CodeRegion,
     read: impl FnOnce(&Located) -> T,
@@ -403,13 +403,13 @@ fn with_located<T>(
 /// recipe reading a pattern-located target reads the address the target's
 /// patterns resolve to.
 fn locate_module(
-    registry: &PatternRegistry,
-    table: &vapor_forge_patterns::recipe::Table,
+    registry: &TargetRegistry,
+    table: &vapor_forge_targets::recipe::Table,
     module: &str,
     code: &CodeRegion,
 ) -> Located {
-    use vapor_forge_patterns::recipe::Locate;
-    use vapor_forge_patterns::unix;
+    use vapor_forge_targets::recipe::Locate;
+    use vapor_forge_targets::unix;
 
     let started = std::time::Instant::now();
     if !table
@@ -437,7 +437,7 @@ fn locate_module(
     };
     let check = |name: &str, address: u64| {
         let offset = absolute(address).ok_or("outside the module's code")? - code.base;
-        vapor_forge_patterns::unix::checks::check(module, PLATFORM, name, code.bytes, offset)
+        vapor_forge_targets::unix::checks::check(module, PLATFORM, name, code.bytes, offset)
     };
     let patterns = |name: &str| {
         let entry = registry
@@ -482,7 +482,7 @@ pub(crate) fn resolve_pattern_entry(
     name: &str,
     entry: &PatternLookup<'_>,
 ) -> Option<usize> {
-    use vapor_forge_patterns::scan::{resolve_entry_group_with, CodeArch, CodeView, PatternRef};
+    use vapor_forge_targets::scan::{resolve_entry_group_with, CodeArch, CodeView, PatternRef};
 
     let lookups = entry.variants().collect::<Vec<_>>();
     let variants = lookups
@@ -505,7 +505,7 @@ pub(crate) fn resolve_pattern_entry(
         vaddr: code.base as u64,
     };
     let accept = |bytes: &[u8], name: &str, offset: usize| {
-        vapor_forge_patterns::unix::checks::find(module, PLATFORM, name)
+        vapor_forge_targets::unix::checks::find(module, PLATFORM, name)
             .is_some_and(|check| check.accept(bytes, offset).is_some())
     };
     match resolve_entry_group_with(&view, &variants, Some(&accept)) {
@@ -604,7 +604,7 @@ fn resolve_matches(
         }
         [offset] => vec![*offset],
         _ => {
-            let check = vapor_forge_patterns::unix::checks::find(module, PLATFORM, name)?;
+            let check = vapor_forge_targets::unix::checks::find(module, PLATFORM, name)?;
             functions
                 .iter()
                 .copied()
@@ -743,10 +743,10 @@ fn resolve_follow_call(
     None
 }
 
-/// Targets of a module the pattern registry's table locates.
+/// Targets of a module the target registry's table locates.
 pub(crate) struct RegistryTargets<'a> {
     pub(crate) module: &'static str,
-    pub(crate) registry: &'a PatternRegistry,
+    pub(crate) registry: &'a TargetRegistry,
     pub(crate) code: &'a CodeRegion,
 }
 

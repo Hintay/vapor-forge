@@ -20,7 +20,7 @@ use crate::function_starts::FunctionStarts;
 use crate::image::{Image, Interface};
 use crate::msvc_vtable::{PeImage, RttiVtable};
 use crate::recipe::{self, Locate, Pick, Table};
-use crate::registry::PatternRegistry;
+use crate::registry::TargetRegistry;
 use crate::scan::{self, PatternRef};
 use crate::work_item_site::{self, WorkItemSite};
 use crate::x86::{has_immediate, near_call_target, written_registers};
@@ -220,7 +220,7 @@ impl<'a> Analysis<'a> {
 
     /// The one function the patterns of target `name` lead to that passes
     /// the target's check, when it has one.
-    fn locate_pattern(&self, registry: &PatternRegistry, name: &str) -> Result<u32, String> {
+    fn locate_pattern(&self, registry: &TargetRegistry, name: &str) -> Result<u32, String> {
         let lookup = registry
             .get(name)
             .ok_or_else(|| format!("{name} has no pattern"))?;
@@ -249,7 +249,7 @@ impl<'a> Analysis<'a> {
     pub fn check_hotfix(
         &self,
         module: &str,
-        registry: &PatternRegistry,
+        registry: &TargetRegistry,
     ) -> Result<Vec<(String, Option<u32>)>, String> {
         let located = self.locate_module(module, registry);
         let table = located.table.as_ref().map_err(Clone::clone)?;
@@ -306,7 +306,7 @@ impl<'a> Analysis<'a> {
     }
 
     /// Every steamclient64.dll target, as the registry's table locates it.
-    pub fn resolve(&self, registry: &PatternRegistry) -> WindowsTargets {
+    pub fn resolve(&self, registry: &TargetRegistry) -> WindowsTargets {
         let located = self.locate_module("steamclient", registry);
         let function = |name: &str| located.function(name);
         let cnet_packet_init = function(names::CNET_PACKET_INIT).and_then(|init| {
@@ -343,7 +343,7 @@ impl<'a> Analysis<'a> {
     }
 
     /// Every SteamUI.dll target, as the registry's table locates it.
-    pub fn resolve_steamui(&self, registry: &PatternRegistry) -> SteamUiTargets {
+    pub fn resolve_steamui(&self, registry: &TargetRegistry) -> SteamUiTargets {
         let located = self.locate_module("steamui", registry);
         let function = |name: &str| located.function(name);
         let repeated_field = function(names::REPEATED_FIELD_ADD).and_then(|add| {
@@ -362,7 +362,7 @@ impl<'a> Analysis<'a> {
     /// Locate every function target of `module` in dependency order, by its
     /// recipe or its patterns in the registry's table. Every target must
     /// pass its check either way.
-    fn locate_module(&self, module: &str, registry: &PatternRegistry) -> LocatedTargets {
+    fn locate_module(&self, module: &str, registry: &TargetRegistry) -> LocatedTargets {
         let table = match registry.table() {
             Ok(table) => table,
             Err(error) => {
@@ -423,7 +423,7 @@ impl<'a> Analysis<'a> {
     pub fn check_copies(
         &self,
         module: &str,
-        registry: &PatternRegistry,
+        registry: &TargetRegistry,
     ) -> Vec<(String, Result<usize, String>)> {
         let picks_lowest = |table: Table| {
             table.entries().iter().any(|entry| {
@@ -1896,13 +1896,13 @@ impl Analysis<'_> {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::{PatternArchitecture, PatternTarget, SteamBinaryFamily};
+    use crate::registry::{Architecture, SteamBinaryFamily, TableTarget};
 
     /// Every function target of the shipped file has a check.
     #[test]
     fn every_windows_function_target_has_a_check() {
-        let registry = PatternRegistry::embedded_for_target(PatternTarget {
-            architecture: PatternArchitecture::Win64,
+        let registry = TargetRegistry::embedded_for_target(TableTarget {
+            architecture: Architecture::Win64,
             binary_family: SteamBinaryFamily::Ordinary,
         });
         let table = registry.table().unwrap();
@@ -1920,8 +1920,8 @@ mod tests {
     /// other, with recipes the Windows vocabulary covers.
     #[test]
     fn shipped_table_declares_every_windows_target() {
-        let registry = PatternRegistry::embedded_for_target(PatternTarget {
-            architecture: PatternArchitecture::Win64,
+        let registry = TargetRegistry::embedded_for_target(TableTarget {
+            architecture: Architecture::Win64,
             binary_family: SteamBinaryFamily::Ordinary,
         });
         let table = registry.table().unwrap();
