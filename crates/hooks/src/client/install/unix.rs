@@ -529,10 +529,7 @@ pub(super) fn install_steamui() -> bool {
     };
     let Some(registry) = load_pattern_registry("steamui", &ui_code) else {
         warn!("hook-install: steamui target table rejected");
-        disable_hook_batch_capabilities(
-            HookBatch::SteamUi,
-            "steamui target table is unavailable",
-        );
+        disable_hook_batch_capabilities(HookBatch::SteamUi, "steamui target table is unavailable");
         return false;
     };
     crate::ui::install::unix::install(&ui_code, &registry)
