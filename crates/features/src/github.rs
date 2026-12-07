@@ -51,8 +51,24 @@ pub(crate) struct Release {
     /// The release notes, in Markdown.
     #[serde(default)]
     pub body: Option<String>,
-    #[serde(default)]
-    pub prerelease: bool,
+}
+
+/// This build's release tag, when it was built for one.
+pub(crate) const BUILD_VERSION: Option<&str> = option_env!("VAPOR_FORGE_BUILD_VERSION");
+
+/// Whether release `tag`, whose commit stands at `ancestry` from this
+/// build's, updates the build tagged `version`: its commit is ahead, or it
+/// is a full release made from the commit of this pre-release build.
+pub(crate) fn updates(ancestry: &Ancestry, version: Option<&str>, tag: &str) -> bool {
+    match ancestry {
+        Ancestry::Ahead => true,
+        Ancestry::NotAhead(status) => {
+            status == "identical"
+                && !tag.contains('-')
+                && version.is_some_and(|version| version.contains('-'))
+        }
+        Ancestry::Unknown => false,
+    }
 }
 
 /// Ask GitHub where `head` stands relative to `base`.
@@ -306,6 +322,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_full_release_of_a_pre_release_commit_updates_it() {
+        let identical = Ancestry::NotAhead("identical".to_owned());
+        assert!(updates(&Ancestry::Ahead, None, "v0.3.0-beta.2"));
+        assert!(updates(&identical, Some("v0.3.0-beta.1"), "v0.3.0"));
+        assert!(!updates(&identical, Some("v0.3.0"), "v0.3.0"));
+        assert!(!updates(&identical, Some("v0.3.0-beta.1"), "v0.3.0-beta.2"));
+        assert!(!updates(&identical, None, "v0.3.0"));
+        let behind = Ancestry::NotAhead("behind".to_owned());
+        assert!(!updates(&behind, Some("v0.3.0-beta.1"), "v0.3.0"));
+        assert!(!updates(&Ancestry::Unknown, None, "v0.3.0"));
+    }
+
+    #[test]
     fn non_draft_releases_count_with_pre_releases() {
         let listed: Vec<ListedRelease> = serde_json::from_str(
             r#"[
@@ -322,7 +351,6 @@ mod tests {
             .collect();
         assert_eq!(tags, ["v0.3.0-beta.1", "v0.2.0"]);
         assert_eq!(releases[0].body.as_deref(), Some("notes"));
-        assert!(releases[0].prerelease);
         assert!(published(Vec::new()).is_empty());
     }
 

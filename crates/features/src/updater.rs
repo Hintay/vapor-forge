@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use vapor_forge_targets::registry::EMBEDDED_COMMIT;
 
-use crate::github::{self, Ancestry};
+use crate::github;
 
 /// The install layout this build can update in place. A release with another
 /// layout needs the installer.
@@ -104,7 +104,7 @@ pub fn prepare(tag: &str, library_dir: &Path) -> Result<Prepared, String> {
         |asset, size| download(tag, asset, size),
         |commit| {
             github::compare(github::OWNER, github::REPO, base, commit)
-                .map(|ancestry| ancestry == Ancestry::Ahead)
+                .map(|ancestry| github::updates(&ancestry, github::BUILD_VERSION, tag))
         },
     )
 }
@@ -191,7 +191,7 @@ fn prepare_with(
     }
     if !is_newer(&manifest.commit)? {
         return Err(format!(
-            "{tag} was built from {}, which is not ahead of this build",
+            "{tag} was built from {}, which does not update this build",
             manifest.commit
         ));
     }
@@ -534,7 +534,7 @@ mod tests {
         let (_dir, library_dir, path) = installation();
         let release = Release::new(&manifest("v2", LAYOUT, &path, b"new"), &[("a", b"new")]);
         let error = release.prepare_from("v2", &library_dir, false).unwrap_err();
-        assert!(error.contains("not ahead"), "{error}");
+        assert!(error.contains("does not update"), "{error}");
     }
 
     #[test]
