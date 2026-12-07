@@ -31,6 +31,11 @@ const STEAMCLIENT32_CHECKS: &[BodyCheck] = with_ipc_checks_x86!(32;
     )
     .labelled("CSteamEngine::RegisterInternalCallback wrapper"),
     BodyCheck::new(
+        "CPackageInfo::GetPackageInfo",
+        package_info32_evidence,
+        "package-info accessor layout",
+    ),
+    BodyCheck::new(
         "CUserInterface::Init",
         user_interface_init32_evidence,
         "user/pipe arguments + interface construction + owner stores",
@@ -162,6 +167,11 @@ const STEAMCLIENT64_CHECKS: &[BodyCheck] = with_ipc_checks_x86!(64;
         "one-argument wrapper + callback fields + global manager assignment",
     )
     .labelled("CSteamEngine::RegisterInternalCallback wrapper"),
+    BodyCheck::new(
+        "CPackageInfo::GetPackageInfo",
+        package_info64_evidence,
+        "package-info accessor layout",
+    ),
     BodyCheck::new(
         "CUserInterface::Init",
         user_interface_init64_evidence,
@@ -3368,6 +3378,20 @@ fn find_x64_pointer_return_off(bytes: &[u8]) -> Option<usize> {
         })
 }
 
+fn package_info32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
+    Some(Evidence::required([(
+        "package-info accessor layout",
+        discover_package_info32_layout(code, offset).is_some(),
+    )]))
+}
+
+fn package_info64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
+    Some(Evidence::required([(
+        "package-info accessor layout",
+        discover_package_info64_layout(code, offset).is_some(),
+    )]))
+}
+
 pub(super) fn check(
     module: &str,
     arch: Isa,
@@ -3375,21 +3399,9 @@ pub(super) fn check(
     code: &[u8],
     offset: usize,
 ) -> Result<(), String> {
-    if module == "steamclient" && name == "CPackageInfo::GetPackageInfo" {
-        let valid = match arch {
-            Isa::X86 => discover_package_info32_layout(code, offset).is_some(),
-            Isa::X86_64 => discover_package_info64_layout(code, offset).is_some(),
-        };
-        return valid
-            .then_some(())
-            .ok_or_else(|| "package-info accessor semantics are incomplete".to_owned());
-    }
     super::check_registered(table(module, arch), name, code, offset)
 }
 
 pub(super) fn has_check(module: &str, arch: Isa, name: &str) -> bool {
-    if module == "steamclient" && name == "CPackageInfo::GetPackageInfo" {
-        return true;
-    }
     table(module, arch).iter().any(|check| check.name == name)
 }

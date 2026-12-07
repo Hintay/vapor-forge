@@ -1,8 +1,9 @@
-use std::collections::BTreeSet;
-
 use super::*;
 use crate::elf::ElfClass;
-use crate::registry::{parse_toml_patterns, Architecture, EMBEDDED_X86, EMBEDDED_X86_64};
+use crate::recipe::Locate;
+use crate::registry::{
+    Architecture, SteamBinaryFamily, TableTarget, TargetRegistry, EMBEDDED_X86, EMBEDDED_X86_64,
+};
 use crate::unix::checks;
 
 fn validate(
@@ -134,35 +135,34 @@ fn place_http_download_consumer64(code: &mut [u8], offset: usize) {
     });
 }
 
-fn missing_semantic_validations(toml: &str, arch: Isa) -> Vec<String> {
-    let mut entries = BTreeSet::new();
-    for (name, entry) in parse_toml_patterns(toml).expect("patterns should parse") {
-        entries.insert((entry.module, name));
-    }
-
-    entries
-        .into_iter()
-        .filter_map(|(module, name)| {
-            (!has_check(&module, arch, &name)).then(|| format!("{module}::{name}"))
-        })
+/// Targets of the shipped `architecture` table, pattern or recipe located,
+/// that have no check; decoders read other targets and have none.
+fn missing_checks(architecture: Architecture, family: SteamBinaryFamily) -> Vec<String> {
+    let registry = TargetRegistry::embedded_for_target(TableTarget {
+        architecture,
+        binary_family: family,
+    });
+    let table = registry.table().expect("shipped table parses");
+    table
+        .entries()
+        .iter()
+        .filter(|entry| !matches!(entry.locate, Locate::Decoder { .. }))
+        .filter(|entry| !checks::has_check(&entry.module, architecture, &entry.name))
+        .map(|entry| format!("{}::{}", entry.module, entry.name))
         .collect()
 }
 
 #[test]
-fn x86_patterns_have_semantic_validation() {
-    let missing = missing_semantic_validations(
-        include_str!("../../../../../../../res/targets/linux-x86.toml"),
-        Isa::X86,
-    );
-    assert!(missing.is_empty(), "missing check: {missing:?}");
+fn every_x86_target_has_a_check() {
+    for family in [SteamBinaryFamily::Ordinary, SteamBinaryFamily::SteamRt] {
+        let missing = missing_checks(Architecture::X86, family);
+        assert!(missing.is_empty(), "missing check: {missing:?}");
+    }
 }
 
 #[test]
-fn x86_64_patterns_have_semantic_validation() {
-    let missing = missing_semantic_validations(
-        include_str!("../../../../../../../res/targets/linux-x86_64.toml"),
-        Isa::X86_64,
-    );
+fn every_x86_64_target_has_a_check() {
+    let missing = missing_checks(Architecture::X86_64, SteamBinaryFamily::SteamRt);
     assert!(missing.is_empty(), "missing check: {missing:?}");
 }
 
