@@ -386,6 +386,12 @@ impl Image<'_> {
     /// by constants; those adjustments are skipped. MSVC slots are followed
     /// through a plain `jmp` only.
     pub fn thunk_target(&self, address: u64) -> u64 {
+        self.thunk(address).0
+    }
+
+    /// [`Self::thunk_target`], and whether the instructions before the jump
+    /// moved `this`. A plain jump passes `this` through unchanged.
+    pub fn thunk(&self, address: u64) -> (u64, bool) {
         const MAX_ADJUSTMENTS: usize = 3;
         let adjusts = if self.abi() == Abi::Itanium {
             MAX_ADJUSTMENTS
@@ -394,6 +400,7 @@ impl Image<'_> {
         };
         match self.arch {
             Arch::Arm64 => {
+                let mut moved = false;
                 for index in 0..=adjusts {
                     let pc = address + 4 * index as u64;
                     let Some(word) = self.u32_at(pc) else {
@@ -402,22 +409,25 @@ impl Image<'_> {
                     // `this` moves by an immediate, or by a constant first
                     // built in a scratch register.
                     match arm64::decode(word, pc as i64) {
-                        Insn::B { target } => return target as u64,
+                        Insn::B { target } => return (target as u64, moved),
                         Insn::AddImm { rd: 0, rn: 0, .. }
                         | Insn::SubImm { rd: 0, rn: 0, .. }
                         | Insn::AddReg { rd: 0, rn: 0, .. }
                         | Insn::SubReg { rd: 0, rn: 0, .. }
-                        | Insn::MovImm { rd: 8..=17, .. }
-                            if index < adjusts => {}
+                            if index < adjusts =>
+                        {
+                            moved = true;
+                        }
+                        Insn::MovImm { rd: 8..=17, .. } if index < adjusts => {}
                         _ => break,
                     }
                 }
-                address
+                (address, false)
             }
             Arch::X86 | Arch::X86_64 => {
                 let bits = if self.arch == Arch::X86 { 32 } else { 64 };
                 let Some(bytes) = self.bytes_from(address, 16 * (adjusts + 1)) else {
-                    return address;
+                    return (address, false);
                 };
                 let decoder = Decoder::with_ip(bits, bytes, address, DecoderOptions::NONE);
                 for (index, instruction) in decoder.into_iter().take(adjusts + 1).enumerate() {
@@ -427,13 +437,13 @@ impl Image<'_> {
                             OpKind::NearBranch32 | OpKind::NearBranch64
                         )
                     {
-                        return instruction.near_branch_target();
+                        return (instruction.near_branch_target(), index > 0);
                     }
                     if index >= adjusts || !adjusts_this(&instruction, bits) {
                         break;
                     }
                 }
-                address
+                (address, false)
             }
         }
     }

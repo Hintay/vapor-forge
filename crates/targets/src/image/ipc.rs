@@ -80,8 +80,8 @@ impl Image<'_> {
 
     /// The offset from a `class` object to the `this` its implementation of
     /// `interface::method` receives: the interface subobject's when the vtable
-    /// entry is the implementation itself, 0 when the entry is a thunk that
-    /// moves `this` to the class first.
+    /// entry runs the implementation with `this` as it is, 0 when the entry
+    /// is a thunk that moves `this` to the class first.
     pub fn implementation_receiver(
         &self,
         class: &str,
@@ -89,11 +89,7 @@ impl Image<'_> {
         method: &str,
     ) -> Result<u64, String> {
         let (entry, subobject) = self.implementation_entry(class, interface, method)?;
-        Ok(if self.thunk_target(entry) == entry {
-            subobject
-        } else {
-            0
-        })
+        Ok(if self.thunk(entry).1 { 0 } else { subobject })
     }
 
     /// The `class` vtable entry for `interface::method`, and the offset of the
