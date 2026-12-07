@@ -3,8 +3,8 @@
 # Windows targets are located without patterns, from RTTI, IPC interface names,
 # profiling scope names and the calls between targets. Each entry carries a
 # `locate` recipe or names the decoder that locates it in code; the grammar is
-# described in crates/patterns/src/recipe/syntax.rs. A target that has a
-# semantic check must pass it however it was located.
+# described in crates/patterns/src/recipe/syntax.rs. Every function target
+# has a semantic check and must pass it however it was located.
 #
 # Served as the online hotfix by the default runtime.targets_url. A hotfix has
 # this file's form and [hotfix] header and may name any target declared here;

@@ -184,8 +184,8 @@ fn print_patterns(
     print_pe(path, bytes, interfaces, &registry)
 }
 
-/// For each target of this DLL that has a semantic check, the functions the
-/// check accepts; a specific check accepts exactly one.
+/// For each target of this DLL, the functions its check accepts; a specific
+/// check accepts exactly one. Leaf targets have no function entry to sweep.
 fn print_checks(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     use vapor_forge_patterns::msvc_vtable::PeImage;
     use vapor_forge_patterns::recipe::Locate;
@@ -206,6 +206,10 @@ fn print_checks(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     names.sort_unstable();
     println!("{}: {module} checks", path.display());
     for name in names {
+        if Analysis::is_leaf_target(name) {
+            println!("  SKIP {name:58} leaf");
+            continue;
+        }
         match analysis.accepted_functions(name) {
             Ok(accepted) => {
                 let status = if accepted.len() == 1 { "OK  " } else { "FAIL" };
@@ -220,7 +224,6 @@ fn print_checks(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
                     listed.join(" ")
                 );
             }
-            Err(error) if error.ends_with("has no check") => {}
             Err(error) => println!("  FAIL {name:58} {error}"),
         }
     }

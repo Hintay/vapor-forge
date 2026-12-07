@@ -14,16 +14,33 @@ use crate::x86::{has_immediate, near_call_target};
 /// its entry.
 const ENTRY_WINDOW: usize = 0x100;
 
+/// Leaf targets: they have no `.pdata` entry of their own.
+const LEAF_TARGETS: [&str; 2] = [names::CUSER_GET_STEAM_ID, names::GET_APP_ID];
+
+/// Win64 stack arguments start past the return address and the register home
+/// area.
+const WIN64_STACK_ARGUMENTS: u64 = 0x28;
+
+/// The ownership ticket's size, in the entry `CUser`'s ticket lookup returns.
+const TICKET_SIZE: u64 = 0x14;
+
 impl Analysis<'_> {
     /// Check that `function` is the target `name`.
     pub(super) fn check(&self, name: &str, function: u32) -> Result<(), String> {
-        self.checked(name, function)
-            .unwrap_or_else(|| Err(format!("{name} has no check")))
+        let shape = Self::shape(name).ok_or_else(|| format!("{name} has no check"))?;
+        if !LEAF_TARGETS.contains(&name) {
+            self.check_entry(function)?;
+        }
+        if shape(self, function) {
+            Ok(())
+        } else {
+            Err(format!("0x{function:x} is not {name}"))
+        }
     }
 
-    /// [`Self::check`] for a target that has a check; `None` otherwise.
-    pub(super) fn checked(&self, name: &str, function: u32) -> Option<Result<(), String>> {
-        let shape: fn(&Self, u32) -> bool = match name {
+    /// The shape function target `name` must have.
+    pub(super) fn shape(name: &str) -> Option<fn(&Self, u32) -> bool> {
+        Some(match name {
             names::REMOVE_SITE_LICENSES => Self::is_remove_site_licenses,
             names::CNET_PACKET_INIT => {
                 |analysis, function| analysis.packet_init_fields(function).is_some()
@@ -59,15 +76,41 @@ impl Analysis<'_> {
             names::GET_APP_BY_ID => Self::is_get_app_by_id,
             names::UI_RUN_FRAME => Self::is_app_controller_run_frame,
             names::MARK_APP_CHANGE => Self::is_mark_app_change,
-            _ => return None,
-        };
-        Some(self.check_entry(function).and_then(|()| {
-            if shape(self, function) {
-                Ok(())
-            } else {
-                Err(format!("0x{function:x} is not {name}"))
+            names::CUSER_GET_STEAM_ID => Self::is_member_copy,
+            names::GET_APP_ID => Self::is_app_id_lookup,
+            names::TICKET_EXT_DATA => Self::is_ticket_extended_data,
+            names::UPDATE_TICKET => Self::is_update_ticket,
+            names::GET_ENCRYPTED_APP_TICKET => Self::is_get_encrypted_app_ticket,
+            names::REQUIRES_LEGACY_CDKEY => Self::is_requires_legacy_cdkey,
+            names::IS_SUBSCRIBED_IN_TICKET => Self::is_ticket_check,
+            names::PROXY_GET_STEAM_ID => |analysis, function| {
+                analysis.is_proxy_wrapper(function, "IClientUser", "GetSteamID")
+            },
+            names::CONFIG_STORE_GET_UINT64 => {
+                |analysis, function| analysis.is_config_store_uint64(function, "GetUint64")
             }
-        }))
+            names::CONFIG_STORE_SET_UINT64 => {
+                |analysis, function| analysis.is_config_store_uint64(function, "SetUint64")
+            }
+            names::IS_CLOUD_ENABLED_FOR_APP => |analysis, function| {
+                analysis.is_proxy_wrapper(function, "IClientRemoteStorage", "IsCloudEnabledForApp")
+            },
+            names::SET_CLOUD_ENABLED_FOR_APP => |analysis, function| {
+                analysis.is_proxy_wrapper(function, "IClientRemoteStorage", "SetCloudEnabledForApp")
+            },
+            names::IS_CLOUD_ENABLED_FOR_ACCOUNT => |analysis, function| {
+                analysis.is_proxy_wrapper(
+                    function,
+                    "IClientRemoteStorage",
+                    "IsCloudEnabledForAccount",
+                )
+            },
+            names::IS_APP_DLC_INSTALLED => Self::is_dlc_installed,
+            names::B_IS_DLC_ENABLED => Self::is_dlc_enabled,
+            names::GET_OR_ADD_APP_DATA => Self::is_get_or_add_app_data,
+            names::MARK_UNKNOWN_ENTRIES => Self::is_mark_unknown_entries,
+            _ => return None,
+        })
     }
 
     /// `RemoveSiteLicenses` marks each site license (payment method 0x50 at
@@ -799,5 +842,315 @@ impl Analysis<'_> {
                     && instruction.memory_size().size() == 8
             })
             && self.reads_arguments(function, &[1, 2])
+    }
+
+    /// `add rcx, -offset; jmp` into a leaf that looks the calling pipe up in
+    /// an engine map, whose missing entries are -1.
+    fn is_app_id_lookup(&self, function: u32) -> bool {
+        let thunk = self.text.decode(function, 0x10);
+        let Some([adjust, jump]) = thunk.get(..2) else {
+            return false;
+        };
+        let moves_this = adjust.op_count() > 0
+            && adjust.op0_kind() == OpKind::Register
+            && adjust.op0_register() == Register::RCX
+            && matches!(adjust.mnemonic(), Mnemonic::Add | Mnemonic::Lea);
+        if !moves_this
+            || jump.mnemonic() != Mnemonic::Jmp
+            || jump.op0_kind() != OpKind::NearBranch64
+        {
+            return false;
+        }
+        let body = self.body(jump.near_branch_target() as u32, 0x100);
+        let reads_this = body.iter().take(4).any(|instruction| {
+            instruction.op1_kind() == OpKind::Memory && instruction.memory_base() == Register::RCX
+        });
+        let leaf = body
+            .iter()
+            .all(|instruction| instruction.flow_control() != FlowControl::Call);
+        let returns = body
+            .iter()
+            .any(|instruction| instruction.mnemonic() == Mnemonic::Ret);
+        reads_this && leaf && returns && Self::compares_with(&body, u64::MAX)
+    }
+
+    /// The register the function keeps argument register `source` in.
+    fn kept_argument(body: &[Instruction], source: Register) -> Option<Register> {
+        body.iter().take(16).find_map(|instruction| {
+            (matches!(instruction.mnemonic(), Mnemonic::Mov | Mnemonic::Movzx)
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register() == source)
+                .then(|| instruction.op0_register().full_register())
+        })
+    }
+
+    /// A call on `this` moved back from the `IClientUser` subobject whose
+    /// result is read at the ticket size right after it: the lookup of the
+    /// app's ownership ticket. Returns the register the size is read into.
+    fn reads_ticket_size(body: &[Instruction]) -> Option<Register> {
+        body.iter().enumerate().find_map(|(index, instruction)| {
+            near_call_target(instruction)?;
+            let moves_this_back = body[index.saturating_sub(4)..index].iter().any(|adjust| {
+                adjust.mnemonic() == Mnemonic::Add
+                    && adjust.op0_kind() == OpKind::Register
+                    && adjust.op0_register() == Register::RCX
+                    && matches!(
+                        adjust.op1_kind(),
+                        OpKind::Immediate32to64 | OpKind::Immediate8to64
+                    )
+                    && (adjust.immediate(1) as i64) < 0
+            });
+            if !moves_this_back {
+                return None;
+            }
+            body[index + 1..body.len().min(index + 6)]
+                .iter()
+                .find(|read| {
+                    matches!(read.mnemonic(), Mnemonic::Mov | Mnemonic::Movsxd)
+                        && read.op0_kind() == OpKind::Register
+                        && read.op1_kind() == OpKind::Memory
+                        && read.memory_displacement64() == TICKET_SIZE
+                        && read.memory_size().size() == 4
+                })
+                .map(|read| read.op0_register().full_register())
+        })
+    }
+
+    /// Looks the app's ownership ticket up and copies it only when its size
+    /// fits the caller's buffer size (argument 3); the AppID, SteamID and
+    /// signature outputs arrive on the stack (arguments 4 to 7).
+    fn is_ticket_extended_data(&self, function: u32) -> bool {
+        let body = self.code(function, 0x200);
+        let outputs = Self::stack_arguments_read(&body);
+        if !(4..=7).all(|position| outputs.contains(&position)) {
+            return false;
+        }
+        let (Some(size), Some(capacity)) = (
+            Self::reads_ticket_size(&body),
+            Self::kept_argument(&body, Register::R9D),
+        ) else {
+            return false;
+        };
+        body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Cmp
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && [size, capacity].contains(&instruction.op0_register().full_register())
+                && [size, capacity].contains(&instruction.op1_register().full_register())
+        })
+    }
+
+    /// Tests the only-if-stale flag (argument 2) before anything else, then
+    /// looks the app's ownership ticket up.
+    fn is_update_ticket(&self, function: u32) -> bool {
+        let body = self.code(function, 0x400);
+        let stale_flag = body.iter().take(16).any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Test
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register() == Register::R8L
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register() == Register::R8L
+        });
+        stale_flag && Self::reads_ticket_size(&body).is_some()
+    }
+
+    /// Reports a missing ticket under its own name.
+    fn is_get_encrypted_app_ticket(&self, function: u32) -> bool {
+        self.loads_string(function, "GetEncryptedAppTicket::No ticket available\n")
+            && self.reads_arguments(function, &[1, 2, 3])
+    }
+
+    /// Clears the caller's has-key flag (argument 2) before anything else,
+    /// and sets it from the read of the key into a 512-byte buffer.
+    fn is_requires_legacy_cdkey(&self, function: u32) -> bool {
+        let body = self.code(function, 0x100);
+        let Some(flag) = Self::kept_argument(&body, Register::R8) else {
+            return false;
+        };
+        let key_buffer = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register() == Register::R9D
+                && has_immediate(instruction, 0x200)
+        });
+        let sets_flag = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Memory
+                && instruction.memory_base() == flag
+                && instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register() == Register::AL
+        });
+        let clears = body
+            .iter()
+            .take_while(|instruction| instruction.flow_control() == FlowControl::Next)
+            .any(|instruction| {
+                instruction.mnemonic() == Mnemonic::Mov
+                    && instruction.op0_kind() == OpKind::Memory
+                    && instruction.memory_base() == Register::R8
+                    && instruction.memory_index() == Register::None
+                    && instruction.memory_displacement64() == 0
+                    && instruction.memory_size().size() == 1
+                    && has_immediate(instruction, 0)
+            });
+        clears && key_buffer && sets_flag && self.reads_arguments(function, &[1])
+    }
+
+    /// Walks the 0x98-byte ticket records, keeping those whose status is 1
+    /// or 3, and asserts the ticket it finds names the SteamID it is given.
+    fn is_ticket_check(&self, function: u32) -> bool {
+        if !self.loads_string(
+            function,
+            "steamID == GSteamEngine().GetTicketSteamID( pTicket, cubTicket )",
+        ) {
+            return false;
+        }
+        let body = self.code(function, 0x400);
+        let records = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Imul && has_immediate(instruction, 0x98)
+        });
+        let status = body.iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Test && has_immediate(instruction, 0xffff_fffd)
+        });
+        records && status && self.reads_arguments(function, &[1, 2, 3])
+    }
+
+    /// The wrapper the proxy of `interface` serializes `method` with.
+    fn is_proxy_wrapper(&self, function: u32, interface: &str, method: &str) -> bool {
+        self.layout(interface).is_ok_and(|layout| {
+            layout
+                .methods
+                .iter()
+                .any(|entry| entry.wrapper == u64::from(function) && entry.name == method)
+        })
+    }
+
+    /// The config-store wrapper of `method`, which serializes the store, the
+    /// key and the 8-byte value it is given.
+    fn is_config_store_uint64(&self, function: u32, method: &str) -> bool {
+        let eight_bytes = self.code(function, 0x200).iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op0_register() == Register::R8D
+                && has_immediate(instruction, 8)
+        });
+        eight_bytes
+            && self.is_proxy_wrapper(function, "IClientConfigStore", method)
+            && self.reads_arguments(function, &[1, 2, 3])
+    }
+
+    /// Opens its own profiling scope.
+    fn is_dlc_installed(&self, function: u32) -> bool {
+        self.loads_string(function, "CUserAppManager::IsAppDlcInstalled")
+            && self.reads_arguments(function, &[1, 2])
+    }
+
+    /// Clears the caller's optional flag (argument 3) first, then reads
+    /// whether the app manages its DLC itself and its `DisabledDLC` config
+    /// value.
+    fn is_dlc_enabled(&self, function: u32) -> bool {
+        let clears_flag = self
+            .code(function, 0x100)
+            .iter()
+            .take_while(|instruction| instruction.flow_control() != FlowControl::Call)
+            .any(|instruction| {
+                instruction.mnemonic() == Mnemonic::Mov
+                    && instruction.op0_kind() == OpKind::Memory
+                    && instruction.memory_base() == Register::R9
+                    && instruction.memory_index() == Register::None
+                    && instruction.memory_displacement64() == 0
+                    && instruction.memory_size().size() == 1
+            });
+        clears_flag
+            && self.loads_string(function, "AppManagesDLC")
+            && self.loads_string(function, "DisabledDLC")
+            && self.reads_arguments(function, &[1, 2, 3])
+    }
+
+    /// Asserts the AppID it is given is valid.
+    fn is_get_or_add_app_data(&self, function: u32) -> bool {
+        self.loads_string(function, "unAppID != k_uAppIdInvalid")
+            && self.reads_arguments(function, &[1, 2])
+    }
+
+    /// Adds each unknown app to the cache (`GetOrAddAppData(cache, app,
+    /// true)`) and marks the entry it gets back (+0x14).
+    fn is_mark_unknown_entries(&self, function: u32) -> bool {
+        let body = self.code(function, 0x400);
+        let adds = body.iter().enumerate().any(|(index, instruction)| {
+            near_call_target(instruction)
+                .is_some_and(|callee| self.is_get_or_add_app_data(callee as u32))
+                && body[index.saturating_sub(4)..index].iter().any(|argument| {
+                    argument.mnemonic() == Mnemonic::Mov
+                        && argument.op0_kind() == OpKind::Register
+                        && argument.op0_register() == Register::R8L
+                        && has_immediate(argument, 1)
+                })
+        });
+        adds && Self::memory_immediate(&body, Mnemonic::Mov, 0x14, 1)
+    }
+
+    /// Positions of the stack arguments (4 on) `body` reads, from the frame
+    /// its prologue sets up.
+    fn stack_arguments_read(body: &[Instruction]) -> Vec<u8> {
+        let mut frame: u64 = 0;
+        let mut positions = Vec::new();
+        let mut in_prologue = true;
+        for instruction in body {
+            if in_prologue {
+                match instruction.mnemonic() {
+                    Mnemonic::Push => {
+                        frame += 8;
+                        continue;
+                    }
+                    Mnemonic::Sub
+                        if instruction.op0_kind() == OpKind::Register
+                            && instruction.op0_register() == Register::RSP =>
+                    {
+                        frame += instruction.immediate(1);
+                        in_prologue = false;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let reads_stack = (0..instruction.op_count())
+                .any(|operand| instruction.op_kind(operand) == OpKind::Memory)
+                && instruction.memory_base() == Register::RSP
+                && instruction.memory_index() == Register::None;
+            if !reads_stack || in_prologue {
+                continue;
+            }
+            let Some(slot) = instruction.memory_displacement64().checked_sub(frame) else {
+                continue;
+            };
+            if slot >= WIN64_STACK_ARGUMENTS && (slot - WIN64_STACK_ARGUMENTS) % 8 == 0 {
+                let position = 4 + (slot - WIN64_STACK_ARGUMENTS) / 8;
+                if let Ok(position) = u8::try_from(position) {
+                    if !positions.contains(&position) {
+                        positions.push(position);
+                    }
+                }
+            }
+        }
+        positions
+    }
+
+    /// Whether `function` loads the string `text` with a RIP-relative `lea`.
+    fn loads_string(&self, function: u32, text: &str) -> bool {
+        self.code(function, 0x4000).iter().any(|instruction| {
+            instruction.mnemonic() == Mnemonic::Lea
+                && instruction.is_ip_rel_memory_operand()
+                && self
+                    .image
+                    .string_at(instruction.ip_rel_memory_address(), text.len())
+                    == Some(text)
+        })
+    }
+
+    /// Whether `name` is a leaf target, which has no `.pdata` entry and so
+    /// is outside a sweep of the function entries.
+    pub fn is_leaf_target(name: &str) -> bool {
+        LEAF_TARGETS.contains(&name)
     }
 }

@@ -60,6 +60,10 @@ pub const SET_CLOUD_ENABLED_FOR_APP: &str = "IClientRemoteStorageMap::SetCloudEn
 pub const GET_APP_ID: &str = "CSteamEngine::GetAppID";
 pub const IS_CLOUD_ENABLED_FOR_ACCOUNT: &str = "IClientRemoteStorageMap::IsCloudEnabledForAccount";
 
+/// Functions the app-info decoder reads.
+pub const GET_OR_ADD_APP_DATA: &str = "CAppInfoCache::GetOrAddAppData";
+pub const MARK_UNKNOWN_ENTRIES: &str = "CPICSJobRequestProductInfoUpdate::MarkUnknownEntries";
+
 /// Targets decoders locate.
 pub const NATIVE_DELIVERY: &str = "NativeDelivery";
 pub const CLOUD_HTTP: &str = "CloudHttp";

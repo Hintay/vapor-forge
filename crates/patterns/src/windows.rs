@@ -235,10 +235,7 @@ impl<'a> Analysis<'a> {
                 targets
                     .into_iter()
                     .map(|offset| self.text.rva(offset))
-                    .filter(|&rva| {
-                        self.checked(name, rva)
-                            .is_none_or(|checked| checked.is_ok())
-                    }),
+                    .filter(|&rva| self.check(name, rva).is_ok()),
             );
         }
         accepted.sort_unstable();
@@ -363,8 +360,8 @@ impl<'a> Analysis<'a> {
     }
 
     /// Locate every function target of `module` in dependency order, by its
-    /// recipe or its patterns in the registry's table. A target with a check
-    /// must pass it either way.
+    /// recipe or its patterns in the registry's table. Every target must
+    /// pass its check either way.
     fn locate_module(&self, module: &str, registry: &PatternRegistry) -> LocatedTargets {
         let table = match registry.table() {
             Ok(table) => table,
@@ -395,9 +392,7 @@ impl<'a> Analysis<'a> {
             };
             let result = located.and_then(|function| {
                 self.check_not_inside(function)?;
-                if let Some(checked) = self.checked(&entry.name, function) {
-                    checked?;
-                }
+                self.check(&entry.name, function)?;
                 self.requirement(&entry.name)?;
                 Ok(function)
             });
@@ -1902,6 +1897,24 @@ impl Analysis<'_> {}
 mod tests {
     use super::*;
     use crate::registry::{PatternArchitecture, PatternTarget, SteamBinaryFamily};
+
+    /// Every function target of the shipped file has a check.
+    #[test]
+    fn every_windows_function_target_has_a_check() {
+        let registry = PatternRegistry::embedded_for_target(PatternTarget {
+            architecture: PatternArchitecture::Win64,
+            binary_family: SteamBinaryFamily::Ordinary,
+        });
+        let table = registry.table().unwrap();
+        let unchecked: Vec<&str> = table
+            .entries()
+            .iter()
+            .filter(|entry| !matches!(entry.locate, Locate::Decoder { .. }))
+            .map(|entry| entry.name.as_str())
+            .filter(|name| Analysis::shape(name).is_none())
+            .collect();
+        assert!(unchecked.is_empty(), "no check for {unchecked:?}");
+    }
 
     /// The shipped file declares every target the resolvers read, and no
     /// other, with recipes the Windows vocabulary covers.

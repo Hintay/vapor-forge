@@ -1405,7 +1405,7 @@ pattern = "AA ? CC"
                  [steamclient.\"{name}\"]\npattern = \"48 8B ? 24\"\n"
             )
         };
-        // A target with no semantic check is named like any other.
+        // A target located by a recipe is named like any other.
         for name in ["CUser::RemoveSiteLicenses", "IClientUserMap::GetSteamID"] {
             let registry = PatternRegistry::from_hotfix_text(&named(name), WIN64).unwrap();
             assert_eq!(registry.hotfix_names("steamclient"), [name]);
