@@ -142,7 +142,7 @@ impl Image<'_> {
     /// Method name and hash a proxy wrapper serializes, if it names
     /// `interface`. The method name is the literal loaded right before the
     /// interface name, or else the first one after it.
-    fn decode_wrapper(&self, wrapper: u64, interface: &str) -> Option<(String, u32)> {
+    pub fn decode_wrapper(&self, wrapper: u64, interface: &str) -> Option<(String, u32)> {
         let mut method = None;
         let mut last_literal = None;
         let mut names_interface = false;

@@ -338,28 +338,24 @@ impl Analysis<'_> {
         length_markers
             && masked
             && header
-            && self
-                .text
-                .decode(function, ENTRY_WINDOW)
-                .iter()
-                .any(|instruction| {
-                    instruction.mnemonic() == Mnemonic::Cmp
-                        && instruction.op0_kind() == OpKind::Memory
-                        && instruction.memory_displacement64() == 0x10
-                        && instruction.memory_size().size() == 4
-                        && matches!(
-                            instruction.op1_kind(),
-                            OpKind::Immediate8to32 | OpKind::Immediate32
-                        )
-                        && instruction.immediate(1) == 2
-                })
+            && self.code(function, ENTRY_WINDOW).iter().any(|instruction| {
+                instruction.mnemonic() == Mnemonic::Cmp
+                    && instruction.op0_kind() == OpKind::Memory
+                    && instruction.memory_displacement64() == 0x10
+                    && instruction.memory_size().size() == 4
+                    && matches!(
+                        instruction.op1_kind(),
+                        OpKind::Immediate8to32 | OpKind::Immediate32
+                    )
+                    && instruction.immediate(1) == 2
+            })
     }
 
     /// `CUserInterface::Init(owner, user, pipe)` stores the user and pipe at
     /// +4 and +8.
     pub(super) fn is_user_interface_init(&self, function: u32) -> bool {
         let stores = |displacement: u64, source: Register| {
-            self.text.decode(function, 0x40).iter().any(|instruction| {
+            self.code(function, 0x40).iter().any(|instruction| {
                 instruction.mnemonic() == Mnemonic::Mov
                     && instruction.op0_kind() == OpKind::Memory
                     && instruction.memory_base() == Register::RCX
@@ -932,12 +928,20 @@ impl Analysis<'_> {
         ) else {
             return false;
         };
+        if size == capacity {
+            return false;
+        }
         body.iter().any(|instruction| {
             instruction.mnemonic() == Mnemonic::Cmp
                 && instruction.op0_kind() == OpKind::Register
                 && instruction.op1_kind() == OpKind::Register
-                && [size, capacity].contains(&instruction.op0_register().full_register())
-                && [size, capacity].contains(&instruction.op1_register().full_register())
+                && {
+                    let compared = [
+                        instruction.op0_register().full_register(),
+                        instruction.op1_register().full_register(),
+                    ];
+                    compared.contains(&size) && compared.contains(&capacity)
+                }
         })
     }
 
@@ -1015,14 +1019,12 @@ impl Analysis<'_> {
         records && status && self.reads_arguments(function, &[1, 2, 3])
     }
 
-    /// The wrapper the proxy of `interface` serializes `method` with.
+    /// A proxy wrapper that serializes `interface::method`: it loads both
+    /// names and the method hash itself.
     fn is_proxy_wrapper(&self, function: u32, interface: &str, method: &str) -> bool {
-        self.layout(interface).is_ok_and(|layout| {
-            layout
-                .methods
-                .iter()
-                .any(|entry| entry.wrapper == u64::from(function) && entry.name == method)
-        })
+        self.image
+            .decode_wrapper(u64::from(function), interface)
+            .is_some_and(|(name, _)| name == method)
     }
 
     /// The config-store wrapper of `method`, which serializes the store, the
