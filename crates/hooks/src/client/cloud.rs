@@ -241,7 +241,7 @@ pub(crate) unsafe extern "C" fn hk_write_vdf_file(
     size: u32,
 ) -> u32 {
     // SAFETY: WRITE_VDF_DETOUR is initialized before this replacement is enabled.
-    let original = detour_or_return!("WriteVdfFile", WRITE_VDF_DETOUR, 0);
+    let original = detour_or_return!(names::WRITE_VDF_FILE, WRITE_VDF_DETOUR, 0);
     if !crate::capability::is_ready(crate::capability::Capability::CloudControl) {
         // SAFETY: forwards Steam's untouched serialization buffer.
         return unsafe { original(a0, a1, a2, a3, buffer, size) };

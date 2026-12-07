@@ -224,7 +224,7 @@ pub(crate) unsafe extern "C" fn hk_build_spawn_env_block(
     context: *mut c_void,
 ) -> i32 {
     // SAFETY: BUILD_SPAWN_ENV_DETOUR set before hook enabled, never modified after.
-    let original = detour_or_return!("BuildSpawnEnvBlock", BUILD_SPAWN_ENV_DETOUR, 0);
+    let original = detour_or_return!(names::BUILD_SPAWN_ENV_BLOCK, BUILD_SPAWN_ENV_DETOUR, 0);
 
     let mut native_libs = None;
     if crate::capability::is_ready(crate::capability::Capability::LaunchEnvironment)

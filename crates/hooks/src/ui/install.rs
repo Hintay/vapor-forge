@@ -330,7 +330,7 @@ fn install_resolved(
     ];
 
     hook_results[0].installed = try_detour!(
-        "RunFrame",
+        names[0],
         addrs[0],
         hk_run_frame as RunFrameFn,
         RunFrameFn,
@@ -343,35 +343,35 @@ fn install_resolved(
     #[cfg(not(target_arch = "x86"))]
     let fill_in_replacement = hk_fill_in_app_overview as *const ();
     hook_results[1].installed = try_detour!(
-        "FillInAppOverview",
+        names[1],
         addrs[1],
         fill_in_replacement,
         FillInAppOverviewFn,
         FILL_IN_OVERVIEW_DETOUR
     );
     hook_results[2].installed = try_detour!(
-        "BuildComplete",
+        names[2],
         addrs[2],
         hk_build_complete_change as BuildCompleteChangeFn,
         BuildCompleteChangeFn,
         BUILD_COMPLETE_DETOUR
     );
     hook_results[3].installed = try_detour!(
-        "GetAppByID",
+        names[3],
         addrs[3],
         hk_get_app_by_id as GetAppByIdFn,
         GetAppByIdFn,
         GET_APP_BY_ID_DETOUR
     );
     hook_results[4].installed = try_detour!(
-        "MarkAppChange",
+        names[4],
         addrs[4],
         hk_mark_app_change as MarkAppChangeFn,
         MarkAppChangeFn,
         MARK_APP_CHANGE_DETOUR
     );
     hook_results[5].installed = try_detour!(
-        "IsVisibleInGamesList",
+        names[5],
         addrs[5],
         hk_is_visible_in_games_list as IsVisibleInGamesListFn,
         IsVisibleInGamesListFn,

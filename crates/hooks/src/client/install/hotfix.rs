@@ -35,12 +35,12 @@ pub(crate) fn active_registry(
                 module,
                 architecture = target.architecture.as_str(),
                 binary_family = target.binary_family.as_str(),
-                "patterns: validated active hotfix"
+                "targets: validated active hotfix"
             );
             registry
         }
         Err(error) => {
-            warn!(path = %path.display(), module, %error, "patterns: active hotfix rejected");
+            warn!(path = %path.display(), module, %error, "targets: active hotfix rejected");
             TargetRegistry::embedded_for_target(target)
         }
     }
@@ -54,12 +54,12 @@ fn promote_candidate(targets_url: &str, target: TableTarget, module: &str, check
     match result {
         Ok(PromotionResult::NoCandidate) => {}
         Ok(PromotionResult::AlreadyActive(path)) => {
-            debug!(path = %path.display(), module, "patterns: candidate is already active");
+            debug!(path = %path.display(), module, "targets: candidate is already active");
         }
         Ok(PromotionResult::Published(path)) => {
-            info!(path = %path.display(), module, "patterns: candidate validated and published");
+            info!(path = %path.display(), module, "targets: candidate validated and published");
         }
-        Err(error) => warn!(%error, module, "patterns: candidate promotion rejected"),
+        Err(error) => warn!(%error, module, "targets: candidate promotion rejected"),
     }
 }
 

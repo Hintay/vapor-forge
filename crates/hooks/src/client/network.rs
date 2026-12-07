@@ -7,7 +7,6 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use tracing::{info, warn};
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_steam_native_abi::cnet_packet;
-#[cfg(not(windows))]
 use vapor_forge_targets::names;
 #[cfg(not(windows))]
 use vapor_forge_targets::registry::TargetRegistry;
@@ -387,7 +386,7 @@ pub(crate) unsafe extern "C" fn hk_send_frame(
 ) -> bool {
     const WEBSOCKET_BINARY: i32 = 2;
     // SAFETY: SEND_FRAME_DETOUR is initialized before this replacement is enabled.
-    let original = detour_or_return!("BBuildAndAsyncSendFrame", SEND_FRAME_DETOUR, false);
+    let original = detour_or_return!(names::SEND_FRAME, SEND_FRAME_DETOUR, false);
     if !crate::capability::is_ready(crate::capability::Capability::CmInterception) {
         if opcode == WEBSOCKET_BINARY && !data.is_null() && size > 0 {
             if !CM_FAIL_CLOSED_REPORTED.swap(true, Ordering::AcqRel) {
@@ -430,7 +429,7 @@ pub(crate) unsafe extern "C" fn hk_send_frame(
 
 pub(crate) unsafe extern "C" fn hk_recv_pkt(this: *mut c_void, packet: *mut c_void) {
     // SAFETY: RECV_PKT_DETOUR is initialized before this replacement is enabled.
-    let original = detour_or_return!("RecvPkt", RECV_PKT_DETOUR);
+    let original = detour_or_return!(names::RECV_PKT, RECV_PKT_DETOUR);
     let layout = packet_layout()
         .filter(|_| crate::capability::is_ready(crate::capability::Capability::CmInterception));
     let Some(layout) = layout else {

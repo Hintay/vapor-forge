@@ -3,6 +3,7 @@ use core::ffi::{c_char, c_void};
 use tracing::warn;
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
+use vapor_forge_targets::names;
 
 use vapor_forge_hook_engine::original::detour_or_return;
 
@@ -52,7 +53,7 @@ pub(crate) unsafe extern "C" fn hk_spawn_process(
     flags3: u32,
     p_pid: *mut u32,
 ) -> i32 {
-    let original = detour_or_return!("SpawnProcess", SPAWN_PROCESS_DETOUR, -1);
+    let original = detour_or_return!(names::SPAWN_PROCESS, SPAWN_PROCESS_DETOUR, -1);
     if !crate::capability::is_ready(crate::capability::Capability::LaunchEnvironment) {
         // SAFETY: forwards Steam's untouched launch arguments.
         return unsafe {

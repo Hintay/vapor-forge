@@ -190,7 +190,7 @@ pub struct RecipeDef {
 }
 
 // Generated at compile time from res/targets
-include!(concat!(env!("OUT_DIR"), "/patterns_generated.rs"));
+include!(concat!(env!("OUT_DIR"), "/targets_generated.rs"));
 
 /// The shipped pattern table for one architecture.
 pub fn embedded_patterns(architecture: Architecture) -> &'static [PatternDef] {

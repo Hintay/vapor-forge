@@ -87,13 +87,13 @@ pub fn fetch_and_cache(url: &str, target: TableTarget) -> FetchResult {
 
     match cache_candidate(&candidate_path, body.as_bytes(), target) {
         Ok(false) => {
-            debug!("online-patterns: cached hotfix is current");
+            debug!("online-targets: cached hotfix is current");
             FetchResult::AlreadyCurrent
         }
         Ok(true) => {
             info!(
                 path = %candidate_path.display(),
-                "online-patterns: updated candidate file"
+                "online-targets: updated candidate file"
             );
             FetchResult::Updated(candidate_path)
         }
@@ -104,36 +104,36 @@ pub fn fetch_and_cache(url: &str, target: TableTarget) -> FetchResult {
 /// Spawn a background thread that fetches and caches the online hotfix.
 pub fn spawn_fetch(url_template: String, target: TableTarget) {
     let result = std::thread::Builder::new()
-        .name("online-patterns".into())
+        .name("online-targets".into())
         .spawn(move || {
             let url = match expand_source_url(&url_template, target) {
                 Ok(url) => url,
                 Err(error) => {
-                    warn!(%error, "online-patterns: invalid URL template");
+                    warn!(%error, "online-targets: invalid URL template");
                     return;
                 }
             };
             match fetch_and_cache(&url, target) {
                 FetchResult::Updated(p) => {
-                    info!(path = %p.display(), "online-patterns: candidate cached for live validation");
+                    info!(path = %p.display(), "online-targets: candidate cached for live validation");
                 }
                 FetchResult::AlreadyCurrent => {
-                    debug!("online-patterns: candidate is current");
+                    debug!("online-targets: candidate is current");
                 }
                 FetchResult::NotNewer(reason) => {
                     info!(
                         reason,
                         commit = EMBEDDED_COMMIT.unwrap_or("unknown"),
-                        "online-patterns: nothing newer than this build, cached hotfixes dropped"
+                        "online-targets: nothing newer than this build, cached hotfixes dropped"
                     );
                 }
                 FetchResult::Failed(e) => {
-                    warn!(error = %e, "online-patterns: fetch failed");
+                    warn!(error = %e, "online-targets: fetch failed");
                 }
             }
         });
     if let Err(error) = result {
-        warn!(%error, "online-patterns: fetch thread could not be started");
+        warn!(%error, "online-targets: fetch thread could not be started");
     }
 }
 
@@ -239,7 +239,7 @@ fn discard_cached_hotfixes(target: TableTarget, expanded_url: &str) -> Result<()
 fn remove_cached(path: &std::path::Path) -> Result<(), String> {
     with_path_lock(path, || match std::fs::remove_file(path) {
         Ok(()) => {
-            info!(path = %path.display(), "online-patterns: dropped cached hotfix");
+            info!(path = %path.display(), "online-targets: dropped cached hotfix");
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -372,7 +372,7 @@ fn cache_candidate(
             match hotfix_revision(&current, target, "cached candidate") {
                 Ok(current_revision) => check_order(incoming_revision, current_revision, "cached")?,
                 Err(error) => {
-                    warn!(path = %path.display(), %error, "online-patterns: replacing invalid candidate");
+                    warn!(path = %path.display(), %error, "online-targets: replacing invalid candidate");
                 }
             }
         }
@@ -421,7 +421,7 @@ fn validate_and_promote_candidate_at(
                         check_order(candidate_revision, active_revision, "active")?
                     }
                     Err(error) => {
-                        warn!(path = %active_path.display(), %error, "online-patterns: replacing invalid active cache");
+                        warn!(path = %active_path.display(), %error, "online-targets: replacing invalid active cache");
                     }
                 }
             }

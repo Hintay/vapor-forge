@@ -1889,10 +1889,6 @@ impl Analysis<'_> {
     }
 }
 
-impl Analysis<'_> {}
-
-impl Analysis<'_> {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

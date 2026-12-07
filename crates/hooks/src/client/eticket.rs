@@ -3,6 +3,7 @@ use core::ffi::c_void;
 use tracing::{debug, info};
 use vapor_forge_config::AppId;
 use vapor_forge_hook_engine::detour::Detour;
+use vapor_forge_targets::names;
 
 use super::install::{runtime_snapshot, TICKET_CACHE};
 use vapor_forge_hook_engine::original::detour_or_return;
@@ -38,7 +39,7 @@ pub(crate) unsafe extern "C" fn hk_get_encrypted_app_ticket(
     cb_max: i32,
     p_cb_used: *mut u32,
 ) -> bool {
-    let original = detour_or_return!("GetEncryptedAppTicket", GET_ENCRYPTED_DETOUR, false);
+    let original = detour_or_return!(names::GET_ENCRYPTED_APP_TICKET, GET_ENCRYPTED_DETOUR, false);
     if !crate::capability::is_ready(crate::capability::Capability::TicketOverrides) {
         // SAFETY: forwards Steam's untouched encrypted-ticket query.
         return unsafe { original(this, p_ticket, cb_max, p_cb_used) };

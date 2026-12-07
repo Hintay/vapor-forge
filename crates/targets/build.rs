@@ -84,7 +84,7 @@ fn main() {
     ));
 
     let out_dir = env::var("OUT_DIR").unwrap();
-    let out_path = Path::new(&out_dir).join("patterns_generated.rs");
+    let out_path = Path::new(&out_dir).join("targets_generated.rs");
     fs::write(&out_path, code)
         .unwrap_or_else(|e| panic!("failed to write {}: {}", out_path.display(), e));
 }

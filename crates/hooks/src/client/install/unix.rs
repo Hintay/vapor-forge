@@ -25,11 +25,11 @@ use crate::module_targets::CodeRegion;
 use crate::module_targets::ModuleTargets;
 
 /// Load a target-specific hotfix after validating it against the live module.
-fn load_pattern_registry(module: &str, code: &CodeRegion) -> Option<TargetRegistry> {
-    let Some(target) = current_pattern_target(module, code) else {
+fn load_target_registry(module: &str, code: &CodeRegion) -> Option<TargetRegistry> {
+    let Some(target) = current_table_target(module, code) else {
         error!(
             module,
-            "patterns: Steam binary family is unknown; hook batch rejected"
+            "targets: Steam binary family is unknown; hook batch rejected"
         );
         return None;
     };
@@ -69,7 +69,7 @@ fn check_hotfix(registry: &TargetRegistry, module: &str, code: &CodeRegion) -> R
 
 /// macOS ships one build of each library; its patterns tag no family.
 #[cfg(target_os = "macos")]
-fn current_pattern_target(_module: &str, _code: &CodeRegion) -> Option<TableTarget> {
+fn current_table_target(_module: &str, _code: &CodeRegion) -> Option<TableTarget> {
     Some(TableTarget {
         architecture: Architecture::current()?,
         binary_family: SteamBinaryFamily::Ordinary,
@@ -77,7 +77,7 @@ fn current_pattern_target(_module: &str, _code: &CodeRegion) -> Option<TableTarg
 }
 
 #[cfg(not(target_os = "macos"))]
-fn current_pattern_target(module: &str, code: &CodeRegion) -> Option<TableTarget> {
+fn current_table_target(module: &str, code: &CodeRegion) -> Option<TableTarget> {
     let architecture = Architecture::current()?;
     let entries = find_proc_self_maps_targets(MAX_TARGET_MAPPINGS).ok()?;
     let binary_family = binary_family_for_code_region(&entries, module, code)?;
@@ -248,7 +248,7 @@ pub(super) fn install_steamclient() {
     };
     let _ = CODE_RANGE.set((code.base, code.base + code.bytes.len()));
 
-    let Some(registry) = load_pattern_registry("steamclient", &code) else {
+    let Some(registry) = load_target_registry("steamclient", &code) else {
         disable_hook_batch_capabilities(
             HookBatch::SteamClient,
             "steamclient target table is unavailable",
@@ -370,7 +370,7 @@ fn find_steamclient_exec_mapping(entries: &[ProcMapsEntry]) -> Option<&ProcMapsE
 }
 
 #[cfg(all(test, not(target_os = "macos")))]
-mod pattern_target_tests {
+mod table_target_tests {
     use super::*;
     use vapor_forge_core::Address;
 
@@ -529,7 +529,7 @@ pub(super) fn install_steamui() -> bool {
         );
         return false;
     };
-    let Some(registry) = load_pattern_registry("steamui", &ui_code) else {
+    let Some(registry) = load_target_registry("steamui", &ui_code) else {
         warn!("hook-install: steamui target table rejected");
         disable_hook_batch_capabilities(HookBatch::SteamUi, "steamui target table is unavailable");
         return false;

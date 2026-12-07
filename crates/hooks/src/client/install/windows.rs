@@ -39,9 +39,9 @@ pub(crate) fn registry(module: &str, analysis: &Analysis<'_>) -> TargetRegistry 
                     module,
                     target = name,
                     rva = format_args!("0x{rva:x}"),
-                    "patterns: hotfix locates target"
+                    "targets: hotfix locates target"
                 ),
-                None => debug!(module, target = name, "patterns: hotfix decodes target"),
+                None => debug!(module, target = name, "targets: hotfix decodes target"),
             }
         }
         Ok(())

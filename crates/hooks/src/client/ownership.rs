@@ -6,6 +6,7 @@ use vapor_forge_features::apps::{OwnershipDecision, OwnershipObservation};
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_hook_engine::original::original_detour;
 use vapor_forge_steam_native_abi::CAppOwnershipInfo;
+use vapor_forge_targets::names;
 
 use vapor_forge_hook_engine::original::detour_or_return;
 
@@ -36,7 +37,7 @@ pub(crate) unsafe extern "C" fn hk_check_app_ownership(
     out: *mut CAppOwnershipInfo,
 ) -> bool {
     // SAFETY: OWNERSHIP_DETOUR set before hook enabled, never modified after.
-    let original = detour_or_return!("CheckAppOwnership", OWNERSHIP_DETOUR, false);
+    let original = detour_or_return!(names::CHECK_APP_OWNERSHIP, OWNERSHIP_DETOUR, false);
     let pkg0_was_injected = PKG0_INJECTED.load(Ordering::Acquire);
     let result = // SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract.
 unsafe { original(this, app_id, out) };
@@ -120,9 +121,12 @@ unsafe { original(this, app_id.0, &mut info) };
 pub(crate) fn snapshot_actual_ownership(this: *mut c_void, app_ids: &[AppId]) -> bool {
     // SAFETY: installation initializes the process-lifetime detour before any
     // package work item can be posted.
-    let Some(original) =
-        (unsafe { original_detour("CheckAppOwnership", std::ptr::addr_of!(OWNERSHIP_DETOUR)) })
-    else {
+    let Some(original) = (unsafe {
+        original_detour(
+            names::CHECK_APP_OWNERSHIP,
+            std::ptr::addr_of!(OWNERSHIP_DETOUR),
+        )
+    }) else {
         return false;
     };
     snapshot_with_original(original, this, app_ids);
@@ -140,7 +144,7 @@ pub(crate) unsafe extern "C" fn hk_get_subscribed_apps(
     a3: u8,
 ) -> u32 {
     // SAFETY: SUBSCRIBED_DETOUR set before hook enabled, never modified after.
-    let original = detour_or_return!("GetSubscribedApps", SUBSCRIBED_DETOUR, 0);
+    let original = detour_or_return!(names::GET_SUBSCRIBED_APPS, SUBSCRIBED_DETOUR, 0);
     let count = // SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract.
 unsafe { original(this, app_list, size, a3) };
 
