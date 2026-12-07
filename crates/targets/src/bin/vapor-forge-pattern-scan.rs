@@ -125,18 +125,12 @@ fn next_path(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Path
 /// `--patterns` scans a hotfix over the shipped table of the platform it
 /// names; neither scans the shipped table of this host.
 fn usage() -> String {
-    "usage: vapor-forge-pattern-scan [--arch linux-x86|linux-x86_64|linux-arm64|macos-arm64] [--patterns HOTFIX] [--steamclient PATH] [--steamui PATH]".to_owned()
+    "usage: vapor-forge-pattern-scan [--arch linux-x86|linux-x86_64|linux-arm64|macos-arm64|windows-x86_64] [--patterns HOTFIX] [--steamclient PATH] [--steamui PATH]".to_owned()
 }
 
-/// The target file `--arch` names. Windows targets are located without
-/// patterns, so there is no Windows file to scan.
+/// The target file `--arch` names.
 fn parse_arch(value: &str) -> Result<Architecture, String> {
-    match Architecture::from_name(value) {
-        Ok(Architecture::Win64) | Err(_) => {
-            Err(format!("unsupported --arch {value:?}\n{}", usage()))
-        }
-        Ok(architecture) => Ok(architecture),
-    }
+    Architecture::from_name(value).map_err(|_| format!("unsupported --arch {value:?}\n{}", usage()))
 }
 
 fn target_file_path(architecture: Architecture) -> PathBuf {
@@ -153,8 +147,19 @@ struct PatternSet {
     table: Table,
     /// The targets a hotfix changes.
     hotfix: Vec<String>,
-    /// The Windows table of a hotfix, when one is given for Windows.
-    win64_hotfix: Option<TargetRegistry>,
+    /// The architecture `--arch` names.
+    architecture: Option<Architecture>,
+    /// What a Windows DLL is scanned with.
+    windows: WindowsTable,
+}
+
+/// The table a Windows DLL is scanned with.
+enum WindowsTable {
+    /// The shipped table, compiled into the scanner.
+    Shipped,
+    Hotfix(TargetRegistry),
+    /// The scan names no Windows table.
+    Unavailable(String),
 }
 
 impl PatternSet {
@@ -165,17 +170,26 @@ impl PatternSet {
             let registry = TargetRegistry::from_hotfix_text_any_family(&text)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
             let mut set = Self::from_registry(&registry, format!("hotfix={}", path.display()))?;
-            set.win64_hotfix = TargetRegistry::from_hotfix_text(&text, WIN64).ok();
+            set.windows = match TargetRegistry::from_hotfix_text(&text, WIN64) {
+                Ok(registry) => WindowsTable::Hotfix(registry),
+                Err(error) => WindowsTable::Unavailable(format!("{}: {error}", path.display())),
+            };
             return Ok(set);
         }
 
         if let Some(arch) = args.arch {
             let path = target_file_path(arch);
-            return Self::load_file(
+            let mut set = Self::load_file(
                 &path,
                 arch,
                 format!("arch={} {}", arch.as_str(), path.display()),
-            );
+            )?;
+            set.architecture = Some(arch);
+            if arch != Architecture::Win64 {
+                set.windows =
+                    WindowsTable::Unavailable(format!("--arch {} is not Windows", arch.as_str()));
+            }
+            return Ok(set);
         }
 
         let architecture = Architecture::current()
@@ -214,7 +228,8 @@ impl PatternSet {
             entries,
             table,
             hotfix,
-            win64_hotfix: None,
+            architecture: None,
+            windows: WindowsTable::Shipped,
         })
     }
 
@@ -233,7 +248,8 @@ impl PatternSet {
             entries,
             table,
             hotfix: Vec::new(),
-            win64_hotfix: None,
+            architecture: None,
+            windows: WindowsTable::Shipped,
         })
     }
 
@@ -326,6 +342,12 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
     let data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if data.starts_with(b"MZ") {
         return scan_pe_module(module, path, &data, patterns);
+    }
+    if patterns.architecture == Some(Architecture::Win64) {
+        return Err(format!(
+            "{}: --arch windows-x86_64 scans Windows DLLs only",
+            path.display()
+        ));
     }
     if is_macho(&data) || ElfImage::parse(&data).is_ok_and(|image| image.is_aarch64()) {
         return scan_arm64_module(module, path, &data, patterns);
@@ -506,9 +528,7 @@ fn resolved_targets(report: &ModuleScanReport) -> impl Iterator<Item = (&str, us
         .filter_map(|entry| Some((entry.name.as_str(), entry.target_offset?)))
 }
 
-/// Resolve every pattern against an arm64 library (the arm64 slice of a
-/// Mach-O file, or an AArch64 ELF) and check each resolved body with its
-/// arm64 check.
+/// The Windows table the scanner locates a DLL's targets with.
 const WIN64: TableTarget = TableTarget {
     architecture: Architecture::Win64,
     binary_family: SteamBinaryFamily::Ordinary,
@@ -528,18 +548,20 @@ fn scan_pe_module(
     let image = PeImage::from_file(data).map_err(|error| format!("{}: {error}", path.display()))?;
     let analysis = Analysis::new(&image)?;
     let shipped;
-    let registry = match &patterns.win64_hotfix {
-        Some(registry) => registry,
-        None => {
+    let (registry, source) = match &patterns.windows {
+        WindowsTable::Hotfix(registry) => (registry, patterns.source.as_str()),
+        WindowsTable::Shipped => {
             shipped = TargetRegistry::embedded_for_target(WIN64);
-            &shipped
+            (&shipped, "shipped windows-x86_64")
+        }
+        WindowsTable::Unavailable(reason) => {
+            return Err(format!("{}: no Windows table ({reason})", path.display()));
         }
     };
     println!(
-        "{}: {} source={} arch=x86_64 PE",
+        "{}: {} source={source} arch=x86_64 PE",
         module,
         path.display(),
-        patterns.source
     );
     let mut failed = false;
     let mut report = |name: &str, located: Result<String, &String>| match located {
@@ -632,9 +654,20 @@ fn scan_pe_module(
             );
         }
     }
+    for (name, copies) in analysis.check_copies(module, registry) {
+        report(
+            &name,
+            copies
+                .as_ref()
+                .map(|copies| format!("equivalent copies={copies}")),
+        );
+    }
     Ok(failed)
 }
 
+/// Resolve every pattern against an arm64 library (the arm64 slice of a
+/// Mach-O file, or an AArch64 ELF) and check each resolved body with its
+/// arm64 check.
 fn scan_arm64_module(
     module: &str,
     path: &Path,
@@ -1246,7 +1279,7 @@ mod tests {
         assert_eq!(parse_arch("linux-arm64").unwrap(), Architecture::LinuxArm64);
         assert_eq!(parse_arch("macos-arm64").unwrap(), Architecture::MacosArm64);
         assert!(parse_arch("x86_64").is_err());
-        assert!(parse_arch("windows-x86_64").is_err());
+        assert_eq!(parse_arch("windows-x86_64").unwrap(), Architecture::Win64);
     }
 
     #[test]

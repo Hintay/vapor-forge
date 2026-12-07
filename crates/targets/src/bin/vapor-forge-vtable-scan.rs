@@ -14,6 +14,7 @@ fn run() -> Result<(), String> {
     let args = Args::parse(std::env::args().skip(1))?;
     let interfaces = args.interfaces();
     let mut reports = Vec::new();
+    let mut checks_failed = false;
 
     for path in &args.paths {
         let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
@@ -21,7 +22,7 @@ fn run() -> Result<(), String> {
             if let Some(patterns) = &args.patterns {
                 print_patterns(path, &bytes, patterns, interfaces.as_deref())?;
             } else if args.checks {
-                print_checks(path, &bytes)?;
+                checks_failed |= print_checks(path, &bytes)?;
             } else {
                 print_pe(path, &bytes, interfaces.as_deref(), &shipped())?;
             }
@@ -45,6 +46,9 @@ fn run() -> Result<(), String> {
         print_text(&reports);
     }
 
+    if checks_failed {
+        return Err("a check does not accept exactly one function".to_owned());
+    }
     Ok(())
 }
 
@@ -89,6 +93,12 @@ impl Args {
             }
         }
 
+        if checks && patterns.is_some() {
+            return Err(format!(
+                "--checks and --patterns cannot be used together\n{}",
+                usage()
+            ));
+        }
         if all && !interfaces.is_empty() {
             return Err(format!(
                 "--all and --interface cannot be used together\n{}",
@@ -184,7 +194,8 @@ fn print_patterns(
 
 /// For each target of this DLL, the functions its check accepts; a specific
 /// check accepts exactly one. Leaf targets have no function entry to sweep.
-fn print_checks(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+/// Returns whether any check failed.
+fn print_checks(path: &std::path::Path, bytes: &[u8]) -> Result<bool, String> {
     use vapor_forge_targets::msvc_vtable::PeImage;
     use vapor_forge_targets::recipe::Locate;
     use vapor_forge_targets::windows::Analysis;
@@ -203,6 +214,7 @@ fn print_checks(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
         .collect();
     names.sort_unstable();
     println!("{}: {module} checks", path.display());
+    let mut failed = false;
     for name in names {
         if Analysis::is_leaf_target(name) {
             println!("  SKIP {name:58} leaf");
@@ -210,6 +222,7 @@ fn print_checks(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
         }
         match analysis.accepted_functions(name) {
             Ok(accepted) => {
+                failed |= accepted.len() != 1;
                 let status = if accepted.len() == 1 { "OK  " } else { "FAIL" };
                 let listed: Vec<String> = accepted
                     .iter()
@@ -222,16 +235,22 @@ fn print_checks(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
                     listed.join(" ")
                 );
             }
-            Err(error) => println!("  FAIL {name:58} {error}"),
+            Err(error) => {
+                failed = true;
+                println!("  FAIL {name:58} {error}");
+            }
         }
     }
     for (name, copies) in analysis.check_copies(module, &registry) {
         match copies {
             Ok(copies) => println!("  OK   {name:58} equivalent copies={copies}"),
-            Err(error) => println!("  FAIL {name:58} {error}"),
+            Err(error) => {
+                failed = true;
+                println!("  FAIL {name:58} {error}");
+            }
         }
     }
-    Ok(())
+    Ok(failed)
 }
 
 /// Text report for a Windows DLL: proxy slot names and every class that
