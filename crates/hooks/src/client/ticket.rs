@@ -60,6 +60,11 @@ pub(crate) fn set_receivers(ticket_ext_data: usize, update_ticket: usize) {
     });
 }
 
+/// Whether the receivers are known; the ticket hooks convert between them.
+pub(crate) fn receivers_ready() -> bool {
+    RECEIVERS.get().is_some()
+}
+
 /// A `CUser`, whichever pointer to it a ticket function received.
 #[derive(Clone, Copy)]
 struct CUser(*mut c_void);

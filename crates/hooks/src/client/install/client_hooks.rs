@@ -212,7 +212,7 @@ impl ClientHooks {
             &mut [&mut hooks.check_ownership, &mut hooks.subscribed],
         );
         whole_or_none(
-            true,
+            ticket::receivers_ready(),
             &mut [
                 &mut hooks.ticket_ext,
                 &mut hooks.update_ticket,
@@ -472,6 +472,7 @@ impl Installed {
             Capability::TicketOverrides,
             &[
                 ("cm-interception", cm_ready),
+                ("ticket receivers", ticket::receivers_ready()),
                 ready(&self.ticket_ext),
                 ready(&self.update_ticket),
                 ready(&self.is_sub_ticket),
