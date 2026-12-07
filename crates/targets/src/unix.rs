@@ -136,30 +136,45 @@ impl<'a> recipe::Host<'a> for Analysis<'_, 'a, '_> {
         match self.image.arch() {
             Arch::Arm64 => {
                 // `sub x0, x0, #subobject`, or the offset built in a scratch
-                // register first when it does not fit the immediate.
+                // register first when it does not fit the immediate:
+                // subtracted (GCC) or added negated (clang).
                 let insns: Vec<Insn> = window
                     .chunks_exact(4)
                     .map(|chunk| {
                         arm64::decode(u32::from_le_bytes(chunk.try_into().unwrap_or_default()), 0)
                     })
                     .collect();
-                insns.iter().enumerate().any(|(index, insn)| {
-                    match *insn {
+                let scratch = |index: usize, register: u8| {
+                    insns[..index]
+                        .iter()
+                        .rev()
+                        .find(|earlier| {
+                            earlier
+                                .written()
+                                .into_iter()
+                                .flatten()
+                                .any(|rd| rd == register)
+                        })
+                        .and_then(|earlier| match *earlier {
+                            Insn::MovImm { value, .. } => Some(value),
+                            _ => None,
+                        })
+                };
+                insns.iter().enumerate().any(|(index, insn)| match *insn {
                     Insn::SubImm { rd: 0, rn: 0, imm } => imm == subobject,
                     Insn::SubReg {
                         rd: 0,
                         rn: 0,
                         rm,
                         shift: 0,
-                    } => insns[..index]
-                        .iter()
-                        .rev()
-                        .find(|earlier| earlier.written().into_iter().flatten().any(|rd| rd == rm))
-                        .is_some_and(|earlier| {
-                            matches!(*earlier, Insn::MovImm { value, .. } if value == subobject)
-                        }),
+                    } => scratch(index, rm) == Some(subobject),
+                    Insn::AddReg {
+                        rd: 0,
+                        rn: 0,
+                        rm,
+                        shift: 0,
+                    } => scratch(index, rm) == Some(subobject.wrapping_neg()),
                     _ => false,
-                }
                 })
             }
             arch => {
@@ -638,6 +653,12 @@ mod tests {
         let check = |_: &str, _: u64| Ok(());
         let analysis = Analysis::new(&image, &check);
         use recipe::Host;
+        assert!(analysis.adjusts_this(BASE, 0x2000));
+        assert!(!analysis.adjusts_this(BASE, 0x1000));
+        // mov x8, #-0x2000; add x0, x0, x8; ret
+        let code = words(&[0x9283_FFE8, 0x8B08_0000, 0xD65F_03C0]);
+        let image = Image::for_tests(Arch::Arm64, &code, BASE, &[], &[BASE]);
+        let analysis = Analysis::new(&image, &check);
         assert!(analysis.adjusts_this(BASE, 0x2000));
         assert!(!analysis.adjusts_this(BASE, 0x1000));
         // sub x0, x0, #0x10; ret
