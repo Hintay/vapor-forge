@@ -129,9 +129,9 @@ pub fn set_config_store_uint64(get: usize, set: usize) {
 }
 
 pub fn config_store_uint64_method_address(
-    method_kind: vapor_forge_patterns::vtable_scan::ConfigStoreUint64Method,
+    method_kind: vapor_forge_patterns::unix::vtable_scan::ConfigStoreUint64Method,
 ) -> Result<usize, String> {
-    use vapor_forge_patterns::vtable_scan::ConfigStoreUint64Method;
+    use vapor_forge_patterns::unix::vtable_scan::ConfigStoreUint64Method;
     let (get, set) = CONFIG_STORE_UINT64
         .get()
         .copied()

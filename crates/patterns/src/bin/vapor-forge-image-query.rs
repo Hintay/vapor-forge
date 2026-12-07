@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use vapor_forge_patterns::image::{Image, Vtable};
-use vapor_forge_patterns::vtable_scan::DEFAULT_INTERFACES;
+use vapor_forge_patterns::unix::vtable_scan::DEFAULT_INTERFACES;
 
 fn main() {
     if let Err(error) = run() {

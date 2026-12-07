@@ -249,7 +249,7 @@ fn resolve_work_item_site(targets: &RegistryTargets<'_>, add_work_item: Option<u
     let got = crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE);
     let mut accepted = candidates.iter().filter_map(|&site| {
         let offset = site.checked_sub(code.base)?;
-        vapor_forge_patterns::validators::validate_live_pattern(
+        vapor_forge_patterns::unix::checks::validate_live_pattern(
             "steamclient",
             crate::pattern_resolver::PLATFORM,
             names::WORK_ITEM_SITE,

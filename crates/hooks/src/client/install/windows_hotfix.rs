@@ -1,11 +1,11 @@
-//! Online hotfixes for Windows, checked by `win_targets` against the running
+//! Online hotfixes for Windows, checked by `windows` against the running
 //! module.
 
 use tracing::debug;
 use vapor_forge_patterns::registry::{
     PatternArchitecture, PatternRegistry, PatternTarget, SteamBinaryFamily,
 };
-use vapor_forge_patterns::win_targets::Analysis;
+use vapor_forge_patterns::windows::Analysis;
 
 /// Windows ships one build of each library.
 pub(crate) const TARGET: PatternTarget = PatternTarget {

@@ -21,7 +21,7 @@ pub(crate) static mut SET_UINT64_DETOUR: Option<Detour<SetUint64Fn>> = None;
 
 pub(super) fn read_or_arm(captured: CapturedInterfaces) -> Result<Option<u64>, &'static str> {
     let getter_address = crate::vtable_scan::config_store_uint64_method_address(
-        vapor_forge_patterns::vtable_scan::ConfigStoreUint64Method::Get,
+        vapor_forge_patterns::unix::vtable_scan::ConfigStoreUint64Method::Get,
     )
     .map_err(|_| "IClientConfigStore::GetUint64 semantic validation failed")?;
     if getter_address == 0 {

@@ -95,7 +95,7 @@ impl EnvWriter {
                     key,
                     value,
                     0,
-                    vapor_forge_patterns::env_writer::PATH_SEPARATOR,
+                    vapor_forge_patterns::unix::env_writer::PATH_SEPARATOR,
                 )
             },
         }
@@ -465,17 +465,17 @@ pub(crate) fn resolve_set_env_string(targets: &impl ModuleTargets) {
     // so the convention is read from the function itself. Calling it with the wrong one would hand a
     // five-parameter callee three arguments.
     #[cfg(target_arch = "aarch64")]
-    let abi = vapor_forge_patterns::env_writer::arm64::decode_abi(code.bytes, offset);
+    let abi = vapor_forge_patterns::unix::env_writer::arm64::decode_abi(code.bytes, offset);
     #[cfg(not(target_arch = "aarch64"))]
-    let abi = vapor_forge_patterns::env_writer::decode_abi(usize::BITS, code.bytes, offset);
+    let abi = vapor_forge_patterns::unix::env_writer::decode_abi(usize::BITS, code.bytes, offset);
     match abi {
-        Some(vapor_forge_patterns::env_writer::EnvWriterAbi::KeyValue) => {
+        Some(vapor_forge_patterns::unix::env_writer::EnvWriterAbi::KeyValue) => {
             // SAFETY: call_addr is a validated code address of this convention.
             let write: SetEnvStringFn = unsafe { std::mem::transmute(call_addr) };
             // SAFETY: installation is single-threaded and publishes this slot once.
             unsafe { std::ptr::addr_of_mut!(SET_ENV_STRING_FN).write(Some(write)) };
         }
-        Some(vapor_forge_patterns::env_writer::EnvWriterAbi::KeyValueSeparator) => {
+        Some(vapor_forge_patterns::unix::env_writer::EnvWriterAbi::KeyValueSeparator) => {
             // SAFETY: call_addr is a validated code address of this convention.
             let write: SetEnvStringSepFn = unsafe { std::mem::transmute(call_addr) };
             // SAFETY: installation is single-threaded and publishes this slot once.
@@ -497,8 +497,8 @@ pub(crate) fn resolve_set_env_string(targets: &impl ModuleTargets) {
 }
 
 /// Which convention the resolved writer uses, once it has been resolved.
-pub(crate) fn set_env_string_abi() -> Option<vapor_forge_patterns::env_writer::EnvWriterAbi> {
-    use vapor_forge_patterns::env_writer::EnvWriterAbi;
+pub(crate) fn set_env_string_abi() -> Option<vapor_forge_patterns::unix::env_writer::EnvWriterAbi> {
+    use vapor_forge_patterns::unix::env_writer::EnvWriterAbi;
     // SAFETY: installation is the only writer and publishes the slots before this read.
     unsafe {
         if (*std::ptr::addr_of!(SET_ENV_STRING_FN)).is_some() {

@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::elf::ElfClass;
 use crate::registry::{parse_toml_patterns, PatternArchitecture, EMBEDDED_X86, EMBEDDED_X86_64};
-use crate::validators::{has_live_validator, validate_live_pattern};
+use crate::unix::checks::{has_live_validator, validate_live_pattern};
 
 fn validate(
     module: &str,
@@ -151,7 +151,7 @@ fn missing_semantic_validations(toml: &str, arch: SemanticArch) -> Vec<String> {
 #[test]
 fn x86_patterns_have_semantic_validation() {
     let missing = missing_semantic_validations(
-        include_str!("../../../../../../res/targets/linux-x86.toml"),
+        include_str!("../../../../../../../res/targets/linux-x86.toml"),
         SemanticArch::X86,
     );
     assert!(
@@ -163,7 +163,7 @@ fn x86_patterns_have_semantic_validation() {
 #[test]
 fn x86_64_patterns_have_semantic_validation() {
     let missing = missing_semantic_validations(
-        include_str!("../../../../../../res/targets/linux-x86_64.toml"),
+        include_str!("../../../../../../../res/targets/linux-x86_64.toml"),
         SemanticArch::X86_64,
     );
     assert!(
@@ -248,11 +248,11 @@ fn http_consumer32_accepts_inline_headers_but_requires_the_same_handle() {
         code
     };
     assert_eq!(
-        vapor_forge_patterns::http::decode_request32(&consumers(edx))
+        vapor_forge_patterns::unix::http::decode_request32(&consumers(edx))
             .map(|layout| layout.download_handler),
         Ok(0xa0)
     );
-    assert!(vapor_forge_patterns::http::decode_request32(&consumers(esi)).is_err());
+    assert!(vapor_forge_patterns::unix::http::decode_request32(&consumers(esi)).is_err());
 }
 
 #[test]

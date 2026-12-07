@@ -1,5 +1,5 @@
 //! steamclient64.dll hook batch. Targets come from
-//! [`vapor_forge_patterns::win_targets`], which reads the mapped module's RTTI,
+//! [`vapor_forge_patterns::windows`], which reads the mapped module's RTTI,
 //! IPC interface tables and profiling scope names instead of byte patterns.
 
 use std::ptr::addr_of_mut;
@@ -7,7 +7,7 @@ use std::ptr::addr_of_mut;
 use tracing::{error, info, warn};
 use vapor_forge_patterns::msvc_vtable::PeImage;
 use vapor_forge_patterns::names;
-use vapor_forge_patterns::win_targets::{Analysis, WindowsTargets};
+use vapor_forge_patterns::windows::{Analysis, WindowsTargets};
 
 use super::client_hooks::{ClientHooks, PlatformDetours};
 use super::finalize::{install, ready, whole_or_none};

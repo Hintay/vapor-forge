@@ -59,7 +59,7 @@ pub(crate) fn validate_resolved_pattern(
         error!(hook = name, "pattern resolved outside the module");
         return false;
     };
-    match vapor_forge_patterns::validators::validate_live_pattern(
+    match vapor_forge_patterns::unix::checks::validate_live_pattern(
         module, PLATFORM, name, code.bytes, offset,
     ) {
         Ok(()) => {
@@ -407,8 +407,8 @@ fn locate_module(
     module: &str,
     code: &CodeRegion,
 ) -> Located {
-    use vapor_forge_patterns::itanium_targets;
     use vapor_forge_patterns::recipe::Locate;
+    use vapor_forge_patterns::unix;
 
     let started = std::time::Instant::now();
     if !table
@@ -436,7 +436,7 @@ fn locate_module(
     };
     let check = |name: &str, address: u64| {
         let offset = absolute(address).ok_or("outside the module's code")? - code.base;
-        vapor_forge_patterns::validators::validate_live_pattern(
+        vapor_forge_patterns::unix::checks::validate_live_pattern(
             module, PLATFORM, name, code.bytes, offset,
         )
     };
@@ -448,7 +448,7 @@ fn locate_module(
             .map(|address| (address as u64).wrapping_sub(slide))
             .ok_or_else(|| format!("the patterns of {name} did not resolve"))
     };
-    let targets: Vec<_> = itanium_targets::locate(&image, table, module, &check, &patterns)
+    let targets: Vec<_> = unix::locate(&image, table, module, &check, &patterns)
         .into_iter()
         .map(|(name, result)| {
             let address = result.and_then(|address| {
@@ -457,7 +457,7 @@ fn locate_module(
             (name, address)
         })
         .collect();
-    let receivers = itanium_targets::receivers(&image, table, module)
+    let receivers = unix::receivers(&image, table, module)
         .into_iter()
         .filter_map(|(name, receiver)| Some((name, usize::try_from(receiver).ok()?)))
         .collect();
@@ -506,7 +506,7 @@ pub(crate) fn resolve_pattern_entry(
         vaddr: code.base as u64,
     };
     let accept = |bytes: &[u8], name: &str, offset: usize| {
-        vapor_forge_patterns::validators::validator(module, PLATFORM, name)
+        vapor_forge_patterns::unix::checks::validator(module, PLATFORM, name)
             .is_some_and(|check| check.validate(bytes, offset).is_some())
     };
     match resolve_entry_group_with(&view, &variants, Some(&accept)) {
@@ -605,7 +605,7 @@ fn resolve_matches(
         }
         [offset] => vec![*offset],
         _ => {
-            let check = vapor_forge_patterns::validators::validator(module, PLATFORM, name)?;
+            let check = vapor_forge_patterns::unix::checks::validator(module, PLATFORM, name)?;
             functions
                 .iter()
                 .copied()

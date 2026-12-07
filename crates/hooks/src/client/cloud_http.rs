@@ -58,7 +58,7 @@ type UtlBufferInit = unsafe extern "C" fn(*mut c_void, *const u8, i32, i32) -> *
 /// Record the layout located in steamclient64.dll. The handle's completion
 /// flags share the Linux x86_64 offsets.
 #[cfg(windows)]
-pub(crate) fn set_windows_layout(http: &vapor_forge_patterns::win_targets::CloudHttp, base: usize) {
+pub(crate) fn set_windows_layout(http: &vapor_forge_patterns::windows::CloudHttp, base: usize) {
     info!(?http, "cloud-http: located request layout");
     let _ = HTTP_LAYOUT.set(HttpLayout {
         request_host: http.host,
@@ -82,7 +82,7 @@ static HTTP_LAYOUT: std::sync::OnceLock<HttpLayout> = std::sync::OnceLock::new()
 /// builds, so the consumers that read them report their offsets too.
 #[cfg(target_arch = "aarch64")]
 fn decode_layout(code: &[u8]) -> Result<HttpLayout, &'static str> {
-    let (request, job) = vapor_forge_patterns::http::arm64::decode_request64(code)?;
+    let (request, job) = vapor_forge_patterns::unix::http::arm64::decode_request64(code)?;
     info!(?request, ?job, "cloud-http: decoded request layout");
     Ok(HttpLayout {
         request_host: request.host,
@@ -105,7 +105,7 @@ fn decode_layout(code: &[u8]) -> Result<HttpLayout, &'static str> {
     not(windows)
 ))]
 fn decode_layout(code: &[u8]) -> Result<HttpLayout, &'static str> {
-    let request = vapor_forge_patterns::http::decode_request64(code)?;
+    let request = vapor_forge_patterns::unix::http::decode_request64(code)?;
     info!(?request, "cloud-http: decoded request layout");
     Ok(HttpLayout {
         request_host: request.host,
@@ -124,7 +124,7 @@ fn decode_layout(code: &[u8]) -> Result<HttpLayout, &'static str> {
 
 #[cfg(target_pointer_width = "32")]
 fn decode_layout(code: &[u8]) -> Result<HttpLayout, &'static str> {
-    let request = vapor_forge_patterns::http::decode_request32(code)?;
+    let request = vapor_forge_patterns::unix::http::decode_request32(code)?;
     info!(?request, "cloud-http: decoded request layout");
     Ok(HttpLayout {
         request_host: request.host,

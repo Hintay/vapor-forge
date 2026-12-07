@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use vapor_forge_patterns::elf::{ElfImage, ExecutableSegment};
 use vapor_forge_patterns::image::Image;
-use vapor_forge_patterns::itanium_targets;
 use vapor_forge_patterns::macho::is_macho;
 use vapor_forge_patterns::recipe::{Locate, Table};
 use vapor_forge_patterns::registry::{
@@ -14,7 +13,8 @@ use vapor_forge_patterns::registry::{
 use vapor_forge_patterns::scan::{
     scan_code, CodeView, ModuleScanReport, PatternRef, PatternScanEntry,
 };
-use vapor_forge_patterns::validators::{
+use vapor_forge_patterns::unix;
+use vapor_forge_patterns::unix::checks::{
     self, scan_semantic_coverage,
     x86::report::{
         scan_config_store_uint64_wrapper_abi, scan_cuser_stats_adapters,
@@ -23,7 +23,7 @@ use vapor_forge_patterns::validators::{
     },
     x86::SemanticArch,
 };
-use vapor_forge_patterns::vtable_scan::{self, ElfClass};
+use vapor_forge_patterns::unix::vtable_scan::{self, ElfClass};
 
 fn main() {
     if let Err(error) = run() {
@@ -400,7 +400,7 @@ fn resolve_and_report(
     patterns: &PatternSet,
 ) -> Result<ModuleScanReport, String> {
     let accept = |bytes: &[u8], name: &str, offset: usize| {
-        validators::validator(module, platform, name)
+        checks::validator(module, platform, name)
             .is_some_and(|check| check.validate(bytes, offset).is_some())
     };
     let mut report = scan_code(module, path, code, variants, Some(&accept))?;
@@ -478,7 +478,7 @@ fn locate_recipes(
             .map(|offset| code.vaddr + offset as u64)
             .ok_or_else(|| format!("{name} is unresolved"))
     };
-    itanium_targets::scan_recipes(
+    unix::scan_recipes(
         module,
         data,
         code,
@@ -502,7 +502,7 @@ fn scan_recipe_coverage(
         .iter()
         .filter(|entry| entry.module == module && matches!(entry.locate, Locate::Recipe(_)))
     {
-        if !validators::has_live_validator(module, platform, &entry.name) {
+        if !checks::has_live_validator(module, platform, &entry.name) {
             println!(
                 "  FAIL {:<58} required (no semantic validation registered)",
                 entry.name
@@ -529,7 +529,7 @@ const WIN64: PatternTarget = PatternTarget {
     binary_family: SteamBinaryFamily::Ordinary,
 };
 
-/// Locate every target of a Windows module through `win_targets`, which
+/// Locate every target of a Windows module through `windows`, which
 /// checks each one, and report it. Fails when a target is not located.
 fn scan_pe_module(
     module: &str,
@@ -538,7 +538,7 @@ fn scan_pe_module(
     patterns: &PatternSet,
 ) -> Result<bool, String> {
     use vapor_forge_patterns::msvc_vtable::PeImage;
-    use vapor_forge_patterns::win_targets::Analysis;
+    use vapor_forge_patterns::windows::Analysis;
 
     let image = PeImage::from_file(data).map_err(|error| format!("{}: {error}", path.display()))?;
     let analysis = Analysis::new(&image)?;
@@ -706,11 +706,11 @@ fn scan_arm64_module(
         }
     }
     for &(name, offset) in &resolved {
-        let label = validators::checks(module, platform)
+        let label = checks::checks(module, platform)
             .iter()
             .find(|check| check.name == name)
             .map_or(Cow::Borrowed(name), |check| check.label());
-        match validators::validate_live_pattern(module, platform, name, code.bytes, offset) {
+        match checks::validate_live_pattern(module, platform, name, code.bytes, offset) {
             Ok(()) => println!("  OK   {label}"),
             Err(error) => {
                 failed = true;
@@ -748,9 +748,8 @@ fn scan_arm64_steamclient_layouts(
     resolved_at: &dyn Fn(&str) -> Option<usize>,
     got: vapor_forge_patterns::arm64::GotReader<'_>,
 ) -> bool {
-    use vapor_forge_patterns::{
-        appinfo_cache, depot_key_loader, engine_work_item_site, env_writer, http, work_item_site,
-    };
+    use vapor_forge_patterns::unix::{engine_work_item_site, env_writer, http};
+    use vapor_forge_patterns::{appinfo_cache, depot_key_loader, work_item_site};
     let base = code.vaddr as usize;
     let bytes = code.bytes;
     let mut failed = false;
@@ -861,7 +860,7 @@ fn scan_arm64_steamclient_layouts(
 
 fn scan_engine_work_item_layout(data: &[u8], segment: &ExecutableSegment<'_>) -> bool {
     let label = "CSteamEngine work-item queue and allocator";
-    let result = vapor_forge_patterns::engine_work_item_site::discover(
+    let result = vapor_forge_patterns::unix::engine_work_item_site::discover(
         u32::from(segment.elf_class.bits()),
         segment.vaddr as usize,
         segment.bytes,
@@ -917,7 +916,7 @@ fn scan_appinfo_lookup(data: &[u8], segment: &ExecutableSegment<'_>) -> bool {
             return true;
         }
     };
-    let engine = vapor_forge_patterns::engine_work_item_site::discover(
+    let engine = vapor_forge_patterns::unix::engine_work_item_site::discover(
         u32::from(segment.elf_class.bits()),
         segment.vaddr as usize,
         segment.bytes,

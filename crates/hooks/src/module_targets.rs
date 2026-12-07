@@ -1,13 +1,13 @@
 //! A Steam module's hook targets, looked up by the names its target table
 //! declares. Linux and macOS locate them in the mapped ELF or Mach-O image
 //! through the pattern registry; Windows locates them in the PE image through
-//! `win_targets`. Installers on every platform detour a target the same way.
+//! `windows`. Installers on every platform detour a target the same way.
 
 use vapor_forge_hook_engine::detour::{HookFn, PendingDetour};
 #[cfg(not(windows))]
 use vapor_forge_patterns::registry::PatternRegistry;
 #[cfg(windows)]
-use vapor_forge_patterns::win_targets::LocatedTargets;
+use vapor_forge_patterns::windows::LocatedTargets;
 
 /// A loaded module's executable code.
 pub(crate) struct CodeRegion {
@@ -60,7 +60,7 @@ impl ModuleTargets for RegistryTargets<'_> {
     }
 }
 
-/// Targets of a PE module `win_targets` located, as RVAs from `base`.
+/// Targets of a PE module `windows` located, as RVAs from `base`.
 #[cfg(windows)]
 pub(crate) struct PeTargets<'a> {
     pub(crate) base: usize,

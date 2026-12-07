@@ -95,8 +95,8 @@ unsafe { (resolver.get_current_app_id)(engine) } & 0x00ff_ffff;
 fn resolve_site(
     code: &CodeRegion,
     offset: usize,
-) -> Option<vapor_forge_patterns::current_app::CurrentAppSite> {
-    vapor_forge_patterns::current_app::arm64::resolve(
+) -> Option<vapor_forge_patterns::unix::current_app::CurrentAppSite> {
+    vapor_forge_patterns::unix::current_app::arm64::resolve(
         code.bytes,
         code.base as u64,
         offset,
@@ -109,11 +109,11 @@ fn resolve_site(
 fn resolve_site(
     code: &CodeRegion,
     offset: usize,
-) -> Option<vapor_forge_patterns::current_app::CurrentAppSite> {
+) -> Option<vapor_forge_patterns::unix::current_app::CurrentAppSite> {
     let bitness = if cfg!(target_pointer_width = "64") {
         64
     } else {
         32
     };
-    vapor_forge_patterns::current_app::resolve(code.bytes, code.base as u64, offset, bitness)
+    vapor_forge_patterns::unix::current_app::resolve(code.bytes, code.base as u64, offset, bitness)
 }

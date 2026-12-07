@@ -134,7 +134,7 @@ impl Evidence {
 }
 
 /// Validators registered for one library and platform. Windows has none here:
-/// its targets are checked by [`crate::win_targets`].
+/// its targets are checked by [`crate::windows`].
 pub fn checks(module: &str, platform: PatternArchitecture) -> &'static [SemanticCheck] {
     match platform {
         PatternArchitecture::X86 => x86::checks(module, SemanticArch::X86),

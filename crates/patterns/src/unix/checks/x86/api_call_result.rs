@@ -9,18 +9,6 @@ pub struct SetApiCallResultEvidence {
     pub completion_callback: bool,
 }
 
-impl SetApiCallResultEvidence {
-    pub fn is_complete(self) -> bool {
-        self.api_call_argument
-            && self.api_result_map
-            && self.result_record_stride
-            && self.target_pipe_argument
-            && self.payload_arguments
-            && self.result_callback_argument
-            && self.completion_callback
-    }
-}
-
 pub fn set_api_call_result_evidence(
     code: &[u8],
     offset: usize,
@@ -208,12 +196,10 @@ mod tests {
     #[test]
     fn rejects_unrelated_code() {
         let code = [0x90; 64];
-        assert!(!set_api_call_result_evidence(&code, 0, 4)
-            .unwrap()
-            .is_complete());
-        assert!(!set_api_call_result_evidence(&code, 0, 8)
-            .unwrap()
-            .is_complete());
+        for pointer_size in [4, 8] {
+            let evidence = set_api_call_result_evidence(&code, 0, pointer_size).unwrap();
+            assert!(!evidence.api_result_map && !evidence.completion_callback);
+        }
     }
 
     /// `mov edi, [eax + base + 0x14]; mov edx, [eax + base + 0x28]`: the bucket

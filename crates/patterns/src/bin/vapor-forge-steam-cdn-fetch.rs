@@ -8,12 +8,12 @@ use keyvalues_parser::Obj;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use vapor_forge_patterns::elf::{ElfClass, ElfImage};
-use vapor_forge_patterns::itanium_targets;
 use vapor_forge_patterns::macho::is_macho;
 use vapor_forge_patterns::registry::{parse_toml_patterns, parse_toml_table, PatternArchitecture};
 use vapor_forge_patterns::scan::{
     scan_module, CodeView, ModuleScanReport, PatternRef, PatternScanEntry,
 };
+use vapor_forge_patterns::unix;
 use zip::ZipArchive;
 
 const CDN_BASE: &str = "https://client-update.akamai.steamstatic.com";
@@ -742,7 +742,7 @@ fn scan_library(
     // Several matches of one pattern are settled by the entry's registered
     // body validator, the rule the runtime applies as well.
     let accept = |code: &[u8], name: &str, offset: usize| {
-        vapor_forge_patterns::validators::validate_live_pattern(
+        vapor_forge_patterns::unix::checks::validate_live_pattern(
             module, platform, name, code, offset,
         )
         .is_ok()
@@ -767,8 +767,7 @@ fn scan_library(
             .map(|offset| code.vaddr + offset as u64)
             .ok_or_else(|| format!("the patterns of {name} did not resolve"))
     };
-    let located =
-        itanium_targets::scan_recipes(module, &data, &code, platform, &table, &pattern_address)?;
+    let located = unix::scan_recipes(module, &data, &code, platform, &table, &pattern_address)?;
     report.entries.extend(located);
     report.entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(report)

@@ -7,6 +7,7 @@ use iced_x86::code_asm::*;
 
 use super::{Evidence, SemanticCheck};
 
+mod api_call_result;
 #[cfg(feature = "tools")]
 pub mod report;
 
@@ -1344,7 +1345,7 @@ fn second_operand_is_zero_immediate(instruction: &iced_x86::Instruction) -> bool
 /// vapor handles complete. The result map's offset in the engine differs
 /// between builds and is a wildcard in the pattern.
 fn set_api_call_result32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let shared = vapor_forge_patterns::semantic::set_api_call_result_evidence(code, offset, 4)?;
+    let shared = api_call_result::set_api_call_result_evidence(code, offset, 4)?;
     Some(Evidence::required([
         ("64-bit API call argument", shared.api_call_argument),
         ("API result map", shared.api_result_map),
@@ -1357,7 +1358,7 @@ fn set_api_call_result32_evidence(code: &[u8], offset: usize) -> Option<Evidence
 }
 
 fn set_api_call_result64_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
-    let shared = vapor_forge_patterns::semantic::set_api_call_result_evidence(code, offset, 8)?;
+    let shared = api_call_result::set_api_call_result_evidence(code, offset, 8)?;
     Some(Evidence::required([
         ("API call handle argument", shared.api_call_argument),
         ("API result map", shared.api_result_map),
@@ -2093,11 +2094,11 @@ fn http_request_job_start64_evidence(code: &[u8], offset: usize) -> Option<Evide
 /// Steam's header and body download consumers must name one handler slot;
 /// the hook derives the request tail from it.
 fn has_http_download_consumer32(code: &[u8]) -> bool {
-    vapor_forge_patterns::http::decode_request32(code).is_ok()
+    vapor_forge_patterns::unix::http::decode_request32(code).is_ok()
 }
 
 fn has_http_download_consumer64(code: &[u8]) -> bool {
-    vapor_forge_patterns::http::decode_request64(code).is_ok()
+    vapor_forge_patterns::unix::http::decode_request64(code).is_ok()
 }
 
 fn mark_license_changed32_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
@@ -2625,7 +2626,7 @@ fn build_spawn_env_block64_evidence(code: &[u8], offset: usize) -> Option<Eviden
 
 /// `SetEnvString`: an older three-argument writer and a five-argument writer
 /// that also takes a mode flag and a separator. The calling convention really
-/// changed, so both shapes are kept; `vapor_forge_patterns::env_writer`
+/// changed, so both shapes are kept; `vapor_forge_patterns::unix::env_writer`
 /// tells them apart.
 /// `mov <r32>, [ebp + disp]`, whichever register the build happened to pick.
 fn has_x86_ebp_arg_load(bytes: &[u8], disp: u8) -> bool {

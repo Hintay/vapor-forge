@@ -19,7 +19,7 @@ use vapor_forge_steam_protocol::LicensedPackage;
 use crate::module_targets::{CodeRegion, ModuleTargets};
 use vapor_forge_patterns::appinfo_cache::{AppInfoLookup, TreeLayout};
 #[cfg(not(windows))]
-use vapor_forge_patterns::engine_work_item_site::EngineWorkItemSite;
+use vapor_forge_patterns::unix::engine_work_item_site::EngineWorkItemSite;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -701,14 +701,17 @@ fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
 #[cfg(not(windows))]
 fn resolve_engine_work_item_site(code: &CodeRegion) {
     #[cfg(target_arch = "aarch64")]
-    let discovered = vapor_forge_patterns::engine_work_item_site::arm64::discover(
+    let discovered = vapor_forge_patterns::unix::engine_work_item_site::arm64::discover(
         code.base,
         code.bytes,
         &crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
     );
     #[cfg(not(target_arch = "aarch64"))]
-    let discovered =
-        vapor_forge_patterns::engine_work_item_site::discover(usize::BITS, code.base, code.bytes);
+    let discovered = vapor_forge_patterns::unix::engine_work_item_site::discover(
+        usize::BITS,
+        code.base,
+        code.bytes,
+    );
     let discovered = match discovered {
         Ok(discovered) => discovered,
         Err(error) => {

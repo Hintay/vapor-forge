@@ -6,7 +6,7 @@ use std::path::Path;
 
 use super::*;
 use crate::elf::{ElfClass, ElfImage};
-use crate::vtable_scan;
+use crate::unix::vtable_scan;
 
 #[cfg(test)]
 mod tests;
@@ -433,7 +433,7 @@ fn scan_current_app_resolver(
         .and_then(|func_va| func_va.checked_sub(text_vaddr))
         .and_then(|offset| usize::try_from(offset).ok())
         .and_then(|offset| {
-            vapor_forge_patterns::current_app::resolve(code, text_vaddr, offset, bitness)
+            vapor_forge_patterns::unix::current_app::resolve(code, text_vaddr, offset, bitness)
         });
     match site {
         Some(site) => {
@@ -746,11 +746,13 @@ fn scan_env_writer_abi(
     let Some(&offset) = resolved.get("SetEnvString") else {
         return false;
     };
-    match vapor_forge_patterns::env_writer::decode_abi(bitness, code, offset) {
+    match vapor_forge_patterns::unix::env_writer::decode_abi(bitness, code, offset) {
         Some(abi) => {
             let form = match abi {
-                vapor_forge_patterns::env_writer::EnvWriterAbi::KeyValue => "(envMap, key, value)",
-                vapor_forge_patterns::env_writer::EnvWriterAbi::KeyValueSeparator => {
+                vapor_forge_patterns::unix::env_writer::EnvWriterAbi::KeyValue => {
+                    "(envMap, key, value)"
+                }
+                vapor_forge_patterns::unix::env_writer::EnvWriterAbi::KeyValueSeparator => {
                     "(envMap, key, value, flag, separator)"
                 }
             };

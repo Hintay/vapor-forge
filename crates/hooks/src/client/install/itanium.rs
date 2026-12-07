@@ -8,11 +8,11 @@ use tracing::{error, info, warn};
 use vapor_forge_hook_engine::detour::PendingDetour;
 #[cfg(not(target_os = "macos"))]
 use vapor_forge_memory::{find_proc_self_maps_targets, ProcMapsEntry};
-use vapor_forge_patterns::env_writer::EnvWriterAbi;
 use vapor_forge_patterns::names;
 use vapor_forge_patterns::registry::{
     PatternArchitecture, PatternRegistry, PatternTarget, SteamBinaryFamily,
 };
+use vapor_forge_patterns::unix::env_writer::EnvWriterAbi;
 
 use super::client_hooks::{ClientHooks, PlatformDetours};
 use super::finalize::{install, ready, whole_or_none};
@@ -60,7 +60,7 @@ fn validate_live_hotfix(
         let offset = address
             .checked_sub(code.base)
             .ok_or_else(|| format!("hotfix target {name:?} resolved outside the module"))?;
-        vapor_forge_patterns::validators::validate_live_pattern(
+        vapor_forge_patterns::unix::checks::validate_live_pattern(
             module,
             crate::pattern_resolver::PLATFORM,
             name,

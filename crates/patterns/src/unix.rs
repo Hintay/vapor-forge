@@ -7,6 +7,14 @@
 //! filter its candidates by that validator (`predicate = "validated"`), as
 //! several matches of a pattern are settled.
 
+pub mod checks;
+pub mod current_app;
+pub mod cuser_adapter;
+pub mod engine_work_item_site;
+pub mod env_writer;
+pub mod http;
+pub mod vtable_scan;
+
 use std::cell::RefCell;
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
@@ -337,7 +345,7 @@ pub fn scan_recipes(
     };
     let check = |name: &str, address: u64| {
         let offset = offset(address).ok_or("outside the scanned code")?;
-        crate::validators::validate_live_pattern(module, platform, name, code.bytes, offset)
+        crate::unix::checks::validate_live_pattern(module, platform, name, code.bytes, offset)
     };
     let located = locate(&image, table, module, &check, patterns);
     let copies = check_copies(&image, table, module, &check, &located);
