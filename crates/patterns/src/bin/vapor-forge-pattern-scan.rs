@@ -15,13 +15,13 @@ use vapor_forge_patterns::scan::{
 };
 use vapor_forge_patterns::unix;
 use vapor_forge_patterns::unix::checks::{
-    self, scan_semantic_coverage,
+    self, scan_coverage,
     x86::report::{
         scan_config_store_uint64_wrapper_abi, scan_cuser_stats_adapters,
         scan_steamclient32_layouts, scan_steamclient64_layouts, scan_steamui32_layouts,
         scan_steamui64_layouts, scan_user_stats_wrapper_abi,
     },
-    x86::SemanticArch,
+    x86::Isa,
 };
 use vapor_forge_patterns::unix::vtable_scan::{self, ElfClass};
 
@@ -348,9 +348,9 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
     );
 
     let code = CodeView::from_file(&data)?;
-    let (platform, semantic_arch) = match segment.elf_class {
-        ElfClass::Elf64 => (PatternArchitecture::X86_64, SemanticArch::X86_64),
-        ElfClass::Elf32 => (PatternArchitecture::X86, SemanticArch::X86),
+    let (platform, isa) = match segment.elf_class {
+        ElfClass::Elf64 => (PatternArchitecture::X86_64, Isa::X86_64),
+        ElfClass::Elf32 => (PatternArchitecture::X86, Isa::X86),
     };
     let report = resolve_and_report(module, path, &data, &code, platform, &variants, patterns)?;
     let mut failed = report.failure_count() > 0;
@@ -359,27 +359,23 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
     if module == "steamclient" {
         failed |= scan_engine_work_item_layout(&data, &segment);
         failed |= scan_public_wrapper_collisions(path, segment.vaddr, &resolved);
-        if semantic_arch == SemanticArch::X86_64 {
+        if isa == Isa::X86_64 {
             failed |= scan_appinfo_lookup(&data, &segment);
         }
-        failed |= match semantic_arch {
-            SemanticArch::X86_64 => {
-                scan_steamclient64_layouts(segment.bytes, segment.vaddr, &resolved)
-            }
-            SemanticArch::X86 => {
-                scan_steamclient32_layouts(segment.bytes, segment.vaddr, &resolved)
-            }
+        failed |= match isa {
+            Isa::X86_64 => scan_steamclient64_layouts(segment.bytes, segment.vaddr, &resolved),
+            Isa::X86 => scan_steamclient32_layouts(segment.bytes, segment.vaddr, &resolved),
         };
         failed |= scan_config_store_uint64_wrapper_abi(path);
         failed |= scan_user_stats_wrapper_abi(path, &data);
-        failed |= scan_cuser_stats_adapters(path, segment.bytes, segment.vaddr, semantic_arch);
+        failed |= scan_cuser_stats_adapters(path, segment.bytes, segment.vaddr, isa);
     } else if module == "steamui" {
-        failed |= match semantic_arch {
-            SemanticArch::X86_64 => scan_steamui64_layouts(segment.bytes, segment.vaddr, &resolved),
-            SemanticArch::X86 => scan_steamui32_layouts(segment.bytes, segment.vaddr, &resolved),
+        failed |= match isa {
+            Isa::X86_64 => scan_steamui64_layouts(segment.bytes, segment.vaddr, &resolved),
+            Isa::X86 => scan_steamui32_layouts(segment.bytes, segment.vaddr, &resolved),
         };
     }
-    failed |= scan_semantic_coverage(module, platform, &variants);
+    failed |= scan_coverage(module, platform, &variants);
     failed |= scan_recipe_coverage(module, platform, patterns);
     println!();
 
@@ -388,7 +384,7 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
 
 /// Resolve every pattern group and every recipe of `module` against the
 /// image and print one line per target, by name. Several matches of one
-/// pattern are settled by the entry's registered body validator, the rule
+/// pattern are settled by the entry's registered body check, the rule
 /// the runtime and the CDN gate share; a recipe's address must pass it.
 fn resolve_and_report(
     module: &str,
@@ -400,8 +396,8 @@ fn resolve_and_report(
     patterns: &PatternSet,
 ) -> Result<ModuleScanReport, String> {
     let accept = |bytes: &[u8], name: &str, offset: usize| {
-        checks::validator(module, platform, name)
-            .is_some_and(|check| check.validate(bytes, offset).is_some())
+        checks::find(module, platform, name)
+            .is_some_and(|check| check.accept(bytes, offset).is_some())
     };
     let mut report = scan_code(module, path, code, variants, Some(&accept))?;
     let located = locate_recipes(module, data, code, platform, patterns, &report)?;
@@ -457,7 +453,7 @@ fn resolve_and_report(
 }
 
 /// The targets the table's recipes locate in `module`, each checked by its
-/// semantic validator, as report entries. A recipe reading a pattern-located
+/// check, as report entries. A recipe reading a pattern-located
 /// target reads the address `scanned` resolved it to.
 fn locate_recipes(
     module: &str,
@@ -488,7 +484,7 @@ fn locate_recipes(
     )
 }
 
-/// Report every recipe target of `module` that has no live validator.
+/// Report every recipe target of `module` that has no check.
 /// Returns true when any is missing.
 fn scan_recipe_coverage(
     module: &str,
@@ -502,11 +498,8 @@ fn scan_recipe_coverage(
         .iter()
         .filter(|entry| entry.module == module && matches!(entry.locate, Locate::Recipe(_)))
     {
-        if !checks::has_live_validator(module, platform, &entry.name) {
-            println!(
-                "  FAIL {:<58} required (no semantic validation registered)",
-                entry.name
-            );
+        if !checks::has_check(module, platform, &entry.name) {
+            println!("  FAIL {:<58} required (no check registered)", entry.name);
             failed = true;
         }
     }
@@ -523,7 +516,7 @@ fn resolved_targets(report: &ModuleScanReport) -> impl Iterator<Item = (&str, us
 
 /// Resolve every pattern against an arm64 library (the arm64 slice of a
 /// Mach-O file, or an AArch64 ELF) and check each resolved body with its
-/// arm64 validator.
+/// arm64 check.
 const WIN64: PatternTarget = PatternTarget {
     architecture: PatternArchitecture::Win64,
     binary_family: SteamBinaryFamily::Ordinary,
@@ -706,11 +699,11 @@ fn scan_arm64_module(
         }
     }
     for &(name, offset) in &resolved {
-        let label = checks::checks(module, platform)
+        let label = checks::table(module, platform)
             .iter()
             .find(|check| check.name == name)
             .map_or(Cow::Borrowed(name), |check| check.label());
-        match checks::validate_live_pattern(module, platform, name, code.bytes, offset) {
+        match checks::check(module, platform, name, code.bytes, offset) {
             Ok(()) => println!("  OK   {label}"),
             Err(error) => {
                 failed = true;
@@ -734,7 +727,7 @@ fn scan_arm64_module(
     if module == "steamclient" {
         failed |= scan_arm64_steamclient_layouts(&code, &resolved_at, &got);
     }
-    failed |= scan_semantic_coverage(module, platform, &variants);
+    failed |= scan_coverage(module, platform, &variants);
     failed |= scan_recipe_coverage(module, platform, patterns);
     println!();
     Ok(failed)

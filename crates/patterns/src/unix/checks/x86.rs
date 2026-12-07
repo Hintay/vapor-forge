@@ -1,379 +1,379 @@
-//! Body validators for x86 and x86_64 Linux builds.
+//! Body checks for x86 and x86_64 Linux builds.
 //!
-//! Each validator re-encodes the instructions it expects with iced and looks
+//! Each check re-encodes the instructions it expects with iced and looks
 //! for their bytes in the function body.
 
 use iced_x86::code_asm::*;
 
-use super::{Evidence, SemanticCheck};
+use super::{BodyCheck, Evidence};
 
 mod api_call_result;
 #[cfg(feature = "tools")]
 pub mod report;
 
-/// Instruction set a validator table is written for.
+/// Instruction set a check table is written for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SemanticArch {
+pub enum Isa {
     X86,
     X86_64,
 }
 
-const STEAMCLIENT32_SEMANTIC_CHECKS: &[SemanticCheck] = with_ipc_checks_x86!(32;
-    SemanticCheck::new(
+const STEAMCLIENT32_CHECKS: &[BodyCheck] = with_ipc_checks_x86!(32;
+    BodyCheck::new(
         "CSteamEngine::SetAPICallResult",
         set_api_call_result32_evidence,
         "stack args + result map stride=0x30 + 703 gate",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CSteamEngine::RegisterInternalCallback",
         register_internal_callback32_evidence,
         "one-argument wrapper + callback fields + global manager assignment",
     )
     .labelled("CSteamEngine::RegisterInternalCallback wrapper"),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUserInterface::Init",
         user_interface_init32_evidence,
         "user/pipe arguments + interface construction + owner stores",
     )
     .labelled("CUserInterface::Init owner setup"),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUserInterface::~CUserInterface",
         user_interface_destructor32_evidence,
         "owner refcount gate + interface release + member clearing",
     )
     .labelled("CUserInterface destructor owner cleanup"),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUser::CheckAppOwnership",
         check_app_ownership32_evidence,
         "ownership result + license state",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUser::GetSubscribedApps",
         get_subscribed_apps32_evidence,
         "args=appid-list flags",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "LoadDepotDecryptionKey",
         load_depot_key32_evidence,
         "depot key loader",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "BuildDepotDependency",
         build_depot_dependency32_evidence,
         "args=depot dependency",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CShaderCacheManager::GetShaderCacheDepot",
         get_shader_cache_depot32_evidence,
         "local app-info shader depot accessor",
     )
     .labelled("CShaderCacheManager::GetShaderCacheDepot accessor"),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CFamilySharing::GetLockingAccount",
         |code, offset| get_locking_account_evidence(32, code, offset),
         "family library lock lookup",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CWebSocketConnection::BBuildAndAsyncSendFrame",
         websocket_send_frame32_evidence,
         "websocket frame builder",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CCMConnection::RecvPkt",
         ccm_recv_pkt32_evidence,
         "packet wrapper + downstream dispatch",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CNetPacket::Alloc",
         |code, offset| cnet_packet_alloc_evidence(32, code, offset),
         "allocator call + constructed packet",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CNetPacket::Init",
         |code, offset| cnet_packet_init_evidence(32, code, offset),
         "argument stores into packet fields",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CNetPacket::Release",
         |code, offset| cnet_packet_release_evidence(32, code, offset),
         "refcount decrement",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CWorkThreadPool::AddWorkItem",
         work_thread_pool_add_work_item32_evidence,
         "pool state + item enqueue",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CWebSocketConnection::PostDelayedCloseWorkItem",
         websocket_delayed_close32_evidence,
         "CNet pool global + work item allocation",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CHTTPRequestJob::Start",
         http_request_job_start32_evidence,
         "start boundary + download consumer layout",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUser::MarkLicenseAsChanged",
         mark_license_changed32_evidence,
         "license change map update",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUser::RemoveSiteLicenses",
         remove_site_licenses32_evidence,
         "site-license removal",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUtlMemory::Grow",
         cutl_memory_grow32_evidence,
         "cutlmemory<u32> grow",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CConfigStore::WriteVdfFile",
         write_vdf_file32_evidence,
         "vdf write path",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUser::SpawnProcess",
         spawn_process32_evidence,
         "spawn process args",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUser::BuildSpawnEnvBlock",
         build_spawn_env_block32_evidence,
         "spawn env builder",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "SetEnvString",
         set_env_string32_evidence,
         "env map insertion",
     ),
 );
 
-const STEAMCLIENT64_SEMANTIC_CHECKS: &[SemanticCheck] = with_ipc_checks_x86!(64;
-    SemanticCheck::new(
+const STEAMCLIENT64_CHECKS: &[BodyCheck] = with_ipc_checks_x86!(64;
+    BodyCheck::new(
         "CSteamEngine::SetAPICallResult",
         set_api_call_result64_evidence,
         "SysV args + result map stride=0x38 + 703 gate",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CSteamEngine::RegisterInternalCallback",
         register_internal_callback64_evidence,
         "one-argument wrapper + callback fields + global manager assignment",
     )
     .labelled("CSteamEngine::RegisterInternalCallback wrapper"),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUserInterface::Init",
         user_interface_init64_evidence,
         "SysV user/pipe arguments + interface construction + owner stores",
     )
     .labelled("CUserInterface::Init owner setup"),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUserInterface::~CUserInterface",
         user_interface_destructor64_evidence,
         "owner refcount gate + interface release + member clearing",
     )
     .labelled("CUserInterface destructor owner cleanup"),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUser::CheckAppOwnership",
         check_app_ownership64_evidence,
         "ownership result + license state",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUser::GetSubscribedApps",
         get_subscribed_apps64_evidence,
         "args=appid-list flags",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "LoadDepotDecryptionKey",
         load_depot_key64_evidence,
         "depot key loader",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "BuildDepotDependency",
         build_depot_dependency64_evidence,
         "args=depot dependency",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CShaderCacheManager::GetShaderCacheDepot",
         get_shader_cache_depot64_evidence,
         "local app-info shader depot accessor",
     )
     .labelled("CShaderCacheManager::GetShaderCacheDepot accessor"),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CFamilySharing::GetLockingAccount",
         |code, offset| get_locking_account_evidence(64, code, offset),
         "family library lock lookup",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CWebSocketConnection::BBuildAndAsyncSendFrame",
         websocket_send_frame64_evidence,
         "websocket frame builder",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CCMConnection::RecvPkt",
         ccm_recv_pkt64_evidence,
         "packet wrapper + downstream dispatch",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CNetPacket::Alloc",
         |code, offset| cnet_packet_alloc_evidence(64, code, offset),
         "allocator call + constructed packet",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CNetPacket::Init",
         |code, offset| cnet_packet_init_evidence(64, code, offset),
         "argument stores into packet fields",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CNetPacket::Release",
         |code, offset| cnet_packet_release_evidence(64, code, offset),
         "refcount decrement",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CWorkThreadPool::AddWorkItem",
         work_thread_pool_add_work_item64_evidence,
         "pool state + item enqueue",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CWebSocketConnection::PostDelayedCloseWorkItem",
         websocket_delayed_close64_evidence,
         "CNet pool global + work item allocation",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CHTTPRequestJob::Start",
         http_request_job_start64_evidence,
         "start boundary + download consumer layout",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUser::MarkLicenseAsChanged",
         mark_license_changed64_evidence,
         "license change map update",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUser::RemoveSiteLicenses",
         remove_site_licenses64_evidence,
         "site-license removal",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUtlMemory::Grow",
         cutl_memory_grow64_evidence,
         "cutlmemory grow",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CConfigStore::WriteVdfFile",
         write_vdf_file64_evidence,
         "vdf write path",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUser::SpawnProcess",
         spawn_process64_evidence,
         "spawn process args",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUser::BuildSpawnEnvBlock",
         build_spawn_env_block64_evidence,
         "spawn env builder",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "SetEnvString",
         set_env_string64_evidence,
         "env map insertion",
     ),
 );
 
-const STEAMUI32_SEMANTIC_CHECKS: &[SemanticCheck] = &[
-    SemanticCheck::new(
+const STEAMUI32_CHECKS: &[BodyCheck] = &[
+    BodyCheck::new(
         "CSteamUIAppController::RunFrame",
         steamui_run_frame32_evidence,
         "ui frame tick",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CSteamUIAppController::FillInAppOverview",
         fill_in_app_overview32_evidence,
         "steam app layout fill",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CSteamApp::IsVisibleInGamesList",
         is_visible_in_games_list32_evidence,
         "Steam library visibility predicate",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CSteamUIAppController::BuildCompleteAppOverviewChange",
         build_complete_app_overview_change32_evidence,
         "overview change layout",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CSteamUIAppController::GetAppByID",
         get_app_by_id32_evidence,
         "app lookup",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUpdateManager::MarkAppChange",
         mark_app_change32_evidence,
         "library change mark",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "google::protobuf::RepeatedField<uint32>::Add",
         repeated_field_add32_evidence,
         "repeated-field add abi",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "google::protobuf::RepeatedField<uint32>::Reserve",
         repeated_field_reserve32_evidence,
         "repeated-field reserve",
     ),
 ];
 
-const STEAMUI64_SEMANTIC_CHECKS: &[SemanticCheck] = &[
-    SemanticCheck::new(
+const STEAMUI64_CHECKS: &[BodyCheck] = &[
+    BodyCheck::new(
         "CSteamUIAppController::RunFrame",
         steamui_run_frame64_evidence,
         "ui frame tick",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CSteamUIAppController::FillInAppOverview",
         fill_in_app_overview64_evidence,
         "steam app layout fill",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CSteamApp::IsVisibleInGamesList",
         is_visible_in_games_list64_evidence,
         "Steam library visibility predicate",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CSteamUIAppController::BuildCompleteAppOverviewChange",
         build_complete_app_overview_change64_evidence,
         "overview change layout",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CSteamUIAppController::GetAppByID",
         get_app_by_id64_evidence,
         "app lookup",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "CUpdateManager::MarkAppChange",
         mark_app_change64_evidence,
         "library change mark",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "google::protobuf::RepeatedField<uint32>::Add",
         repeated_field_add64_evidence,
         "repeated-field add abi",
     ),
-    SemanticCheck::new(
+    BodyCheck::new(
         "google::protobuf::RepeatedField<uint32>::Reserve",
         repeated_field_reserve64_evidence,
         "repeated-field reserve",
     ),
 ];
 
-pub(super) fn checks(module: &str, arch: SemanticArch) -> &'static [SemanticCheck] {
+pub(super) fn table(module: &str, arch: Isa) -> &'static [BodyCheck] {
     match (module, arch) {
-        ("steamclient", SemanticArch::X86) => STEAMCLIENT32_SEMANTIC_CHECKS,
-        ("steamclient", SemanticArch::X86_64) => STEAMCLIENT64_SEMANTIC_CHECKS,
-        ("steamui", SemanticArch::X86) => STEAMUI32_SEMANTIC_CHECKS,
-        ("steamui", SemanticArch::X86_64) => STEAMUI64_SEMANTIC_CHECKS,
+        ("steamclient", Isa::X86) => STEAMCLIENT32_CHECKS,
+        ("steamclient", Isa::X86_64) => STEAMCLIENT64_CHECKS,
+        ("steamui", Isa::X86) => STEAMUI32_CHECKS,
+        ("steamui", Isa::X86_64) => STEAMUI64_CHECKS,
         _ => &[],
     }
 }
@@ -3368,28 +3368,28 @@ fn find_x64_pointer_return_off(bytes: &[u8]) -> Option<usize> {
         })
 }
 
-pub(super) fn validate_live(
+pub(super) fn check(
     module: &str,
-    arch: SemanticArch,
+    arch: Isa,
     name: &str,
     code: &[u8],
     offset: usize,
 ) -> Result<(), String> {
     if module == "steamclient" && name == "CPackageInfo::GetPackageInfo" {
         let valid = match arch {
-            SemanticArch::X86 => discover_package_info32_layout(code, offset).is_some(),
-            SemanticArch::X86_64 => discover_package_info64_layout(code, offset).is_some(),
+            Isa::X86 => discover_package_info32_layout(code, offset).is_some(),
+            Isa::X86_64 => discover_package_info64_layout(code, offset).is_some(),
         };
         return valid
             .then_some(())
             .ok_or_else(|| "package-info accessor semantics are incomplete".to_owned());
     }
-    super::validate_registered(checks(module, arch), name, code, offset)
+    super::check_registered(table(module, arch), name, code, offset)
 }
 
-pub(super) fn has_live(module: &str, arch: SemanticArch, name: &str) -> bool {
+pub(super) fn has_check(module: &str, arch: Isa, name: &str) -> bool {
     if module == "steamclient" && name == "CPackageInfo::GetPackageInfo" {
         return true;
     }
-    checks(module, arch).iter().any(|check| check.name == name)
+    table(module, arch).iter().any(|check| check.name == name)
 }

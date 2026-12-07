@@ -1,4 +1,4 @@
-//! Pattern-scan reports built from the x86 validators: per-entry evidence,
+//! Pattern-scan reports built from the x86 checks: per-entry evidence,
 //! layouts the runtime reads, and adapter ABIs checked through vtables.
 
 use std::collections::HashMap;
@@ -11,18 +11,18 @@ use crate::unix::vtable_scan;
 #[cfg(test)]
 mod tests;
 
-fn scan_semantic_checks(
+fn scan_checks(
     code: &[u8],
     vaddr: u64,
     resolved: &HashMap<&str, usize>,
-    checks: &[SemanticCheck],
+    checks: &[BodyCheck],
 ) -> bool {
     let mut failed = false;
     for check in checks {
         let Some(&offset) = resolved.get(check.name) else {
             continue;
         };
-        match check.verify(code, offset) {
+        match check.check(code, offset) {
             Ok(detail) => println!("  OK   {:<58} {}", check.label(), detail),
             Err(detail) => {
                 println!(
@@ -233,12 +233,7 @@ fn wrapper_dereferences_game_id(bytes: &[u8], class: ElfClass) -> bool {
     false
 }
 
-pub fn scan_cuser_stats_adapters(
-    path: &Path,
-    code: &[u8],
-    text_vaddr: u64,
-    arch: SemanticArch,
-) -> bool {
+pub fn scan_cuser_stats_adapters(path: &Path, code: &[u8], text_vaddr: u64, arch: Isa) -> bool {
     let wanted = vec!["IClientUserStats".to_owned()];
     let report = match vtable_scan::scan_file(path, Some(&wanted)) {
         Ok(report) => report,
@@ -313,7 +308,7 @@ pub fn scan_cuser_stats_adapters(
     type EvidenceFn = fn(&[u8], usize) -> Option<Evidence>;
 
     let specs: [(&str, usize, EvidenceFn); 6] = match arch {
-        SemanticArch::X86 => [
+        Isa::X86 => [
             ("SetStat(int32)", set_stat_slots[0], |code, offset| {
                 set_stat_adapter32_evidence(code, offset, 0xe4)
             }),
@@ -339,7 +334,7 @@ pub fn scan_cuser_stats_adapters(
                 achievement_progress_adapter32_evidence,
             ),
         ],
-        SemanticArch::X86_64 => [
+        Isa::X86_64 => [
             (
                 "SetStat(int32)",
                 set_stat_slots[0],
@@ -404,7 +399,7 @@ pub fn scan_cuser_stats_adapters(
                 &format!("CUserStats::{name} adapter"),
                 func_va,
                 evidence.as_ref(),
-                "semantic validation failed",
+                "check failed",
             );
             failed = true;
         }
@@ -420,12 +415,12 @@ fn scan_current_app_resolver(
     text_vaddr: u64,
     service: &crate::image::Vtable,
     progress_slot: usize,
-    arch: SemanticArch,
+    arch: Isa,
 ) -> bool {
     let name = "CUserStats current IPC AppID resolver";
     let bitness = match arch {
-        SemanticArch::X86 => 32,
-        SemanticArch::X86_64 => 64,
+        Isa::X86 => 32,
+        Isa::X86_64 => 64,
     };
     let site = service
         .slots
@@ -465,7 +460,7 @@ fn print_missing_user_stats_slot(name: &str) -> bool {
 
 pub fn scan_steamui64_layouts(code: &[u8], vaddr: u64, resolved: &HashMap<&str, usize>) -> bool {
     let mut failed = false;
-    failed |= scan_semantic_checks(code, vaddr, resolved, STEAMUI64_SEMANTIC_CHECKS);
+    failed |= scan_checks(code, vaddr, resolved, STEAMUI64_CHECKS);
 
     if let Some(&add_offset) = resolved.get("google::protobuf::RepeatedField<uint32>::Add") {
         if is_x64_reflection_repeated_field_setter(code, add_offset) {
@@ -526,7 +521,7 @@ pub fn scan_steamui64_layouts(code: &[u8], vaddr: u64, resolved: &HashMap<&str, 
 
 pub fn scan_steamui32_layouts(code: &[u8], vaddr: u64, resolved: &HashMap<&str, usize>) -> bool {
     let mut failed = false;
-    failed |= scan_semantic_checks(code, vaddr, resolved, STEAMUI32_SEMANTIC_CHECKS);
+    failed |= scan_checks(code, vaddr, resolved, STEAMUI32_CHECKS);
 
     if let Some(&fill_offset) = resolved.get("CSteamUIAppController::FillInAppOverview") {
         match discover_steam_app32_layout(code, fill_offset) {
@@ -596,7 +591,7 @@ pub fn scan_steamclient64_layouts(
     resolved: &HashMap<&str, usize>,
 ) -> bool {
     let mut failed = false;
-    failed |= scan_semantic_checks(code, vaddr, resolved, STEAMCLIENT64_SEMANTIC_CHECKS);
+    failed |= scan_checks(code, vaddr, resolved, STEAMCLIENT64_CHECKS);
     failed |= scan_cnet_packet_layout(code, vaddr, resolved, 64);
     failed |= scan_work_item_site(code, vaddr, resolved, 64);
     failed |= scan_env_writer_abi(code, vaddr, resolved, 64);
@@ -643,7 +638,7 @@ pub fn scan_steamclient32_layouts(
     resolved: &HashMap<&str, usize>,
 ) -> bool {
     let mut failed = false;
-    failed |= scan_semantic_checks(code, vaddr, resolved, STEAMCLIENT32_SEMANTIC_CHECKS);
+    failed |= scan_checks(code, vaddr, resolved, STEAMCLIENT32_CHECKS);
     failed |= scan_cnet_packet_layout(code, vaddr, resolved, 32);
     failed |= scan_work_item_site(code, vaddr, resolved, 32);
     failed |= scan_env_writer_abi(code, vaddr, resolved, 32);

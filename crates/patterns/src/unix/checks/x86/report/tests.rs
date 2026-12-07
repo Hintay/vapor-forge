@@ -3,24 +3,24 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::elf::ElfClass;
 use crate::registry::{parse_toml_patterns, PatternArchitecture, EMBEDDED_X86, EMBEDDED_X86_64};
-use crate::unix::checks::{has_live_validator, validate_live_pattern};
+use crate::unix::checks;
 
 fn validate(
     module: &str,
-    arch: SemanticArch,
+    arch: Isa,
     name: &str,
     code: &[u8],
     offset: usize,
 ) -> Option<&'static str> {
-    checks(module, arch)
+    table(module, arch)
         .iter()
         .find(|check| check.name == name)
-        .expect("validator is registered")
-        .validate(code, offset)
+        .expect("check is registered")
+        .accept(code, offset)
 }
 
 #[test]
-fn spawn_environment_validator_checks_frameless_output_arguments() {
+fn spawn_environment_check_covers_frameless_output_arguments() {
     for output_offset in [0x3230, 0x3228] {
         let mut code = [0xcc; 0x240];
         place_asm64(&mut code, 0, |a| {
@@ -37,7 +37,7 @@ fn spawn_environment_validator_checks_frameless_output_arguments() {
         assert_eq!(
             validate(
                 "steamclient",
-                SemanticArch::X86_64,
+                Isa::X86_64,
                 "CUser::BuildSpawnEnvBlock",
                 &code,
                 0
@@ -134,7 +134,7 @@ fn place_http_download_consumer64(code: &mut [u8], offset: usize) {
     });
 }
 
-fn missing_semantic_validations(toml: &str, arch: SemanticArch) -> Vec<String> {
+fn missing_semantic_validations(toml: &str, arch: Isa) -> Vec<String> {
     let mut entries = BTreeSet::new();
     for (name, entry) in parse_toml_patterns(toml).expect("patterns should parse") {
         entries.insert((entry.module, name));
@@ -143,7 +143,7 @@ fn missing_semantic_validations(toml: &str, arch: SemanticArch) -> Vec<String> {
     entries
         .into_iter()
         .filter_map(|(module, name)| {
-            (!has_live(&module, arch, &name)).then(|| format!("{module}::{name}"))
+            (!has_check(&module, arch, &name)).then(|| format!("{module}::{name}"))
         })
         .collect()
 }
@@ -152,24 +152,18 @@ fn missing_semantic_validations(toml: &str, arch: SemanticArch) -> Vec<String> {
 fn x86_patterns_have_semantic_validation() {
     let missing = missing_semantic_validations(
         include_str!("../../../../../../../res/targets/linux-x86.toml"),
-        SemanticArch::X86,
+        Isa::X86,
     );
-    assert!(
-        missing.is_empty(),
-        "missing semantic validation: {missing:?}"
-    );
+    assert!(missing.is_empty(), "missing check: {missing:?}");
 }
 
 #[test]
 fn x86_64_patterns_have_semantic_validation() {
     let missing = missing_semantic_validations(
         include_str!("../../../../../../../res/targets/linux-x86_64.toml"),
-        SemanticArch::X86_64,
+        Isa::X86_64,
     );
-    assert!(
-        missing.is_empty(),
-        "missing semantic validation: {missing:?}"
-    );
+    assert!(missing.is_empty(), "missing check: {missing:?}");
 }
 
 #[test]
@@ -344,7 +338,7 @@ fn packet_allocator32_accepts_both_allocator_lookup_forms() {
     for (from_global, size) in [(false, 0x20), (true, 0x3c)] {
         let mut code = vec![0x90; 0x20];
         code.extend(packet_allocator32(from_global, size));
-        validate_live_pattern(
+        checks::check(
             "steamclient",
             PatternArchitecture::X86,
             "CNetPacket::Alloc",
@@ -465,7 +459,7 @@ fn validates_mark_license_changed64_added_state_shape() {
     assert_eq!(
         validate(
             "steamclient",
-            SemanticArch::X86_64,
+            Isa::X86_64,
             "CUser::MarkLicenseAsChanged",
             &code,
             start
@@ -489,7 +483,7 @@ fn rejects_cd_key_body_as_mark_license_changed64() {
 
     assert!(validate(
         "steamclient",
-        SemanticArch::X86_64,
+        Isa::X86_64,
         "CUser::MarkLicenseAsChanged",
         &code,
         start
@@ -582,7 +576,7 @@ fn validates_check_app_ownership32_ubuntu12_shape() {
     assert_eq!(
         validate(
             "steamclient",
-            SemanticArch::X86,
+            Isa::X86,
             "CUser::CheckAppOwnership",
             &code,
             start
@@ -625,7 +619,7 @@ fn validates_check_app_ownership32_steamrt_shape() {
     assert_eq!(
         validate(
             "steamclient",
-            SemanticArch::X86,
+            Isa::X86,
             "CUser::CheckAppOwnership",
             &code,
             start
@@ -674,7 +668,7 @@ fn validates_check_app_ownership64_shape() {
     assert_eq!(
         validate(
             "steamclient",
-            SemanticArch::X86_64,
+            Isa::X86_64,
             "CUser::CheckAppOwnership",
             &code,
             start
@@ -780,7 +774,7 @@ fn overview_change64_accepts_swapped_registers_but_not_unrelated_flags() {
     place_asm64(&mut code, 0x40, |a| a.or(dword_ptr(rbp + 0x10), 1));
     assert!(validate(
         "steamui",
-        SemanticArch::X86_64,
+        Isa::X86_64,
         "CSteamUIAppController::BuildCompleteAppOverviewChange",
         &code,
         0
@@ -790,7 +784,7 @@ fn overview_change64_accepts_swapped_registers_but_not_unrelated_flags() {
     place_asm64(&mut code, 0x40, |a| a.or(dword_ptr(rbx + 0x10), 1));
     assert!(validate(
         "steamui",
-        SemanticArch::X86_64,
+        Isa::X86_64,
         "CSteamUIAppController::BuildCompleteAppOverviewChange",
         &code,
         0
@@ -929,7 +923,7 @@ fn license_vector_base32_must_be_the_license_block() {
 
 #[test]
 fn rejects_unregistered_runtime_semantics() {
-    let error = validate_live_pattern(
+    let error = checks::check(
         "steamclient",
         PatternArchitecture::X86_64,
         "Unknown::Function",
@@ -937,12 +931,12 @@ fn rejects_unregistered_runtime_semantics() {
         0,
     )
     .unwrap_err();
-    assert!(error.contains("no live semantic validator"));
+    assert!(error.contains("has no check"));
 }
 
 #[test]
 fn rejects_unrelated_function_body() {
-    assert!(validate_live_pattern(
+    assert!(checks::check(
         "steamclient",
         PatternArchitecture::X86_64,
         "CSteamEngine::SetAPICallResult",
@@ -957,8 +951,8 @@ fn every_embedded_pattern_has_x86_and_x64_runtime_validation() {
     for entry in EMBEDDED_X86.iter().chain(EMBEDDED_X86_64) {
         for platform in [PatternArchitecture::X86, PatternArchitecture::X86_64] {
             assert!(
-                has_live_validator(entry.module, platform, entry.name),
-                "missing {} validator for {}",
+                checks::has_check(entry.module, platform, entry.name),
+                "missing {} check for {}",
                 platform.as_str(),
                 entry.name
             );

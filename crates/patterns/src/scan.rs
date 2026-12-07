@@ -389,7 +389,7 @@ pub struct ResolveResult {
 /// code, the entry name and a candidate match offset; returning true accepts
 /// that candidate. Accepted candidates are equivalent for the caller (for
 /// example several instantiations of one template), so the first accepted
-/// match wins. Callers plug in the entry's semantic validator here.
+/// match wins. Callers plug in the entry's check here.
 pub type CandidateCheck<'c> = &'c dyn Fn(&[u8], &str, usize) -> bool;
 
 /// Where one variant of a conflicting group resolved to.
@@ -560,7 +560,7 @@ fn resolve_entry(
         // Every match is a candidate call site; the callee pattern chooses.
         (FollowMode::Call, _) => resolve_call_target(code, entry, &matches)?,
         (_, [offset]) => follow_match(code, entry, *offset, match_count)?,
-        // The validator judges functions, so each match is followed to its
+        // The check judges functions, so each match is followed to its
         // function before one is chosen.
         (_, many) => {
             let mut functions = many

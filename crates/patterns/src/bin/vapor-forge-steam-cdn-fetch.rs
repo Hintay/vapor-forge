@@ -740,12 +740,9 @@ fn scan_library(
         }
     };
     // Several matches of one pattern are settled by the entry's registered
-    // body validator, the rule the runtime applies as well.
+    // body check, the rule the runtime applies as well.
     let accept = |code: &[u8], name: &str, offset: usize| {
-        vapor_forge_patterns::unix::checks::validate_live_pattern(
-            module, platform, name, code, offset,
-        )
-        .is_ok()
+        vapor_forge_patterns::unix::checks::check(module, platform, name, code, offset).is_ok()
     };
     let mut report = scan_module(module, path, &data, patterns, Some(&accept))?;
     // Recipe targets are located from the image and checked the same way.

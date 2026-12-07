@@ -3,8 +3,8 @@
 //! and of macOS arm64, from a file or from the running process.
 //!
 //! A located function is only a candidate: the caller checks it with the
-//! target's semantic validator, which stays authoritative. A recipe may also
-//! filter its candidates by that validator (`predicate = "validated"`), as
+//! target's check, which stays authoritative. A recipe may also
+//! filter its candidates by that check (`predicate = "validated"`), as
 //! several matches of a pattern are settled.
 
 pub mod checks;
@@ -29,7 +29,7 @@ pub use crate::recipe::vocabulary::ITANIUM as VOCABULARY;
 pub use crate::recipe::vocabulary::{API_CALL_RESULT_POSTER, COMPANION_CALLEE, VALIDATED};
 
 /// Checks that an address is the target it names: the target's semantic
-/// validator.
+/// check.
 pub type Check<'c> = &'c dyn Fn(&str, u64) -> Result<(), String>;
 
 /// The address the patterns of a pattern-located target lead to, for the
@@ -205,7 +205,7 @@ impl<'a> recipe::Host<'a> for Analysis<'_, 'a, '_> {
 /// The address each recipe of `module` in `table` locates, in dependency
 /// order, and the address `patterns` gives each pattern-located target a
 /// recipe reads. Every address must pass `check`, the target's semantic
-/// validator; a target that fails it is unresolved, and so is every target
+/// check; a target that fails it is unresolved, and so is every target
 /// reading it.
 pub fn locate(
     image: &Image<'_>,
@@ -316,7 +316,7 @@ pub fn receivers(image: &Image<'_>, table: &Table, module: &str) -> Vec<(String,
 /// What the recipes of `module` in `table` locate in the image file `data`,
 /// as scan report entries with offsets into `code`, the image's scanned code.
 /// `patterns` gives the address of a pattern-located target a recipe reads.
-/// Each address must pass the target's validator for `platform`, and copies
+/// Each address must pass the target's check for `platform`, and copies
 /// a `lowest` pick chooses among must be code-equivalent; `match_count`
 /// counts them.
 pub fn scan_recipes(
@@ -345,7 +345,7 @@ pub fn scan_recipes(
     };
     let check = |name: &str, address: u64| {
         let offset = offset(address).ok_or("outside the scanned code")?;
-        crate::unix::checks::validate_live_pattern(module, platform, name, code.bytes, offset)
+        crate::unix::checks::check(module, platform, name, code.bytes, offset)
     };
     let located = locate(&image, table, module, &check, patterns);
     let copies = check_copies(&image, table, module, &check, &located);
@@ -436,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn the_validator_settles_candidates_and_checks_every_target() {
+    fn the_check_settles_candidates_and_checks_every_target() {
         let (code, at) = sample();
         let image = Image::x86_64_for_tests(&code, BASE, &[], &at[..3]);
         let table = table(&[
@@ -451,7 +451,7 @@ mod tests {
                 r#"{ calls = "Checked", predicate = "validated" }"#,
             ),
         ]);
-        // The validator accepts the second loader and, for "Caller", the
+        // The check accepts the second loader and, for "Caller", the
         // function calling it.
         let check = |name: &str, address: u64| match (name, address) {
             ("Checked", address) if address == at[1] => Ok(()),

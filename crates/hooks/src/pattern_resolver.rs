@@ -12,7 +12,7 @@ use crate::module_targets::CodeRegion;
 #[cfg(not(target_arch = "aarch64"))]
 const MAX_CALLSITE_MATCHES: usize = 256;
 
-/// The platform whose validators check this build's Steam modules.
+/// The platform whose checks apply to this build's Steam modules.
 pub(crate) const PLATFORM: PatternArchitecture = match PatternArchitecture::current() {
     Some(platform) => platform,
     None => panic!("no Steam client patterns for this target"),
@@ -49,7 +49,7 @@ pub(crate) fn got_reader(code: &CodeRegion, module: &str) -> impl Fn(usize) -> O
 #[cfg(target_arch = "aarch64")]
 const MAX_GOT_MAPPINGS: usize = 64;
 
-pub(crate) fn validate_resolved_pattern(
+pub(crate) fn check_resolved_target(
     module: &str,
     code: &CodeRegion,
     name: &str,
@@ -59,15 +59,13 @@ pub(crate) fn validate_resolved_pattern(
         error!(hook = name, "pattern resolved outside the module");
         return false;
     };
-    match vapor_forge_patterns::unix::checks::validate_live_pattern(
-        module, PLATFORM, name, code.bytes, offset,
-    ) {
+    match vapor_forge_patterns::unix::checks::check(module, PLATFORM, name, code.bytes, offset) {
         Ok(()) => {
-            debug!(hook = name, "pattern semantic validation passed");
+            debug!(hook = name, "pattern check passed");
             true
         }
         Err(error) => {
-            error!(hook = name, %error, "pattern semantic validation failed");
+            error!(hook = name, %error, "pattern check failed");
             false
         }
     }
@@ -329,7 +327,7 @@ pub(crate) fn resolve_target(
 }
 
 /// What the recipe of target `name` in the registry's table locates in
-/// `module`, checked by its semantic validator. Every recipe of the module
+/// `module`, each passing its check. Every recipe of the module
 /// is evaluated on first use, over the module as mapped; the image and its
 /// indexes are freed before this returns.
 pub(crate) fn located_target(
@@ -436,9 +434,7 @@ fn locate_module(
     };
     let check = |name: &str, address: u64| {
         let offset = absolute(address).ok_or("outside the module's code")? - code.base;
-        vapor_forge_patterns::unix::checks::validate_live_pattern(
-            module, PLATFORM, name, code.bytes, offset,
-        )
+        vapor_forge_patterns::unix::checks::check(module, PLATFORM, name, code.bytes, offset)
     };
     let patterns = |name: &str| {
         let entry = registry
@@ -476,7 +472,7 @@ fn locate_module(
 
 /// Resolve through the shared scan pipeline, which knows arm64 encodings and
 /// the image's function starts; several matches are settled by the entry's
-/// semantic validator, as in the offline scan.
+/// check, as in the offline scan.
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn resolve_pattern_entry(
     code: &CodeRegion,
@@ -506,8 +502,8 @@ pub(crate) fn resolve_pattern_entry(
         vaddr: code.base as u64,
     };
     let accept = |bytes: &[u8], name: &str, offset: usize| {
-        vapor_forge_patterns::unix::checks::validator(module, PLATFORM, name)
-            .is_some_and(|check| check.validate(bytes, offset).is_some())
+        vapor_forge_patterns::unix::checks::find(module, PLATFORM, name)
+            .is_some_and(|check| check.accept(bytes, offset).is_some())
     };
     match resolve_entry_group_with(&view, &variants, Some(&accept)) {
         Ok(result) => {
@@ -560,7 +556,7 @@ fn resolve_pattern_variant(
 /// Resolve a pattern whose matches lead to functions through `follow`: the
 /// match itself for an entry pattern, the containing function for a body
 /// pattern. Several functions are settled by the entry's registered body
-/// validator, the rule the offline scan and the arm64 resolver apply: GCC can
+/// check, the rule the offline scan and the arm64 resolver apply: GCC can
 /// emit equal copies of one function, of which only one is called.
 #[cfg(not(target_arch = "aarch64"))]
 fn resolve_matches(
@@ -605,11 +601,11 @@ fn resolve_matches(
         }
         [offset] => vec![*offset],
         _ => {
-            let check = vapor_forge_patterns::unix::checks::validator(module, PLATFORM, name)?;
+            let check = vapor_forge_patterns::unix::checks::find(module, PLATFORM, name)?;
             functions
                 .iter()
                 .copied()
-                .filter(|&offset| check.validate(code.bytes, offset).is_some())
+                .filter(|&offset| check.accept(code.bytes, offset).is_some())
                 .collect()
         }
     };
@@ -632,7 +628,7 @@ fn resolve_matches(
     Some(addr)
 }
 
-/// Entry matches checked against the validator before giving up.
+/// Entry matches tried against the check before giving up.
 #[cfg(not(target_arch = "aarch64"))]
 const MAX_ENTRY_MATCHES: usize = 8;
 

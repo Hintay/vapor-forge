@@ -1048,7 +1048,7 @@ pattern = "{pattern}"
         std::fs::write(&active, &active_content).unwrap();
 
         let error = validate_and_promote_candidate_at(&candidate, &active, TARGET, |_| {
-            panic!("wrong target must be rejected before semantic validation")
+            panic!("wrong target must be rejected before the semantic check")
         })
         .unwrap_err();
 
@@ -1137,7 +1137,7 @@ pattern = "{pattern}"
             let low_active = active.clone();
             let low_promotion = scope.spawn(move || {
                 validate_and_promote_candidate_at(&low_candidate, &low_active, TARGET, |_| {
-                    panic!("older candidate must be rejected before semantic validation")
+                    panic!("older candidate must be rejected before the semantic check")
                 })
             });
             release.wait();

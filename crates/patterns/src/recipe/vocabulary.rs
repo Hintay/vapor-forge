@@ -3,7 +3,7 @@
 use super::Vocabulary;
 use crate::registry::PatternArchitecture;
 
-/// The predicate holding for the functions the target's semantic validator
+/// The predicate holding for the functions the target's check
 /// accepts.
 pub const VALIDATED: &str = "validated";
 

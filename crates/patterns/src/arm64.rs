@@ -72,13 +72,13 @@ pub fn follow_last_call_before_ret(
 }
 
 // ---------------------------------------------------------------------------
-// Instruction decoding for semantic validation
+// Instruction decoding for semantic checks
 // ---------------------------------------------------------------------------
 
 /// Register number 31: the zero register or the stack pointer, by context.
 pub const ZR_OR_SP: u8 = 31;
 
-/// The instruction classes semantic validators reason about. Anything else
+/// The instruction classes semantic checks reason about. Anything else
 /// is [`Insn::Other`], which keeps the raw word.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Insn {

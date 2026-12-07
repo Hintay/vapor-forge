@@ -23,7 +23,7 @@ pub(super) fn read_or_arm(captured: CapturedInterfaces) -> Result<Option<u64>, &
     let getter_address = crate::vtable_scan::config_store_uint64_method_address(
         vapor_forge_patterns::unix::vtable_scan::ConfigStoreUint64Method::Get,
     )
-    .map_err(|_| "IClientConfigStore::GetUint64 semantic validation failed")?;
+    .map_err(|_| "IClientConfigStore::GetUint64 check failed")?;
     if getter_address == 0 {
         return Err("IClientConfigStore::GetUint64 address is invalid");
     }

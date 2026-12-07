@@ -482,7 +482,7 @@ fn resolve_repeated_field_add(
     registry: &vapor_forge_patterns::registry::PatternRegistry,
 ) -> Option<usize> {
     let reserve = resolve_repeated_field_reserve_address(steamui_code, registry)?;
-    // SAFETY: reserve passed the live semantic validator for this ABI.
+    // SAFETY: reserve passed the runtime check for this ABI.
     let f: RepeatedFieldReserveFn = unsafe { std::mem::transmute(reserve) };
     // SAFETY: single-threaded init writes the resolver slot once.
     unsafe { std::ptr::addr_of_mut!(REPEATED_FIELD_RESERVE).write(Some(f)) };
@@ -502,7 +502,7 @@ fn resolve_repeated_field_add(
     let addr = resolve_repeated_field(steamui_code, registry, names::REPEATED_FIELD_ADD)?;
     // Only the library snapshot needs Reserve; it is gated on this slot.
     if let Some(reserve) = resolve_repeated_field_reserve_address(steamui_code, registry) {
-        // SAFETY: reserve passed the live semantic validator for this ABI.
+        // SAFETY: reserve passed the runtime check for this ABI.
         let f: RepeatedFieldReserveFn = unsafe { std::mem::transmute(reserve) };
         // SAFETY: single-threaded init writes the resolver slot once.
         unsafe { std::ptr::addr_of_mut!(REPEATED_FIELD_RESERVE).write(Some(f)) };
@@ -512,7 +512,7 @@ fn resolve_repeated_field_add(
         );
     }
 
-    // SAFETY: addr passed the live semantic validator for this concrete ABI.
+    // SAFETY: addr passed the runtime check for this concrete ABI.
     let f: RepeatedFieldAddFn = unsafe { std::mem::transmute(addr) };
     // SAFETY: single-threaded init writes the resolver slot once.
     unsafe { std::ptr::addr_of_mut!(REPEATED_FIELD_ADD).write(Some(f)) };
@@ -534,7 +534,7 @@ fn resolve_repeated_field_reserve_address(
 }
 
 /// A RepeatedField helper Vapor Forge calls, located by its hotfix pattern or
-/// recipe and checked by its semantic validator.
+/// recipe and passing its check.
 #[cfg(not(windows))]
 fn resolve_repeated_field(
     steamui_code: &CodeRegion,
@@ -542,7 +542,7 @@ fn resolve_repeated_field(
     name: &str,
 ) -> Option<usize> {
     let address = crate::pattern_resolver::resolve_target(registry, steamui_code, "steamui", name)?;
-    crate::pattern_resolver::validate_resolved_pattern("steamui", steamui_code, name, address)
+    crate::pattern_resolver::check_resolved_target("steamui", steamui_code, name, address)
         .then_some(address)
 }
 

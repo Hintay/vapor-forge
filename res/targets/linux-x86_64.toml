@@ -4,8 +4,8 @@
 # An entry carries either a byte `pattern` or a `locate` recipe built from
 # structural anchors: strings, RTTI, IPC interface names and the calls between
 # targets (grammar in crates/patterns/src/recipe/syntax.rs). The predicate
-# "validated" keeps the candidates the target's semantic validator accepts;
-# every located address must pass that validator however it was found.
+# "validated" keeps the candidates the target's check accepts;
+# every located address must pass that check however it was found.
 #
 # `pick = "lowest"` takes the lowest of several candidates, for helpers Vapor
 # Forge calls but never hooks whose template the build instantiates more than
@@ -178,7 +178,7 @@ locate = { impl = { class = "CSteamEngine", interface = "IClientUtils", method =
 [steamui."CSteamUIAppController::RunFrame"]
 locate = { virtuals = "CSteamUIAppController", predicate = "validated" }
 
-# GCC emits two equal copies; the validator keeps the one Steam calls.
+# GCC emits two equal copies; the check keeps the one Steam calls.
 [steamui."CSteamUIAppController::FillInAppOverview"]
 locate = { callee_of = "CSteamUIAppController::BuildCompleteAppOverviewChange", predicate = "validated" }
 

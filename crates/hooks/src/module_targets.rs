@@ -51,7 +51,7 @@ impl ModuleTargets for RegistryTargets<'_> {
     fn address(&self, name: &str) -> Option<usize> {
         let address =
             crate::pattern_resolver::resolve_target(self.registry, self.code, self.module, name)?;
-        crate::pattern_resolver::validate_resolved_pattern(self.module, self.code, name, address)
+        crate::pattern_resolver::check_resolved_target(self.module, self.code, name, address)
             .then_some(address)
     }
 

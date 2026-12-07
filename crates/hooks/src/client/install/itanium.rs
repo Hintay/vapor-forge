@@ -37,18 +37,14 @@ fn load_pattern_registry(module: &str, code: &CodeRegion) -> Option<PatternRegis
     Some(super::hotfix::active_registry(
         module,
         target,
-        &|registry| validate_live_hotfix(registry, module, code),
+        &|registry| check_hotfix(registry, module, code),
     ))
 }
 
 /// Every target of `module` the registry's hotfix changes must resolve in
 /// the live module, by its pattern or its recipe in the registry's table,
-/// and pass its semantic validator.
-fn validate_live_hotfix(
-    registry: &PatternRegistry,
-    module: &str,
-    code: &CodeRegion,
-) -> Result<(), String> {
+/// and pass its check.
+fn check_hotfix(registry: &PatternRegistry, module: &str, code: &CodeRegion) -> Result<(), String> {
     for name in registry.hotfix_names(module) {
         crate::client::network::check_hotfix_shape(registry, name)?;
         let address = match registry.get(name) {
@@ -60,7 +56,7 @@ fn validate_live_hotfix(
         let offset = address
             .checked_sub(code.base)
             .ok_or_else(|| format!("hotfix target {name:?} resolved outside the module"))?;
-        vapor_forge_patterns::unix::checks::validate_live_pattern(
+        vapor_forge_patterns::unix::checks::check(
             module,
             crate::pattern_resolver::PLATFORM,
             name,
@@ -270,7 +266,7 @@ pub(super) fn install_steamclient() {
     crate::vtable_scan::warmup();
 
     // Resolve pkg0 injection function addresses. These are not hooks and are called directly.
-    // SAFETY: registry entries are resolved and semantically validated
+    // SAFETY: registry entries are resolved and checked
     // against this live steamclient executable mapping.
     unsafe { crate::client::package::resolve_functions(&targets) };
     if crate::client::package::all_functions_resolved() {
@@ -513,11 +509,11 @@ pattern = "C3 C2 C1 C0"
 
         let error =
             super::super::hotfix::check_candidate(content.as_bytes(), target, &|registry| {
-                validate_live_hotfix(registry, "steamclient", &code)
+                check_hotfix(registry, "steamclient", &code)
             })
             .unwrap_err();
 
-        assert!(error.contains("semantic validation failed"));
+        assert!(error.contains("check failed"));
     }
 }
 

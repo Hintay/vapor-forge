@@ -1,4 +1,4 @@
-//! Validators of IPC proxy wrappers and of the interface methods the IPC
+//! Checks of IPC proxy wrappers and of the interface methods the IPC
 //! dispatcher reaches, for x86, x64 and arm64 builds.
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register};
@@ -28,12 +28,12 @@ macro_rules! with_ipc_checks_x86 {
     ($bits:literal; $($check:expr),* $(,)?) => {
         &[
             $($check,)*
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientUserMap::GetSteamID",
                 |code, offset| $crate::unix::checks::ipc::proxy_wrapper_x86($bits, code, offset),
                 "this + method hash + serializing call",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientConfigStoreMap::GetUint64",
                 |code, offset| {
                     $crate::unix::checks::ipc::config_store_x86(
@@ -45,7 +45,7 @@ macro_rules! with_ipc_checks_x86 {
                 },
                 "store/key/value arguments + uint64 serialization",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientConfigStoreMap::SetUint64",
                 |code, offset| {
                     $crate::unix::checks::ipc::config_store_x86(
@@ -57,62 +57,62 @@ macro_rules! with_ipc_checks_x86 {
                 },
                 "store/key/value arguments + uint64 serialization",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientRemoteStorageMap::IsCloudEnabledForApp",
                 |code, offset| $crate::unix::checks::ipc::proxy_wrapper_x86($bits, code, offset),
                 "this + method hash + serializing call",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientRemoteStorageMap::SetCloudEnabledForApp",
                 |code, offset| $crate::unix::checks::ipc::proxy_wrapper_x86($bits, code, offset),
                 "this + method hash + serializing call",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientRemoteStorageMap::IsCloudEnabledForAccount",
                 |code, offset| $crate::unix::checks::ipc::proxy_wrapper_x86($bits, code, offset),
                 "this + method hash + serializing call",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientAppManager::IsAppDlcInstalled",
                 |code, offset| $crate::unix::checks::ipc::app_argument_x86($bits, code, offset),
                 "reads the app id argument",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientAppManager::BIsDlcEnabled",
                 |code, offset| $crate::unix::checks::ipc::app_argument_x86($bits, code, offset),
                 "reads the app id argument",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "CSteamEngine::GetAppID",
                 |code, offset| $crate::unix::checks::ipc::member_lookup_x86($bits, code, offset),
                 "leaf member lookup through this",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "CUser::GetSteamID",
                 |code, offset| $crate::unix::checks::ipc::get_steam_id_x86($bits, code, offset),
                 "member copy + return",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientUser::RequiresLegacyCDKey",
                 |code, offset| $crate::unix::checks::ipc::requires_legacy_cdkey_x86($bits, code, offset),
                 "clears the has-key flag",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientUser::GetAppOwnershipTicketExtendedData",
                 |code, offset| $crate::unix::checks::ipc::ticket_ext_data_x86($bits, code, offset),
                 "ticket lookup + size check",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientUser::BUpdateAppOwnershipTicket",
                 |code, offset| $crate::unix::checks::ipc::update_ticket_x86($bits, code, offset),
                 "stale flag + logon state + unset request",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientUser::GetEncryptedAppTicket",
                 |code, offset| $crate::unix::checks::ipc::get_encrypted_ticket_x86($bits, code, offset),
                 "encrypted-ticket map lookup",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "CUser::IsUserSubscribedAppInTicket",
                 |code, offset| $crate::unix::checks::ipc::ticket_check_x86($bits, code, offset),
                 "status filter + license results",
@@ -127,12 +127,12 @@ macro_rules! with_ipc_checks_arm64 {
     ($($check:expr),* $(,)?) => {
         &[
             $($check,)*
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientUserMap::GetSteamID",
                 $crate::unix::checks::ipc::proxy_wrapper_arm64,
                 "this + method hash + serializing call",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientConfigStoreMap::GetUint64",
                 |code, offset| {
                     $crate::unix::checks::ipc::config_store_arm64(
@@ -143,7 +143,7 @@ macro_rules! with_ipc_checks_arm64 {
                 },
                 "store/key/value arguments + uint64 serialization",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientConfigStoreMap::SetUint64",
                 |code, offset| {
                     $crate::unix::checks::ipc::config_store_arm64(
@@ -154,62 +154,62 @@ macro_rules! with_ipc_checks_arm64 {
                 },
                 "store/key/value arguments + uint64 serialization",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientRemoteStorageMap::IsCloudEnabledForApp",
                 $crate::unix::checks::ipc::proxy_wrapper_arm64,
                 "this + method hash + serializing call",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientRemoteStorageMap::SetCloudEnabledForApp",
                 $crate::unix::checks::ipc::proxy_wrapper_arm64,
                 "this + method hash + serializing call",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientRemoteStorageMap::IsCloudEnabledForAccount",
                 $crate::unix::checks::ipc::proxy_wrapper_arm64,
                 "this + method hash + serializing call",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientAppManager::IsAppDlcInstalled",
                 $crate::unix::checks::ipc::app_argument_arm64,
                 "reads the app id argument",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientAppManager::BIsDlcEnabled",
                 $crate::unix::checks::ipc::app_argument_arm64,
                 "reads the app id argument",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "CSteamEngine::GetAppID",
                 $crate::unix::checks::ipc::member_lookup_arm64,
                 "leaf member lookup through this",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "CUser::GetSteamID",
                 $crate::unix::checks::ipc::get_steam_id_arm64,
                 "member copy + return",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientUser::RequiresLegacyCDKey",
                 $crate::unix::checks::ipc::requires_legacy_cdkey_arm64,
                 "clears the has-key flag",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientUser::GetAppOwnershipTicketExtendedData",
                 $crate::unix::checks::ipc::ticket_ext_data_arm64,
                 "keeps the buffer and out-parameters",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientUser::BUpdateAppOwnershipTicket",
                 $crate::unix::checks::ipc::update_ticket_arm64,
                 "keeps the app + tests the stale flag",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "IClientUser::GetEncryptedAppTicket",
                 $crate::unix::checks::ipc::get_encrypted_ticket_arm64,
                 "null check + keeps the arguments",
             ),
-            SemanticCheck::new(
+            BodyCheck::new(
                 "CUser::IsUserSubscribedAppInTicket",
                 $crate::unix::checks::ipc::ticket_check_arm64,
                 "status filter + license results",

@@ -80,7 +80,7 @@ pub(crate) fn check_candidate(
         std::str::from_utf8(content).map_err(|error| format!("candidate is not UTF-8: {error}"))?;
     let registry = PatternRegistry::from_hotfix_text(text, target)
         .map_err(|error| format!("candidate rejected: {error}"))?;
-    check(&registry).map_err(|error| format!("semantic validation failed: {error}"))
+    check(&registry).map_err(|error| format!("check failed: {error}"))
 }
 
 /// Fetch the published hotfix for `target` in the background, for the next
