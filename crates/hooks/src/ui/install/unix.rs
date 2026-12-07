@@ -19,15 +19,16 @@ pub(crate) fn install(steamui_code: &CodeRegion, registry: &TargetRegistry) -> b
     let (addrs, all_found) = hook_addresses(&targets);
     // Resolve RepeatedField<uint32>::Add for BuildComplete protobuf mutation.
     let repeated_field_add = resolve_repeated_field_add(steamui_code, registry);
+    let all_found = all_found && repeated_field_add.is_some();
     install_resolved(steamui_code, addrs, repeated_field_add, all_found, || {
         crate::ui::reverse_bridge::install(steamui_code)
     })
 }
 
-/// macOS inlines `RepeatedField<uint32>::Add` into every caller, so the
-/// removed IDs are written into the capacity Reserve grows; the Reserve
-/// address stands in for the append.
-#[cfg(target_arch = "aarch64")]
+/// macOS and arm64 Linux inline `RepeatedField<uint32>::Add` into every
+/// caller, so the removed IDs are written into the capacity Reserve grows;
+/// the Reserve address stands in for the append.
+#[cfg(any(target_os = "macos", target_arch = "aarch64"))]
 fn resolve_repeated_field_add(
     steamui_code: &CodeRegion,
     registry: &TargetRegistry,
@@ -45,7 +46,7 @@ fn resolve_repeated_field_add(
 }
 
 /// Resolve RepeatedField<uint32>::Add from steamui.so.
-#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+#[cfg(not(any(target_os = "macos", target_arch = "aarch64")))]
 fn resolve_repeated_field_add(
     steamui_code: &CodeRegion,
     registry: &TargetRegistry,

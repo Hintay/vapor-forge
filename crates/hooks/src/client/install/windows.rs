@@ -95,7 +95,16 @@ pub(super) fn install_steamclient() {
     };
     let code = CodeRegion {
         base: base + text.rva as usize,
-        bytes: &bytes[text.rva as usize..(text.rva + text.virtual_size) as usize],
+        bytes: match bytes.get(text.rva as usize..(text.rva + text.virtual_size) as usize) {
+            Some(bytes) => bytes,
+            None => {
+                super::disable_hook_batch_capabilities(
+                    super::HookBatch::SteamClient,
+                    "steamclient64.dll code section is outside the image",
+                );
+                return;
+            }
+        },
     };
     let _ = CODE_RANGE.set((code.base, code.base + code.bytes.len()));
 
@@ -237,7 +246,8 @@ pub(super) fn install_steamclient() {
             // The proxy tables find the user's owner object, and the config
             // store reads the client ID back.
             callback_events: targets.proxy_vtables.is_ok()
-                && module.address(names::CONFIG_STORE_GET_UINT64).is_some(),
+                && module.address(names::CONFIG_STORE_GET_UINT64).is_some()
+                && module.address(names::CONFIG_STORE_SET_UINT64).is_some(),
             get_pkg_info,
             depot_key,
             http_start,

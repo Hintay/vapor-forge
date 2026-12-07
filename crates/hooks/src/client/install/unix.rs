@@ -290,7 +290,9 @@ pub(super) fn install_steamclient() {
     let shared = ClientHooks::locate(
         &targets,
         PlatformDetours {
-            callback_events: true,
+            // The config store reads the client ID back.
+            callback_events: targets.address(names::CONFIG_STORE_GET_UINT64).is_some()
+                && targets.address(names::CONFIG_STORE_SET_UINT64).is_some(),
             get_pkg_info: super::package_info::create_detour(),
             depot_key,
             http_start: targets.detour(
