@@ -51,6 +51,8 @@ pub(crate) struct Release {
     /// The release notes, in Markdown.
     #[serde(default)]
     pub body: Option<String>,
+    #[serde(default)]
+    pub prerelease: bool,
 }
 
 /// Ask GitHub where `head` stands relative to `base`.
@@ -80,13 +82,13 @@ pub(crate) fn latest_release(owner: &str, repo: &str) -> Result<Option<Release>,
         .map_err(|error| format!("GitHub release query failed: {error}"))
 }
 
-/// The repository's newest release, pre-releases included and drafts
-/// excluded, or `None` when it has none.
-pub(crate) fn newest_release(owner: &str, repo: &str) -> Result<Option<Release>, String> {
+/// The repository's newest releases, newest first, pre-releases included
+/// and drafts excluded.
+pub(crate) fn newest_releases(owner: &str, repo: &str) -> Result<Vec<Release>, String> {
     let url = format!("{API}/repos/{owner}/{repo}/releases?per_page={RELEASE_PAGE}");
     let listed: Option<Vec<ListedRelease>> = get_json(&url, MAX_RELEASE_LIST_BYTES)
         .map_err(|error| format!("GitHub release query failed: {error}"))?;
-    Ok(first_published(listed.unwrap_or_default()))
+    Ok(published(listed.unwrap_or_default()))
 }
 
 /// A release as the release list gives it.
@@ -98,12 +100,13 @@ struct ListedRelease {
     draft: bool,
 }
 
-/// The first release of a newest-first list that is not a draft.
-fn first_published(listed: Vec<ListedRelease>) -> Option<Release> {
+/// The releases of a list that are not drafts, in list order.
+fn published(listed: Vec<ListedRelease>) -> Vec<Release> {
     listed
         .into_iter()
-        .find(|listed| !listed.draft)
+        .filter(|listed| !listed.draft)
         .map(|listed| listed.release)
+        .collect()
 }
 
 /// Download a file of at most `limit` bytes.
@@ -300,9 +303,10 @@ fn get_json<T: serde::de::DeserializeOwned>(url: &str, limit: u64) -> Result<Opt
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     #[test]
-    fn the_newest_non_draft_release_counts_with_pre_releases() {
+    fn non_draft_releases_count_with_pre_releases() {
         let listed: Vec<ListedRelease> = serde_json::from_str(
             r#"[
                 {"tag_name": "v0.4.0", "html_url": "u4", "draft": true, "prerelease": false},
@@ -311,12 +315,16 @@ mod tests {
             ]"#,
         )
         .unwrap();
-        let release = first_published(listed).unwrap();
-        assert_eq!(release.tag_name, "v0.3.0-beta.1");
-        assert_eq!(release.body.as_deref(), Some("notes"));
-        assert!(first_published(Vec::new()).is_none());
+        let releases = published(listed);
+        let tags: Vec<&str> = releases
+            .iter()
+            .map(|release| release.tag_name.as_str())
+            .collect();
+        assert_eq!(tags, ["v0.3.0-beta.1", "v0.2.0"]);
+        assert_eq!(releases[0].body.as_deref(), Some("notes"));
+        assert!(releases[0].prerelease);
+        assert!(published(Vec::new()).is_empty());
     }
-    use super::*;
 
     #[test]
     fn ranges_cover_the_file_without_gaps() {

@@ -79,16 +79,22 @@ pub fn spawn(config: &RuntimeConfig, library_dir: Option<PathBuf>) {
             return;
         };
         let channel = config.toast.update_channel;
-        let candidate = match channel {
-            UpdateChannel::Release => github::latest_release,
-            UpdateChannel::Prerelease => github::newest_release,
-        };
         let result = std::thread::Builder::new()
             .name("update-check".into())
             .spawn(move || {
-                match newer_release(commit, candidate, |base, head| {
-                    github::compare(github::OWNER, github::REPO, base, head)
-                }) {
+                let candidates = match channel {
+                    UpdateChannel::Release => github::latest_release(github::OWNER, github::REPO)
+                        .map(|release| release.into_iter().collect()),
+                    UpdateChannel::Prerelease => {
+                        github::newest_releases(github::OWNER, github::REPO)
+                    }
+                };
+                let found = candidates.and_then(|candidates| {
+                    newer_release(commit, BUILD_VERSION, candidates, |base, head| {
+                        github::compare(github::OWNER, github::REPO, base, head)
+                    })
+                });
+                match found {
                     Ok(Some(release)) => {
                         info!(
                             version = %release.tag_name,
@@ -119,6 +125,7 @@ pub fn offer_release(tag: &str, library_dir: Option<PathBuf>) {
                 github::REPO
             ),
             body: None,
+            prerelease: tag.contains('-'),
         },
     };
     publish_offer(release, library_dir, Phase::Offer, "");
@@ -267,19 +274,32 @@ fn new_token() -> Option<String> {
     Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// The release `latest` gives when its tag is ahead of `commit`.
+/// The first of `candidates`, newest first, that is ahead of `commit`, or
+/// that makes a full release of the pre-release `version` on the same commit.
+/// A release on another branch is passed over; one at or behind `commit`
+/// ends the search, since the rest are older.
 fn newer_release(
     commit: &str,
-    latest: impl FnOnce(&str, &str) -> Result<Option<Release>, String>,
-    compare: impl FnOnce(&str, &str) -> Result<Ancestry, String>,
+    version: Option<&str>,
+    candidates: Vec<Release>,
+    mut compare: impl FnMut(&str, &str) -> Result<Ancestry, String>,
 ) -> Result<Option<Release>, String> {
-    let Some(release) = latest(github::OWNER, github::REPO)? else {
-        return Ok(None);
-    };
-    Ok(match compare(commit, &release.tag_name)? {
-        Ancestry::Ahead => Some(release),
-        Ancestry::NotAhead(_) | Ancestry::Unknown => None,
-    })
+    let build_is_prerelease = version.is_some_and(|version| version.contains('-'));
+    for release in candidates {
+        match compare(commit, &release.tag_name)? {
+            Ancestry::Ahead => return Ok(Some(release)),
+            Ancestry::NotAhead(status) if status == "diverged" => {}
+            Ancestry::NotAhead(status) => {
+                let promoted = status == "identical"
+                    && build_is_prerelease
+                    && !release.prerelease
+                    && version != Some(release.tag_name.as_str());
+                return Ok(promoted.then_some(release));
+            }
+            Ancestry::Unknown => return Ok(None),
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -287,23 +307,24 @@ mod tests {
     use super::*;
 
     fn release() -> Result<Option<Release>, String> {
-        Ok(Some(Release {
-            tag_name: "v9.9.9".to_owned(),
-            html_url: "https://github.com/o/r/releases/tag/v9.9.9".to_owned(),
+        Ok(Some(tagged("v9.9.9", false)))
+    }
+
+    fn tagged(tag: &str, prerelease: bool) -> Release {
+        Release {
+            tag_name: tag.to_owned(),
+            html_url: format!("https://github.com/o/r/releases/tag/{tag}"),
             body: Some("notes".to_owned()),
-        }))
+            prerelease,
+        }
     }
 
     #[test]
     fn a_release_ahead_of_the_build_is_announced() {
-        let found = newer_release(
-            "abc",
-            |_, _| release(),
-            |base, head| {
-                assert_eq!((base, head), ("abc", "v9.9.9"));
-                Ok(Ancestry::Ahead)
-            },
-        );
+        let found = newer_release("abc", None, vec![tagged("v9.9.9", false)], |base, head| {
+            assert_eq!((base, head), ("abc", "v9.9.9"));
+            Ok(Ancestry::Ahead)
+        });
         assert_eq!(found.unwrap().unwrap().tag_name, "v9.9.9");
     }
 
@@ -312,13 +333,48 @@ mod tests {
         for status in ["behind", "identical", "diverged"] {
             let found = newer_release(
                 "abc",
-                |_, _| release(),
+                Some("v9.9.9"),
+                vec![tagged("v9.9.9", false)],
                 |_, _| Ok(Ancestry::NotAhead(status.to_owned())),
             );
             assert!(found.unwrap().is_none(), "{status}");
         }
-        let unknown = newer_release("abc", |_, _| release(), |_, _| Ok(Ancestry::Unknown));
+        let unknown = newer_release("abc", None, vec![tagged("v9.9.9", false)], |_, _| {
+            Ok(Ancestry::Unknown)
+        });
         assert!(unknown.unwrap().is_none());
+    }
+
+    #[test]
+    fn a_release_on_another_branch_is_passed_over() {
+        let candidates = vec![tagged("v0.2.1", false), tagged("v0.3.0-beta.2", true)];
+        let found = newer_release("abc", Some("v0.3.0-beta.1"), candidates, |_, head| {
+            Ok(match head {
+                "v0.2.1" => Ancestry::NotAhead("diverged".to_owned()),
+                _ => Ancestry::Ahead,
+            })
+        });
+        assert_eq!(found.unwrap().unwrap().tag_name, "v0.3.0-beta.2");
+    }
+
+    #[test]
+    fn a_full_release_of_the_same_commit_is_announced_to_a_pre_release() {
+        let identical = |_: &str, _: &str| Ok(Ancestry::NotAhead("identical".to_owned()));
+        let candidates = || vec![tagged("v0.3.0", false), tagged("v0.3.0-beta.1", true)];
+        let found = newer_release("abc", Some("v0.3.0-beta.1"), candidates(), identical);
+        assert_eq!(found.unwrap().unwrap().tag_name, "v0.3.0");
+        let found = newer_release("abc", Some("v0.3.0"), candidates(), identical);
+        assert!(found.unwrap().is_none());
+    }
+
+    #[test]
+    fn a_release_at_or_behind_the_build_ends_the_search() {
+        let candidates = vec![tagged("v0.3.0", false), tagged("v0.4.0", false)];
+        let found = newer_release("abc", None, candidates, |_, head| {
+            assert_eq!(head, "v0.3.0");
+            Ok(Ancestry::NotAhead("behind".to_owned()))
+        });
+        assert!(found.unwrap().is_none());
     }
 
     #[test]
@@ -336,7 +392,7 @@ mod tests {
 
     #[test]
     fn no_release_needs_no_comparison() {
-        let found = newer_release("abc", |_, _| Ok(None), |_, _| panic!("compared"));
+        let found = newer_release("abc", None, Vec::new(), |_, _| panic!("compared"));
         assert!(found.unwrap().is_none());
     }
 
