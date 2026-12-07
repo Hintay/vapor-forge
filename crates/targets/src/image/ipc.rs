@@ -141,42 +141,42 @@ impl Image<'_> {
 
     /// Method name and hash a proxy wrapper serializes, if it names
     /// `interface`. The method name is the literal loaded right before the
-    /// interface name, or else the first one after it.
+    /// interface name, or else the first one after it. Where the image knows
+    /// the wrapper's extent, only its own code is read.
     pub fn decode_wrapper(&self, wrapper: u64, interface: &str) -> Option<(String, u32)> {
+        let window = wrapper.saturating_add(WRAPPER_WINDOW);
+        let end = self
+            .function_end(wrapper)
+            .map_or(window, |end| end.min(window));
         let mut method = None;
         let mut last_literal = None;
         let mut names_interface = false;
         let mut func_hash = None;
-        self.walk(
-            wrapper,
-            wrapper.saturating_add(WRAPPER_WINDOW),
-            WRAPPER_INSTRUCTIONS,
-            |event| {
-                match event {
-                    Event::Return { .. } => return false,
-                    Event::Load { target, .. } => match self.string_at(target, STRING_MAX) {
-                        Some(text) if text == interface => {
-                            if !names_interface {
-                                method = last_literal;
-                            }
-                            names_interface = true;
+        self.walk(wrapper, end, WRAPPER_INSTRUCTIONS, |event| {
+            match event {
+                Event::Return { .. } => return false,
+                Event::Load { target, .. } => match self.string_at(target, STRING_MAX) {
+                    Some(text) if text == interface => {
+                        if !names_interface {
+                            method = last_literal;
                         }
-                        Some(text) if is_method_shape(text) => {
-                            if names_interface && method.is_none() {
-                                method = Some(text);
-                            }
-                            last_literal = Some(text);
+                        names_interface = true;
+                    }
+                    Some(text) if is_method_shape(text) => {
+                        if names_interface && method.is_none() {
+                            method = Some(text);
                         }
-                        _ => {}
-                    },
-                    Event::Immediate32 { value, .. } if func_hash.is_none() => {
-                        func_hash = Some(value);
+                        last_literal = Some(text);
                     }
                     _ => {}
+                },
+                Event::Immediate32 { value, .. } if func_hash.is_none() => {
+                    func_hash = Some(value);
                 }
-                !(names_interface && method.is_some() && func_hash.is_some())
-            },
-        );
+                _ => {}
+            }
+            !(names_interface && method.is_some() && func_hash.is_some())
+        });
         names_interface.then_some(())?;
         Some((method?.to_owned(), func_hash?))
     }

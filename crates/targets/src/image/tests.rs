@@ -286,7 +286,8 @@ mod x86_64 {
         let starts: Vec<(u64, u64, bool)> = sample.at[..8]
             .windows(2)
             .map(|pair| (pair[0], pair[1], false))
-            .chain(std::iter::once((sample.at[7], sample.at[7] + 1, false)))
+            // The last wrapper ends where the strings after it begin.
+            .chain(std::iter::once((sample.at[7], sample.at[9], false)))
             .collect();
         let eh = crate::elf_module::tests::eh_frame(EH_FRAME, &starts);
         let mut memory = vec![0u8; EH_FRAME as usize + eh.len()];
