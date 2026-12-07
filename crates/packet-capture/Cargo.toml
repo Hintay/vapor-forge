@@ -19,7 +19,7 @@ json = ["dep:serde_json"]
 
 [[bin]]
 name = "vapor-forge-packet-tool"
-path = "src/bin/vapor-forge-packet-tool.rs"
+path = "src/bin/vapor-forge-packet-tool/main.rs"
 required-features = ["tools"]
 
 [dependencies]
