@@ -16,9 +16,11 @@ use vapor_forge_steam_native_abi::cnet_packet;
 #[cfg(not(windows))]
 use super::cxx_rtti::{CxxVtable, TypeInfo};
 #[cfg(not(windows))]
+use crate::module_targets::unix::RegistryTargets;
+#[cfg(not(windows))]
 use crate::module_targets::CodeRegion;
 #[cfg(not(windows))]
-use crate::module_targets::{ModuleTargets, RegistryTargets};
+use crate::module_targets::ModuleTargets;
 use crate::netpacket::SendFrameDecision;
 use vapor_forge_hook_engine::original::detour_or_return;
 // ---------------------------------------------------------------------------
@@ -246,12 +248,12 @@ fn resolve_work_item_site(targets: &RegistryTargets<'_>, add_work_item: Option<u
                 .any(|range| (range.base.0..range.end.0).contains(&address))
     };
     #[cfg(target_arch = "aarch64")]
-    let got = crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE);
+    let got = crate::module_targets::unix::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE);
     let mut accepted = candidates.iter().filter_map(|&site| {
         let offset = site.checked_sub(code.base)?;
         vapor_forge_patterns::unix::checks::check(
             "steamclient",
-            crate::pattern_resolver::PLATFORM,
+            crate::module_targets::unix::PLATFORM,
             names::WORK_ITEM_SITE,
             code.bytes,
             offset,

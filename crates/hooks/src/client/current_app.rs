@@ -100,7 +100,7 @@ fn resolve_site(
         code.bytes,
         code.base as u64,
         offset,
-        &crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
+        &crate::module_targets::unix::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
     )
 }
 

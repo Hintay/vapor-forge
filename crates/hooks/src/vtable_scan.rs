@@ -156,7 +156,7 @@ fn do_scan() {
 
     let t0 = std::time::Instant::now();
     let (image, slide) =
-        match crate::pattern_resolver::mapped_module(vapor_forge_memory::STEAMCLIENT_MODULE) {
+        match crate::module_targets::unix::mapped_module(vapor_forge_memory::STEAMCLIENT_MODULE) {
             Ok(mapped) => mapped,
             Err(error) => {
                 warn!(%error, "vtable-scan: the steamclient mapping is unreadable");

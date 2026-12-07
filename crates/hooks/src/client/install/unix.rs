@@ -21,9 +21,10 @@ use super::MAX_TARGET_MAPPINGS;
 use super::{config, disable_hook_batch_capabilities, HookBatch, CODE_RANGE};
 use crate::client::{env, spawn_env};
 use crate::hook_report::{log_drift_summary, log_hook_details, store_results, HookResult};
+use crate::module_targets::unix::RegistryTargets;
+use crate::module_targets::unix::{located_target, resolve_pattern_entry};
 use crate::module_targets::CodeRegion;
-use crate::module_targets::{ModuleTargets, RegistryTargets};
-use crate::pattern_resolver::{located_target, resolve_pattern_entry};
+use crate::module_targets::ModuleTargets;
 
 /// Load a target-specific hotfix after validating it against the live module.
 fn load_pattern_registry(module: &str, code: &CodeRegion) -> Option<PatternRegistry> {
@@ -58,7 +59,7 @@ fn check_hotfix(registry: &PatternRegistry, module: &str, code: &CodeRegion) -> 
             .ok_or_else(|| format!("hotfix target {name:?} resolved outside the module"))?;
         vapor_forge_patterns::unix::checks::check(
             module,
-            crate::pattern_resolver::PLATFORM,
+            crate::module_targets::unix::PLATFORM,
             name,
             code.bytes,
             offset,
@@ -321,7 +322,8 @@ pub(super) fn install_steamclient() {
 
 #[cfg(target_os = "macos")]
 fn get_steamclient_code() -> Option<CodeRegion> {
-    let code = crate::pattern_resolver::loaded_image_code(vapor_forge_memory::STEAMCLIENT_MODULE);
+    let code =
+        crate::module_targets::unix::loaded_image_code(vapor_forge_memory::STEAMCLIENT_MODULE);
     if code.is_none() {
         error!("hook-install: steamclient.dylib is not loaded");
     }
@@ -519,7 +521,7 @@ pattern = "C3 C2 C1 C0"
 
 /// Locate and install the steamui hooks; whether they were installed.
 pub(super) fn install_steamui() -> bool {
-    let Some(ui_code) = crate::ui::install::get_steamui_code() else {
+    let Some(ui_code) = crate::ui::install::unix::get_steamui_code() else {
         warn!("hook-install: steamui executable mapping unavailable, skipping steamui hooks");
         disable_hook_batch_capabilities(
             HookBatch::SteamUi,
@@ -535,5 +537,5 @@ pub(super) fn install_steamui() -> bool {
         );
         return false;
     };
-    crate::ui::install::install(&ui_code, &registry)
+    crate::ui::install::unix::install(&ui_code, &registry)
 }

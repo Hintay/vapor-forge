@@ -1,3 +1,6 @@
+//! Hook targets of the mapped ELF or Mach-O modules of Linux and macOS,
+//! located through the target tables of [`vapor_forge_patterns::unix`].
+
 use tracing::{debug, error, info, warn};
 use vapor_forge_patterns::function_starts::FunctionStarts;
 use vapor_forge_patterns::image::Image;
@@ -7,7 +10,7 @@ use vapor_forge_patterns::registry::{PatternArchitecture, PatternLookup, Pattern
 #[cfg(not(target_arch = "aarch64"))]
 use vapor_forge_patterns::{follow_last_call_before_ret, follow_relative_call, Pattern};
 
-use crate::module_targets::CodeRegion;
+use super::{CodeRegion, ModuleTargets};
 
 #[cfg(not(target_arch = "aarch64"))]
 const MAX_CALLSITE_MATCHES: usize = 256;
@@ -738,6 +741,28 @@ fn resolve_follow_call(
         "no matching call target found"
     );
     None
+}
+
+/// Targets of a module the pattern registry's table locates.
+pub(crate) struct RegistryTargets<'a> {
+    pub(crate) module: &'static str,
+    pub(crate) registry: &'a PatternRegistry,
+    pub(crate) code: &'a CodeRegion,
+}
+
+impl ModuleTargets for RegistryTargets<'_> {
+    fn code(&self) -> &CodeRegion {
+        self.code
+    }
+
+    fn address(&self, name: &str) -> Option<usize> {
+        let address = resolve_target(self.registry, self.code, self.module, name)?;
+        check_resolved_target(self.module, self.code, name, address).then_some(address)
+    }
+
+    fn receiver(&self, name: &str) -> Option<usize> {
+        located_receiver(self.registry, self.module, self.code, name)
+    }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

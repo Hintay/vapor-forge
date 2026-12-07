@@ -8,7 +8,8 @@ use vapor_forge_patterns::msvc_vtable::PeImage;
 use vapor_forge_patterns::windows::{Analysis, SteamUiTargets};
 
 use super::{CodeRegion, RepeatedFieldAddFn, RepeatedFieldReserveFn};
-use crate::module_targets::{ModuleTargets, PeTargets};
+use crate::module_targets::windows::PeTargets;
+use crate::module_targets::ModuleTargets;
 
 /// Locate and install the SteamUI.dll hooks. `Err` carries the reason no hook
 /// could be attempted.
@@ -36,7 +37,7 @@ pub(crate) fn install() -> Result<bool, &'static str> {
             error!(%error, "steamui: SteamUI.dll targets did not resolve");
             "steamui hook targets did not resolve"
         })?;
-        let registry = crate::client::install::windows_hotfix::registry("steamui", &analysis);
+        let registry = crate::client::install::windows::registry("steamui", &analysis);
         analysis.resolve_steamui(&registry)
     };
     report_targets(&targets);

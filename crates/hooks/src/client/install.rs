@@ -22,15 +22,13 @@ mod steamui;
 // macOS from ELF or Mach-O images with the Itanium C++ ABI, Windows from PE
 // images with the MSVC ABI. Both detour targets through `ModuleTargets`.
 #[cfg(not(windows))]
-mod itanium;
+mod unix;
 #[cfg(not(windows))]
-use itanium as platform;
+use unix as platform;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 #[cfg(windows)]
 use windows as platform;
-#[cfg(windows)]
-pub(crate) mod windows_hotfix;
 
 pub use runtime::ensure_runtime_initialized;
 pub(crate) use runtime::{

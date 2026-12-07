@@ -664,7 +664,7 @@ fn resolve_appinfo_lookup(code: &CodeRegion) {
 /// scope name in the mapped module.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
-    let (image, slide) = crate::pattern_resolver::mapped_image(code)?;
+    let (image, slide) = crate::module_targets::unix::mapped_image(code)?;
     let lookup = vapor_forge_patterns::appinfo_cache::locate_by_scopes(&image)?;
     let slide = slide as usize;
     Ok(AppInfoLookup {
@@ -682,8 +682,8 @@ fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
     vapor_forge_patterns::appinfo_cache::arm64::locate_by_scopes(
         code.base,
         code.bytes,
-        &crate::pattern_resolver::function_starts_of(code),
-        &crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
+        &crate::module_targets::unix::function_starts_of(code),
+        &crate::module_targets::unix::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
     )
 }
 
@@ -704,7 +704,7 @@ fn resolve_engine_work_item_site(code: &CodeRegion) {
     let discovered = vapor_forge_patterns::unix::engine_work_item_site::arm64::discover(
         code.base,
         code.bytes,
-        &crate::pattern_resolver::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
+        &crate::module_targets::unix::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE),
     );
     #[cfg(not(target_arch = "aarch64"))]
     let discovered = vapor_forge_patterns::unix::engine_work_item_site::discover(

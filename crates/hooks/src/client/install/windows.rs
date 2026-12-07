@@ -1,12 +1,16 @@
-//! steamclient64.dll hook batch. Targets come from
+//! steamclient64.dll hook batch, and the online hotfix table of both Windows
+//! libraries. Targets come from
 //! [`vapor_forge_patterns::windows`], which reads the mapped module's RTTI,
 //! IPC interface tables and profiling scope names instead of byte patterns.
 
 use std::ptr::addr_of_mut;
 
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use vapor_forge_patterns::msvc_vtable::PeImage;
 use vapor_forge_patterns::names;
+use vapor_forge_patterns::registry::{
+    PatternArchitecture, PatternRegistry, PatternTarget, SteamBinaryFamily,
+};
 use vapor_forge_patterns::windows::{Analysis, WindowsTargets};
 
 use super::client_hooks::{ClientHooks, PlatformDetours};
@@ -17,9 +21,34 @@ use crate::client::{
     cloud_http, current_app, depot, env, game_inject, network, package, user_frame,
 };
 use crate::hook_report::{log_hook_details, store_results};
-use crate::module_targets::{ModuleTargets, PeTargets};
+use crate::module_targets::windows::PeTargets;
+use crate::module_targets::ModuleTargets;
 
 const MODULE: &str = "steamclient64.dll";
+
+/// Windows ships one build of each library.
+pub(crate) const TARGET: PatternTarget = PatternTarget {
+    architecture: PatternArchitecture::Win64,
+    binary_family: SteamBinaryFamily::Ordinary,
+};
+
+/// The table to resolve `module` ("steamclient" or "steamui") with.
+pub(crate) fn registry(module: &str, analysis: &Analysis<'_>) -> PatternRegistry {
+    super::hotfix::active_registry(module, TARGET, &|registry| {
+        for (name, function) in analysis.check_hotfix(module, registry)? {
+            match function {
+                Some(rva) => debug!(
+                    module,
+                    target = name,
+                    rva = format_args!("0x{rva:x}"),
+                    "patterns: hotfix locates target"
+                ),
+                None => debug!(module, target = name, "patterns: hotfix decodes target"),
+            }
+        }
+        Ok(())
+    })
+}
 
 /// The whole mapped image of steamclient64.dll.
 fn mapped_steamclient() -> Option<(usize, &'static [u8])> {
@@ -74,7 +103,7 @@ pub(super) fn install_steamclient() {
 
     let targets = match Analysis::new(&image) {
         Ok(analysis) => {
-            let registry = super::windows_hotfix::registry("steamclient", &analysis);
+            let registry = registry("steamclient", &analysis);
             analysis.resolve(&registry)
         }
         Err(error) => {
@@ -261,7 +290,7 @@ pub(super) fn install_steamclient() {
     if super::config().runtime.diagnostics {
         log_hook_details(MODULE, &results);
     }
-    super::hotfix::spawn_fetch(super::windows_hotfix::TARGET);
+    super::hotfix::spawn_fetch(TARGET);
 }
 
 fn report_targets(targets: &WindowsTargets) {
