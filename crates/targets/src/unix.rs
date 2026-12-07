@@ -134,10 +134,34 @@ impl<'a> recipe::Host<'a> for Analysis<'_, 'a, '_> {
         };
         let window = &bytes[offset..bytes.len().min(offset + ADJUST_WINDOW)];
         match self.image.arch() {
-            Arch::Arm64 => window.chunks_exact(4).any(|chunk| {
-                let word = u32::from_le_bytes(chunk.try_into().unwrap_or_default());
-                matches!(arm64::decode(word, 0), Insn::SubImm { rd: 0, rn: 0, imm } if imm == subobject)
-            }),
+            Arch::Arm64 => {
+                // `sub x0, x0, #subobject`, or the offset built in a scratch
+                // register first when it does not fit the immediate.
+                let insns: Vec<Insn> = window
+                    .chunks_exact(4)
+                    .map(|chunk| {
+                        arm64::decode(u32::from_le_bytes(chunk.try_into().unwrap_or_default()), 0)
+                    })
+                    .collect();
+                insns.iter().enumerate().any(|(index, insn)| {
+                    match *insn {
+                    Insn::SubImm { rd: 0, rn: 0, imm } => imm == subobject,
+                    Insn::SubReg {
+                        rd: 0,
+                        rn: 0,
+                        rm,
+                        shift: 0,
+                    } => insns[..index]
+                        .iter()
+                        .rev()
+                        .find(|earlier| earlier.written().into_iter().flatten().any(|rd| rd == rm))
+                        .is_some_and(|earlier| {
+                            matches!(*earlier, Insn::MovImm { value, .. } if value == subobject)
+                        }),
+                    _ => false,
+                }
+                })
+            }
             arch => {
                 let bits = if arch == Arch::X86 { 32 } else { 64 };
                 let negated = -(subobject as i64);
@@ -168,7 +192,9 @@ impl<'a> recipe::Host<'a> for Analysis<'_, 'a, '_> {
                             Mnemonic::Sub if immediate => {
                                 instruction.immediate(1) as i64 == subobject as i64
                             }
-                            Mnemonic::Add if immediate => instruction.immediate(1) as i64 == negated,
+                            Mnemonic::Add if immediate => {
+                                instruction.immediate(1) as i64 == negated
+                            }
                             Mnemonic::Lea => {
                                 instruction.memory_displacement64() as i64 == negated
                                     && instruction.memory_base() == Register::RDI
@@ -598,6 +624,39 @@ mod tests {
             .iter()
             .flat_map(|word| word.to_le_bytes())
             .collect();
+        assert!(arm64::arguments_read(&code, 0, TRACE_WINDOW).is_empty());
+    }
+
+    #[test]
+    fn arm64_this_adjustment_through_a_scratch_register() {
+        let words = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        // mov x8, #0x2000; sub x0, x0, x8; ret
+        let code = words(&[0xD284_0008, 0xCB08_0000, 0xD65F_03C0]);
+        let image = Image::for_tests(Arch::Arm64, &code, BASE, &[], &[BASE]);
+        let check = |_: &str, _: u64| Ok(());
+        let analysis = Analysis::new(&image, &check);
+        use recipe::Host;
+        assert!(analysis.adjusts_this(BASE, 0x2000));
+        assert!(!analysis.adjusts_this(BASE, 0x1000));
+        // sub x0, x0, #0x10; ret
+        let code = words(&[0xD100_4000, 0xD65F_03C0]);
+        let image = Image::for_tests(Arch::Arm64, &code, BASE, &[], &[BASE]);
+        let analysis = Analysis::new(&image, &check);
+        assert!(analysis.adjusts_this(BASE, 0x10));
+    }
+
+    #[test]
+    fn arm64_reads_past_an_early_return_but_not_through_calls() {
+        let assemble = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+        // cbz x1, +8; ret; ldr w8, [x2]; ret
+        let code = assemble(&[0xB400_0041, 0xD65F_03C0, 0xB940_0048, 0xD65F_03C0]);
+        assert_eq!(arm64::arguments_read(&code, 0, TRACE_WINDOW), [1, 2]);
+        // bl +8; ret; ret
+        let code = assemble(&[0x9400_0002, 0xD65F_03C0, 0xD65F_03C0]);
         assert!(arm64::arguments_read(&code, 0, TRACE_WINDOW).is_empty());
     }
 }

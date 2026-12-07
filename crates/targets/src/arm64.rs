@@ -1283,18 +1283,15 @@ fn transfer(word: u32, insn: Insn, mut state: Provenance, offset: usize) -> Prov
 
 /// Argument registers a function reads within `window` bytes of its entry: a register
 /// still holding an entry argument (or a pointer into one) that an
-/// instruction on a path from the entry uses.
+/// instruction on a path from the entry uses. A call only passes the
+/// argument registers on, so it reads none of them.
 pub fn arguments_read(code: &[u8], offset: usize, window: usize) -> Vec<u8> {
     let mut read = Vec::new();
     for step in trace(code, offset, window) {
         if !step.reachable {
             continue;
         }
-        let sources: Vec<u8> = match step.insn {
-            Insn::Bl { .. } => (0..8).collect(),
-            other => sources(other),
-        };
-        for register in sources {
+        for register in sources(step.insn) {
             if let Some(Origin::Argument(argument) | Origin::ArgumentPlus(argument, _)) =
                 step.origin(register)
             {
@@ -1302,9 +1299,6 @@ pub fn arguments_read(code: &[u8], offset: usize, window: usize) -> Vec<u8> {
                     read.push(argument);
                 }
             }
-        }
-        if matches!(step.insn, Insn::Ret) {
-            break;
         }
     }
     read.sort_unstable();
