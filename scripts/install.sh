@@ -25,6 +25,11 @@ DECKY_HOME=$HOME/homebrew
 SYSTEM_DESKTOP=/usr/share/applications/steam.desktop
 USER_DESKTOP=$DATA_HOME/applications/steam.desktop
 DESKTOP_MARK=X-Vapor-Forge-Override=true
+# Used when another Steam mod already owns $USER_DESKTOP. The companion entry
+# is a separate launcher, so the other mod's entry and its LD_AUDIT stay as
+# they are.
+COMPANION_DESKTOP=$DATA_HOME/applications/vapor-forge.desktop
+COMPANION_MARK=X-Vapor-Forge-Companion=true
 LIBS=(libvapor_forge.so libvapor_forge_proton_inject.so)
 ARCHES=(i686 x86_64)
 
@@ -197,14 +202,63 @@ uninstall_env_file() {
 	update_env_file remove
 }
 
+# Print the LD_AUDIT value a desktop entry already sets on its Exec lines.
+existing_desktop_audit() {
+	awk '
+		/^Exec=/ {
+			rest = $0
+			while (match(rest, /LD_AUDIT=("[^"]*"|[^ \t"]+)/)) {
+				value = substr(rest, RSTART + 9, RLENGTH - 9)
+				gsub(/^"|"$/, "", value)
+				if (value != "") {
+					print value
+					exit
+				}
+				rest = substr(rest, RSTART + RLENGTH)
+			}
+		}
+	' "$1"
+}
+
+# Another tool (SLSsteam and friends) owns the Steam menu entry. Leave it
+# alone and add a separate entry that loads only Vapor Forge: other audit
+# libraries may not be safe to load alongside it.
+install_companion_entry() {
+	local foreign
+	if [ -f "$COMPANION_DESKTOP" ] && ! grep -qx "$COMPANION_MARK" "$COMPANION_DESKTOP"; then
+		echo "warning: $COMPANION_DESKTOP exists and was not written by this script; leaving it unchanged" >&2
+		return
+	fi
+	foreign=$(existing_desktop_audit "$USER_DESKTOP")
+	if [ -n "$foreign" ]; then
+		echo "note: $COMPANION_DESKTOP loads only Vapor Forge and leaves out the LD_AUDIT entries from $USER_DESKTOP: $foreign" >&2
+		echo "      Add an entry back to its Exec line yourself if you know it is safe." >&2
+	fi
+	mkdir -p "$(dirname "$COMPANION_DESKTOP")"
+	awk -v audit="$LD_AUDIT_VALUE" -v mark="$COMPANION_MARK" -v name="Vapor Forge (Steam)" '
+		/^\[/ { if ($0 != "[Desktop Entry]") action = 1 }
+		/^\[Desktop Entry\]$/ { print; print mark; next }
+		!action && /^Name\[/ { next }
+		!action && /^Name=/ { print "Name=" name; next }
+		/^MimeType=/ { next }
+		/^Exec=/ { $0 = "Exec=env \"LD_AUDIT=" audit "\" " substr($0, 6) }
+		{ print }
+	' "$SYSTEM_DESKTOP" >"$COMPANION_DESKTOP"
+	echo "Wrote $COMPANION_DESKTOP (left $USER_DESKTOP unchanged)"
+}
+
 install_desktop_entry() {
 	if [ ! -f "$SYSTEM_DESKTOP" ]; then
 		echo "No $SYSTEM_DESKTOP; skipping the menu launcher"
 		return
 	fi
 	if [ -f "$USER_DESKTOP" ] && ! grep -qx "$DESKTOP_MARK" "$USER_DESKTOP"; then
-		echo "warning: $USER_DESKTOP exists and was not written by this script; leaving it unchanged" >&2
+		install_companion_entry
 		return
+	fi
+	if [ -f "$COMPANION_DESKTOP" ] && grep -qx "$COMPANION_MARK" "$COMPANION_DESKTOP"; then
+		rm -f "$COMPANION_DESKTOP"
+		echo "Removed stale $COMPANION_DESKTOP"
 	fi
 	mkdir -p "$(dirname "$USER_DESKTOP")"
 	awk -v audit="$LD_AUDIT_VALUE" -v mark="$DESKTOP_MARK" '
@@ -223,6 +277,9 @@ uninstall() {
 	done
 	if [ -f "$USER_DESKTOP" ] && grep -qx "$DESKTOP_MARK" "$USER_DESKTOP"; then
 		rm -f "$USER_DESKTOP"
+	fi
+	if [ -f "$COMPANION_DESKTOP" ] && grep -qx "$COMPANION_MARK" "$COMPANION_DESKTOP"; then
+		rm -f "$COMPANION_DESKTOP"
 	fi
 	uninstall_env_file
 	for arch in "${ARCHES[@]}"; do
