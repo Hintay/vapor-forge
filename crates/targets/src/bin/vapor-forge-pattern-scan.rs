@@ -158,6 +158,8 @@ enum WindowsTable {
     /// The shipped table, compiled into the scanner.
     Shipped,
     Hotfix(TargetRegistry),
+    /// The target file from the source tree, as it stands.
+    File(TargetRegistry),
     /// The scan names no Windows table.
     Unavailable(String),
 }
@@ -185,10 +187,15 @@ impl PatternSet {
                 format!("arch={} {}", arch.as_str(), path.display()),
             )?;
             set.architecture = Some(arch);
-            if arch != Architecture::Win64 {
-                set.windows =
-                    WindowsTable::Unavailable(format!("--arch {} is not Windows", arch.as_str()));
-            }
+            set.windows = if arch == Architecture::Win64 {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                let registry = TargetRegistry::from_table_text(&text, arch)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                WindowsTable::File(registry)
+            } else {
+                WindowsTable::Unavailable(format!("--arch {} is not Windows", arch.as_str()))
+            };
             return Ok(set);
         }
 
@@ -549,7 +556,9 @@ fn scan_pe_module(
     let analysis = Analysis::new(&image)?;
     let shipped;
     let (registry, source) = match &patterns.windows {
-        WindowsTable::Hotfix(registry) => (registry, patterns.source.as_str()),
+        WindowsTable::Hotfix(registry) | WindowsTable::File(registry) => {
+            (registry, patterns.source.as_str())
+        }
         WindowsTable::Shipped => {
             shipped = TargetRegistry::embedded_for_target(WIN64);
             (&shipped, "shipped windows-x86_64")

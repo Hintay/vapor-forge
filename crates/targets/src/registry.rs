@@ -251,6 +251,8 @@ pub struct TargetRegistry {
     /// Hotfix recipes and decoders.
     recipes: Vec<recipe::Entry>,
     hotfix_revision: Option<u64>,
+    /// A complete target file read in place of the shipped table.
+    file: Option<Vec<recipe::Entry>>,
 }
 
 impl TargetRegistry {
@@ -262,6 +264,7 @@ impl TargetRegistry {
             patterns: HashMap::new(),
             recipes: Vec::new(),
             hotfix_revision: None,
+            file: None,
         }
     }
 
@@ -274,6 +277,7 @@ impl TargetRegistry {
             patterns: HashMap::new(),
             recipes: Vec::new(),
             hotfix_revision: None,
+            file: None,
         }
     }
 
@@ -305,6 +309,25 @@ impl TargetRegistry {
         Self::from_parsed(parsed, Some(expected.binary_family))
     }
 
+    /// The complete target file `text` of `architecture` in place of the
+    /// shipped table, selecting the shapes of every family, as the offline
+    /// scanners read a file under edit.
+    pub fn from_table_text(text: &str, architecture: Architecture) -> Result<Self, String> {
+        let table = parse_toml_table(text, architecture)?;
+        let mut patterns: HotfixPatterns = HashMap::new();
+        for (name, entry) in parse_toml_patterns(text)? {
+            patterns.entry(name).or_default().push(entry);
+        }
+        Ok(Self {
+            architecture,
+            family: None,
+            patterns,
+            recipes: Vec::new(),
+            hotfix_revision: None,
+            file: Some(table.entries().to_vec()),
+        })
+    }
+
     /// Load a hotfix for the architecture it declares, selecting the shapes
     /// of every family, as the offline scanners read it.
     pub fn from_hotfix_text_any_family(text: &str) -> Result<Self, String> {
@@ -325,6 +348,7 @@ impl TargetRegistry {
             patterns,
             recipes,
             hotfix_revision: parsed.revision,
+            file: None,
         };
         registry
             .table()
@@ -386,7 +410,10 @@ impl TargetRegistry {
     /// place, checked against the architecture's vocabulary and in
     /// dependency order.
     pub fn table(&self) -> Result<Table, String> {
-        let mut entries = shipped_entries(self.architecture)?;
+        let mut entries = match &self.file {
+            Some(entries) => entries.clone(),
+            None => shipped_entries(self.architecture)?,
+        };
         for entry in &mut entries {
             if self
                 .patterns
@@ -1241,6 +1268,7 @@ callee_pattern = "55 89 E5"
             patterns,
             recipes: Vec::new(),
             hotfix_revision: None,
+            file: None,
         };
         let lookup = reg.get("CUser::CheckAppOwnership").expect("should find");
         assert_eq!(lookup.pattern(), "AA BB CC");
@@ -1432,6 +1460,36 @@ pattern = "AA ? CC"
                 .unwrap();
             assert!(error.contains("hotfix target is windows-x86_64"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_target_file_read_in_place_matches_the_shipped_table() {
+        for (architecture, text) in [
+            (
+                Architecture::Win64,
+                include_str!("../../../res/targets/windows-x86_64.toml"),
+            ),
+            (
+                Architecture::X86_64,
+                include_str!("../../../res/targets/linux-x86_64.toml"),
+            ),
+        ] {
+            let file = TargetRegistry::from_table_text(text, architecture).unwrap();
+            let shipped = TargetRegistry::embedded_any_family(architecture);
+            assert_eq!(
+                file.table().unwrap().entries(),
+                shipped.table().unwrap().entries()
+            );
+        }
+        let mut edited = include_str!("../../../res/targets/windows-x86_64.toml").to_owned();
+        edited.push_str("\n[steamclient.\"Probe::Target\"]\nlocate = { string_ref = \"probe\" }\n");
+        let file = TargetRegistry::from_table_text(&edited, Architecture::Win64).unwrap();
+        assert!(file
+            .table()
+            .unwrap()
+            .entries()
+            .iter()
+            .any(|entry| entry.name == "Probe::Target"));
     }
 
     #[test]
