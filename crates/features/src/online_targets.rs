@@ -200,9 +200,10 @@ fn github_source(url: &str) -> Option<GithubSource> {
     let path = url.strip_prefix(GITHUB_RAW_HOST)?;
     let segments: Vec<&str> = path.split('/').collect();
     let (reference, rest) = match segments.get(2..)? {
-        ["refs", kind @ ("heads" | "tags"), name, rest @ ..] => {
+        ["refs", kind @ ("heads" | "tags"), name, rest @ ..] if !name.is_empty() => {
             (format!("refs/{kind}/{name}"), rest)
         }
+        ["refs", "heads" | "tags", ..] => return None,
         [reference, rest @ ..] => ((*reference).to_owned(), rest),
         [] => return None,
     };
@@ -623,6 +624,10 @@ pattern = "{pattern}"
         );
         assert_eq!(
             github_source("https://raw.githubusercontent.com/a/b/main"),
+            None
+        );
+        assert_eq!(
+            github_source("https://raw.githubusercontent.com/a/b/refs/heads//x.toml"),
             None
         );
         assert_eq!(
