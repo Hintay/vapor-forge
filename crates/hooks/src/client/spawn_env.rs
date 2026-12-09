@@ -109,16 +109,17 @@ impl EnvWriter {
     }
 
     /// Remove `key` from the child's environment, a value inherited by
-    /// whatever starts the child included. Returns false when the writer
-    /// cannot express a removal.
+    /// whatever starts the child included. The three-argument writer has no
+    /// removal mode and sets the value empty instead.
     ///
     /// # Safety
     /// `map` must be Steam's live env map and `key` NUL-terminated for the
     /// duration of the call.
     #[cfg(not(target_os = "macos"))]
-    unsafe fn unset(self, map: *mut c_void, key: *const c_char) -> bool {
+    unsafe fn unset(self, map: *mut c_void, key: *const c_char) {
         match self {
-            Self::KeyValue(_) => false,
+            // SAFETY: the caller's contract; the value is a static C string.
+            Self::KeyValue(write) => unsafe { write(map, key, c"".as_ptr()) },
             // SAFETY: the caller's contract. The writer accepts a null value
             // in this mode only.
             Self::KeyValueSeparator(write) => unsafe {
@@ -128,8 +129,7 @@ impl EnvWriter {
                     core::ptr::null(),
                     UNSET_MODE,
                     vapor_forge_targets::unix::env_writer::PATH_SEPARATOR,
-                );
-                true
+                )
             },
         }
     }
@@ -261,15 +261,19 @@ pub(crate) unsafe extern "C" fn hk_build_spawn_env_block(
 
     let mut native_libs = None;
     if crate::capability::is_ready(crate::capability::Capability::LaunchEnvironment)
-        && !game_id.is_null()
         && !env_map.is_null()
     {
-        // BuildSpawnEnvBlock forks and executes the child while the original call
-        // is active. Update its input map before Steam snapshots the environment.
-        // SAFETY: both pointers were validated above and belong to this invocation.
-        let injected = unsafe { inject_spawn_environment(game_id, env_map) };
-        native_libs = injected.native_libs;
-        if !injected.audit_set {
+        let mut audit_set = false;
+        if !game_id.is_null() {
+            // BuildSpawnEnvBlock forks and executes the child while the original
+            // call is active. Update its input map before Steam snapshots the
+            // environment.
+            // SAFETY: both pointers were validated above and belong to this invocation.
+            let injected = unsafe { inject_spawn_environment(game_id, env_map) };
+            native_libs = injected.native_libs;
+            audit_set = injected.audit_set;
+        }
+        if !audit_set {
             // SAFETY: env_map is this invocation's live map.
             unsafe { drop_inherited_audit(env_map) };
         }
@@ -315,21 +319,34 @@ struct SpawnInjection {
     audit_set: bool,
 }
 
-/// The game inherits LD_AUDIT from the process that starts it: the client's
-/// own audit modules would then be loaded into every game process. Remove it
-/// unless this launch set the Proton helper.
+/// The child inherits LD_AUDIT from the process that starts it, which may
+/// still list Vapor Forge's audit library. Set it to the client's list without
+/// Vapor Forge's entries, or remove it when nothing else is listed, unless
+/// this launch set the Proton helper.
 ///
 /// # Safety
 /// `env_map` must be the live map of the active BuildSpawnEnvBlock call.
 #[cfg(not(target_os = "macos"))]
 unsafe fn drop_inherited_audit(env_map: *mut c_void) {
+    use vapor_forge_core::audit_list::without_own_audit_entries;
+
     let Some(writer) = env_writer() else {
         return;
     };
-    // SAFETY: the caller's contract; the key is a static C string.
-    if unsafe { writer.unset(env_map, c"LD_AUDIT".as_ptr()) } {
+    let current = std::env::var_os("LD_AUDIT").unwrap_or_default();
+    let kept = without_own_audit_entries(current.as_encoded_bytes());
+    if kept.is_empty() {
+        // SAFETY: the caller's contract; the key is a static C string.
+        unsafe { writer.unset(env_map, c"LD_AUDIT".as_ptr()) };
         debug!("launch environment: inherited LD_AUDIT removed");
+        return;
     }
+    let Ok(value) = std::ffi::CString::new(kept) else {
+        return;
+    };
+    // SAFETY: the caller's contract; both strings are NUL-terminated.
+    unsafe { writer.write(env_map, c"LD_AUDIT".as_ptr(), value.as_ptr()) };
+    debug!(value = %value.to_string_lossy(), "launch environment: LD_AUDIT kept without Vapor Forge");
 }
 
 /// The macOS client is not loaded through LD_AUDIT, so there is nothing to

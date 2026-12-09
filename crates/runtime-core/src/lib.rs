@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod audit_list;
 pub mod paths;
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};

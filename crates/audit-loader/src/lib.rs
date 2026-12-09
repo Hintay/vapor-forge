@@ -20,9 +20,10 @@ mod macos_relaunch;
 
 #[cfg(target_os = "linux")]
 mod linux_audit {
-    use core::ffi::{c_char, c_uint, c_void};
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::ffi::{c_char, c_uint, c_void, CStr};
+    use std::path::{Path, PathBuf};
 
+    use vapor_forge_core::audit_list::without_own_audit_entries;
     use vapor_forge_diagnostics::{log_cstr, log_early};
     use vapor_forge_memory::is_steam_target_name;
 
@@ -78,9 +79,12 @@ mod linux_audit {
         // module, so other processes get no audit callbacks. The variable
         // itself stays in their environment and still reaches the client
         // through Steam's launcher chain.
-        if version == 0 || !is_steam_client_process() {
+        if version == 0 {
+            return 0;
+        }
+        if !is_steam_client_process() {
             if is_launcher_service_process() {
-                clear_audit_env_for_launcher_service();
+                remove_own_entries_for_launcher_service();
             }
             return 0;
         }
@@ -119,8 +123,8 @@ mod linux_audit {
 
             // SAFETY: bounded read of loader-owned C string.
             let module_name = unsafe { bounded_cstr_to_string(name, 4096) };
-            if module_name.as_deref().is_some_and(is_steam_target_name) {
-                trace("la_objopen: Steam target module observed");
+            if audit_trace_enabled() && module_name.as_deref().is_some_and(is_steam_target_name) {
+                log_early("la_objopen: Steam target module observed");
             }
             let target_kind = module_name
                 .as_deref()
@@ -147,12 +151,12 @@ mod linux_audit {
         // is the reliable signal that all pending relocations are done.
 
         // The client copies its environment for the processes it starts
-        // before it loads its modules, so the variable has to go before its
-        // main runs. Only the client the bootstrap re-executed carries the
-        // bootstrap's recursion guard; the bootstrap itself must pass the
-        // variable on.
-        if std::env::var_os(STEAMRT_RECURSION_GUARD_ENV).is_some_and(|value| !value.is_empty()) {
-            clear_audit_env_for_steam();
+        // before it loads its modules, so the entries have to go before its
+        // main runs, while it is still single-threaded. The steamrt bootstrap
+        // is a `steam` binary too and must pass them on to the client it
+        // re-executes.
+        if !is_steamrt_bootstrap() {
+            remove_own_entries_for_client();
         }
     }
 
@@ -177,7 +181,6 @@ mod linux_audit {
         }
         use vapor_forge_hooks::{ensure_runtime_initialized, install_hook_batch, HookBatch};
 
-        clear_audit_env_for_steam();
         if !ensure_runtime_initialized() {
             log_early("la_activity: runtime initialization rejected; hooks disabled");
             return;
@@ -190,81 +193,119 @@ mod linux_audit {
         }
     }
 
-    fn clear_audit_env_for_steam() {
-        static CLEARED: AtomicBool = AtomicBool::new(false);
-        if CLEARED.swap(true, Ordering::AcqRel) {
-            return;
-        }
-
-        // Called in la_preinit for a client started by the steamrt
-        // bootstrap, otherwise once the client loads its modules. The
-        // bootstrap is also a `steam` binary and re-executes the client,
-        // which must still inherit the variable.
-        //
-        // This module's libc is a separate copy whose environment points at
-        // the same initial array as the client's. The removal edits that
-        // array in place, so the client sees it until its own libc moves the
-        // environment elsewhere on a later setenv.
-
-        // SAFETY: The audit module is already loaded in this process, so
-        // removing the variable only stops child processes from inheriting it.
-        if unsafe { libc::unsetenv(c"LD_AUDIT".as_ptr()) } == 0 {
-            log_early("audit: cleared inherited LD_AUDIT");
-        } else {
-            log_early("audit: failed to clear inherited LD_AUDIT");
+    fn remove_own_entries_for_client() {
+        match remove_own_audit_entries() {
+            Removal::Unchanged => {}
+            Removal::Removed => log_early("audit: removed Vapor Forge from inherited LD_AUDIT"),
+            Removal::Failed => log_early("audit: failed to remove Vapor Forge from LD_AUDIT"),
         }
     }
 
     /// pressure-vessel's launcher service starts on the bootstrap's side of
     /// the container and runs what the client asks to run outside it: games,
     /// Proton's shader and prefix tasks, system helpers. It is not on the way
-    /// to the client, so it drops the variable for everything it starts.
-    ///
-    /// ld.so calls la_version before this process's own libc starts, and both
-    /// libc copies then share the initial environment array, so the removal
-    /// is what the service's libc later sees.
-    fn clear_audit_env_for_launcher_service() {
-        // SAFETY: the module is about to be unloaded from this process; the
-        // removal only stops the service's children from inheriting it.
-        if unsafe { libc::unsetenv(c"LD_AUDIT".as_ptr()) } == 0 {
-            trace("audit: cleared LD_AUDIT for the launcher service");
-        } else {
-            log_early("audit: failed to clear LD_AUDIT for the launcher service");
+    /// to the client, so it drops the entries for everything it starts.
+    fn remove_own_entries_for_launcher_service() {
+        match remove_own_audit_entries() {
+            Removal::Unchanged => {}
+            Removal::Removed => {
+                trace("audit: removed Vapor Forge from the launcher service's LD_AUDIT")
+            }
+            Removal::Failed => log_early(
+                "audit: failed to remove Vapor Forge from the launcher service's LD_AUDIT",
+            ),
         }
     }
 
-    fn current_executable() -> Option<String> {
-        static EXECUTABLE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    enum Removal {
+        Unchanged,
+        Removed,
+        Failed,
+    }
+
+    /// Take this library's entries out of LD_AUDIT, keeping other audit
+    /// libraries.
+    ///
+    /// This module's libc is a separate copy whose environment starts out as
+    /// the same array, holding the same strings, as the process's own libc.
+    /// The value is shortened in place inside its existing string, so the
+    /// process sees the change even after its libc has moved the array. A
+    /// value left empty is then unset, which reaches the process while the
+    /// array is still shared; an empty LD_AUDIT loads nothing either way.
+    fn remove_own_audit_entries() -> Removal {
+        // SAFETY: the key is a static C string. Called from la_version or
+        // la_preinit, before the process's main runs and while it has one
+        // thread, so nothing else reads or writes the environment.
+        let value = unsafe { libc::getenv(c"LD_AUDIT".as_ptr()) };
+        if value.is_null() {
+            return Removal::Unchanged;
+        }
+        // SAFETY: getenv returned a NUL-terminated string in the environment.
+        let current = unsafe { CStr::from_ptr(value) }.to_bytes();
+        let kept = without_own_audit_entries(current);
+        if kept == current {
+            return Removal::Unchanged;
+        }
+        // SAFETY: `kept` is no longer than the current value, so it and its
+        // terminator fit in the writable environment string getenv points
+        // into. The single-threaded contract above still holds.
+        unsafe {
+            core::ptr::copy_nonoverlapping(kept.as_ptr(), value.cast::<u8>(), kept.len());
+            *value.add(kept.len()) = 0;
+        }
+        if kept.is_empty() {
+            // SAFETY: as above.
+            if unsafe { libc::unsetenv(c"LD_AUDIT".as_ptr()) } != 0 {
+                return Removal::Failed;
+            }
+        }
+        Removal::Removed
+    }
+
+    fn current_executable() -> Option<&'static Path> {
+        static EXECUTABLE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
         EXECUTABLE
-            .get_or_init(|| {
-                std::fs::read_link("/proc/self/exe")
-                    .ok()
-                    .and_then(|executable| executable.into_os_string().into_string().ok())
-            })
-            .clone()
+            .get_or_init(|| std::fs::read_link("/proc/self/exe").ok())
+            .as_deref()
     }
 
     /// Whether this process runs the Steam client executable. Launcher scripts
     /// are named `steam` too; their executed image is the interpreter, so
     /// /proc/self/exe excludes them.
     fn is_steam_client_process() -> bool {
-        current_executable().is_some_and(|path| is_steam_executable_path(&path))
+        current_executable().is_some_and(is_steam_executable_path)
     }
 
     fn is_launcher_service_process() -> bool {
-        current_executable().is_some_and(|path| is_launcher_service_path(&path))
+        current_executable().is_some_and(is_launcher_service_path)
     }
 
-    fn is_steam_executable_path(path: &str) -> bool {
-        path.rsplit('/').next() == Some("steam")
+    /// The steamrt bootstrap runs from a `steamrt*` directory and re-executes
+    /// the same binary as the client with its recursion guard set.
+    fn is_steamrt_bootstrap() -> bool {
+        let guarded =
+            std::env::var_os(STEAMRT_RECURSION_GUARD_ENV).is_some_and(|value| !value.is_empty());
+        !guarded && current_executable().is_some_and(is_steamrt_path)
+    }
+
+    fn is_steam_executable_path(path: &Path) -> bool {
+        path.file_name().is_some_and(|name| name == "steam")
+    }
+
+    fn is_steamrt_path(path: &Path) -> bool {
+        path.parent()
+            .and_then(Path::file_name)
+            .is_some_and(|dir| dir.as_encoded_bytes().starts_with(b"steamrt"))
     }
 
     /// The service is installed as `steam-runtime-launcher-service` and, in the
     /// pressure-vessel runtime, as a per-architecture
     /// `<multiarch tuple>-srt-launcher-service`.
-    fn is_launcher_service_path(path: &str) -> bool {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        name == "steam-runtime-launcher-service" || name.ends_with("-srt-launcher-service")
+    fn is_launcher_service_path(path: &Path) -> bool {
+        path.file_name().is_some_and(|name| {
+            name == "steam-runtime-launcher-service"
+                || name.as_encoded_bytes().ends_with(b"-srt-launcher-service")
+        })
     }
 
     unsafe fn bounded_cstr_to_string(ptr: *const c_char, max_len: usize) -> Option<String> {
@@ -294,42 +335,55 @@ mod linux_audit {
 
     #[cfg(test)]
     mod tests {
-        use super::{is_launcher_service_path, is_steam_executable_path};
+        use std::path::Path;
+
+        use super::{is_launcher_service_path, is_steam_executable_path, is_steamrt_path};
 
         #[test]
         fn identifies_the_steam_client_executable() {
-            assert!(is_steam_executable_path(
-                "/home/deck/.local/share/Steam/ubuntu12_32/steam"
-            ));
-            assert!(is_steam_executable_path(
-                "/home/deck/.local/share/Steam/steamrt64/steam"
-            ));
-            assert!(is_steam_executable_path("steam"));
-            assert!(!is_steam_executable_path("/usr/bin/steam.sh"));
-            assert!(!is_steam_executable_path("/usr/bin/steamwebhelper"));
-            assert!(!is_steam_executable_path(
+            let is_client = |path: &str| is_steam_executable_path(Path::new(path));
+            assert!(is_client("/home/deck/.local/share/Steam/ubuntu12_32/steam"));
+            assert!(is_client("/home/deck/.local/share/Steam/steamrt64/steam"));
+            assert!(is_client("steam"));
+            assert!(!is_client("/usr/bin/steam.sh"));
+            assert!(!is_client("/usr/bin/steamwebhelper"));
+            assert!(!is_client(
                 "/home/deck/.local/share/Steam/steamrt64/steamwebhelper"
             ));
         }
 
         #[test]
+        fn identifies_the_steamrt_directories() {
+            let in_steamrt = |path: &str| is_steamrt_path(Path::new(path));
+            assert!(in_steamrt("/home/deck/.local/share/Steam/steamrt64/steam"));
+            assert!(in_steamrt(
+                "/home/deck/.local/share/Steam/steamrtarm64/steam"
+            ));
+            assert!(!in_steamrt(
+                "/home/deck/.local/share/Steam/ubuntu12_32/steam"
+            ));
+            assert!(!in_steamrt("steam"));
+        }
+
+        #[test]
         fn identifies_the_launcher_service() {
-            assert!(is_launcher_service_path(
+            let is_service = |path: &str| is_launcher_service_path(Path::new(path));
+            assert!(is_service(
                 "/home/deck/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt/\
                  pressure-vessel/libexec/steam-runtime-tools-0/x86_64-linux-gnu-srt-launcher-service"
             ));
-            assert!(is_launcher_service_path(
+            assert!(is_service(
                 "/usr/libexec/steam-runtime-tools-0/i386-linux-gnu-srt-launcher-service"
             ));
-            assert!(is_launcher_service_path(
+            assert!(is_service(
                 "/home/deck/.local/share/Steam/ubuntu12_32/steam-runtime/amd64/usr/bin/\
                  steam-runtime-launcher-service"
             ));
-            assert!(!is_launcher_service_path(
+            assert!(!is_service(
                 "/home/deck/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt/\
                  pressure-vessel/bin/steam-runtime-launch-client"
             ));
-            assert!(!is_launcher_service_path(
+            assert!(!is_service(
                 "/usr/libexec/steam-runtime-tools-0/x86_64-linux-gnu-srt-bwrap"
             ));
         }
