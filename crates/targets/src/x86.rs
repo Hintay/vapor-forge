@@ -17,6 +17,14 @@ pub(crate) fn written_registers(
     factory: &mut InstructionInfoFactory,
     instruction: &Instruction,
 ) -> Vec<Register> {
+    writes(factory, instruction).collect()
+}
+
+/// [`written_registers`] without collecting them.
+pub(crate) fn writes<'a>(
+    factory: &'a mut InstructionInfoFactory,
+    instruction: &Instruction,
+) -> impl Iterator<Item = Register> + 'a {
     factory
         .info(instruction)
         .used_registers()
@@ -31,7 +39,6 @@ pub(crate) fn written_registers(
             )
         })
         .map(|used| used.register().full_register())
-        .collect()
 }
 
 /// Whether any operand is an immediate whose sign-extended 64-bit value is

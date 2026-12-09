@@ -80,14 +80,22 @@ impl Image<'_> {
                     .collect()
             }
             Abi::Itanium => {
-                let mut vtables: Vec<Vtable> = self
-                    .typeinfos(class)
-                    .into_iter()
-                    .flat_map(|typeinfo| self.itanium_vtables(typeinfo))
-                    .collect();
-                vtables.sort_unstable_by_key(|vtable| vtable.address);
-                vtables.dedup();
-                vtables
+                let cached = self.vtables.borrow().get(class).cloned();
+                let vtables = cached.unwrap_or_else(|| {
+                    let mut vtables: Vec<Vtable> = self
+                        .typeinfos(class)
+                        .into_iter()
+                        .flat_map(|typeinfo| self.itanium_vtables(typeinfo))
+                        .collect();
+                    vtables.sort_unstable_by_key(|vtable| vtable.address);
+                    vtables.dedup();
+                    let vtables: std::rc::Rc<[Vtable]> = vtables.into();
+                    self.vtables
+                        .borrow_mut()
+                        .insert(class.to_owned(), vtables.clone());
+                    vtables
+                });
+                vtables.to_vec()
             }
         }
     }

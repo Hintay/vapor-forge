@@ -9,6 +9,7 @@
 //! a later `add` to the object), and the `adr` ld64 relaxes a pair into.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpKind,
@@ -18,7 +19,7 @@ use iced_x86::{
 use super::{Abi, Arch, Image};
 use crate::arm64::{self, Insn};
 use crate::code_search::{functions_containing, rip_lea_target};
-use crate::x86::{near_call_target, written_registers};
+use crate::x86::{near_call_target, writes};
 
 /// One fact the walk reports, in instruction order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -234,13 +235,34 @@ impl<A: Join, B: Join> Join for (A, B) {
     }
 }
 
+/// Hashes an address key with one multiplication; the table's control
+/// bytes come from the high bits, which the product mixes.
+#[derive(Default)]
+struct AddressHasher(u64);
+
+impl Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
 /// Register state carried along forward branches. A straight-line walk
 /// would carry an epilogue's restores into the code laid out after it;
 /// instead a branch target starts from the state the branches to it had,
 /// and code reached only indirectly (a switch case) from the state at the
 /// last indirect jump.
 struct Flow<S> {
-    pending: HashMap<u64, S>,
+    pending: HashMap<u64, S, BuildHasherDefault<AddressHasher>>,
     dispatch: Option<S>,
     alive: bool,
 }
@@ -248,7 +270,7 @@ struct Flow<S> {
 impl<S: Clone + Join> Flow<S> {
     fn new() -> Self {
         Self {
-            pending: HashMap::new(),
+            pending: HashMap::default(),
             dispatch: None,
             alive: true,
         }
@@ -716,7 +738,7 @@ fn track_pic(
     if state.values.iter().all(Option::is_none) {
         return;
     }
-    for register in written_registers(factory, instruction) {
+    for register in writes(factory, instruction) {
         if let Some(index) = gpr32_index(register) {
             state.values[index] = None;
         }

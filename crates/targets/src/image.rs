@@ -140,6 +140,10 @@ pub struct Image<'a> {
     references: OnceCell<References>,
     msvc_vtables: OnceCell<Vec<RttiVtable>>,
     interfaces: RefCell<HashMap<String, Option<Rc<Interface>>>>,
+    /// Itanium vtables by class name.
+    vtables: RefCell<HashMap<String, Rc<[Vtable]>>>,
+    /// [`Self::strings`] by text.
+    strings: RefCell<HashMap<String, Rc<[u64]>>>,
 }
 
 impl<'a> Image<'a> {
@@ -356,6 +360,8 @@ impl<'a> Image<'a> {
             references: OnceCell::new(),
             msvc_vtables: OnceCell::new(),
             interfaces: RefCell::default(),
+            vtables: RefCell::default(),
+            strings: RefCell::default(),
         }
     }
 
@@ -458,16 +464,24 @@ impl<'a> Image<'a> {
     /// Addresses whose NUL-terminated string reads `text`: whole strings
     /// and the tails of longer ones a linker merged it into.
     pub fn strings(&self, text: &str) -> Vec<u64> {
+        if let Some(found) = self.strings.borrow().get(text) {
+            return found.to_vec();
+        }
         let mut needle = text.as_bytes().to_vec();
         needle.push(0);
-        self.segments
+        let found: Rc<[u64]> = self
+            .segments
             .iter()
             .flat_map(|segment| {
                 memchr::memmem::find_iter(segment.bytes, &needle)
                     .map(|at| segment.address + at as u64)
                     .collect::<Vec<_>>()
             })
-            .collect()
+            .collect();
+        self.strings
+            .borrow_mut()
+            .insert(text.to_owned(), found.clone());
+        found.to_vec()
     }
 
     /// Starts of the NUL-terminated strings ending in `suffix`.
@@ -492,7 +506,6 @@ impl<'a> Image<'a> {
     /// it points into the image.
     pub fn pointer_at(&self, slot: u64) -> Option<u64> {
         let target = match &self.pointers {
-            Pointers::Stored => self.signed_word_at(slot)? as u32 as u64,
             Pointers::Relocated(_) => {
                 let slot = u32::try_from(slot).ok()?;
                 let relocated = self.relocated();
@@ -501,17 +514,48 @@ impl<'a> Image<'a> {
                     .ok()?;
                 u64::from(relocated[index].1)
             }
-            Pointers::Chained => {
-                let raw = self.signed_word_at(slot)? as u64;
-                if raw >> 63 != 0 {
-                    return None;
-                }
-                raw & 0xF_FFFF_FFFF
-            }
-            Pointers::Based(base) => (self.signed_word_at(slot)? as u64).checked_sub(*base)?,
-            Pointers::Loaded { slide, mask } => (self.word_at(slot)? & mask).checked_sub(*slide)?,
+            _ => self.stored_pointer(self.read(slot, self.arch.word_size())?)?,
         };
         (target != 0 && self.segment_of(target).is_some()).then_some(target)
+    }
+
+    /// The low four bytes every stored pointer to `target` begins with, when
+    /// they follow from `target` alone.
+    fn stored_low_word(&self, target: u64) -> Option<u32> {
+        let raw = match &self.pointers {
+            Pointers::Stored | Pointers::Chained => target,
+            Pointers::Based(base) => target.wrapping_add(*base),
+            Pointers::Loaded { slide, mask } if *mask as u32 == u32::MAX => {
+                target.wrapping_add(*slide)
+            }
+            Pointers::Loaded { .. } | Pointers::Relocated(_) => return None,
+        };
+        Some(raw as u32)
+    }
+
+    /// The address a stored pointer `word` holds, unchecked; `None` for an
+    /// image whose pointers are relocation entries, or a Mach-O bind.
+    fn stored_pointer(&self, word: &[u8]) -> Option<u64> {
+        let (signed, unsigned) = match word.len() {
+            4 => {
+                let word = word.try_into().ok()?;
+                (
+                    i64::from(i32::from_le_bytes(word)) as u64,
+                    u64::from(u32::from_le_bytes(word)),
+                )
+            }
+            _ => {
+                let word = u64::from_le_bytes(word.try_into().ok()?);
+                (word, word)
+            }
+        };
+        match &self.pointers {
+            Pointers::Stored => Some(signed as u32 as u64),
+            Pointers::Relocated(_) => None,
+            Pointers::Chained => (signed >> 63 == 0).then_some(signed & 0xF_FFFF_FFFF),
+            Pointers::Based(base) => signed.checked_sub(*base),
+            Pointers::Loaded { slide, mask } => (unsigned & mask).checked_sub(*slide),
+        }
     }
 
     /// The function a code pointer at `slot` holds.
@@ -545,7 +589,11 @@ impl<'a> Image<'a> {
                 .map(|&(slot, _)| u64::from(slot))
                 .collect();
         }
+        if target == 0 || self.segment_of(target).is_none() {
+            return Vec::new();
+        }
         let word = self.arch.word_size();
+        let low_word = self.stored_low_word(target);
         // A mapped image holds relocated pointers only in the segments the
         // loader wrote to.
         let loaded = matches!(self.pointers, Pointers::Loaded { .. });
@@ -556,12 +604,23 @@ impl<'a> Image<'a> {
             .filter(|segment| !segment.executable && (!loaded || segment.writable))
         {
             let first = segment.address.next_multiple_of(word as u64);
-            let mut slot = first;
-            while slot + word as u64 <= segment.address + segment.bytes.len() as u64 {
-                if self.pointer_at(slot) == Some(target) {
-                    out.push(slot);
+            let skip = (first - segment.address) as usize;
+            let Some(words) = segment.bytes.get(skip..) else {
+                continue;
+            };
+            let at = |offset: usize| {
+                (offset % word == 0
+                    && words
+                        .get(offset..offset + word)
+                        .and_then(|bytes| self.stored_pointer(bytes))
+                        == Some(target))
+                .then_some(first + offset as u64)
+            };
+            match low_word {
+                Some(low) => {
+                    out.extend(memchr::memmem::find_iter(words, &low.to_le_bytes()).filter_map(at))
                 }
-                slot += word as u64;
+                None => out.extend((0..words.len()).step_by(word).filter_map(at)),
             }
         }
         out
