@@ -52,17 +52,8 @@ fn check_hotfix(registry: &TargetRegistry, module: &str, code: &CodeRegion) -> R
             None => located_target(registry, module, code, name)
                 .map_err(|error| format!("hotfix recipe {name:?}: {error}"))?,
         };
-        let offset = address
-            .checked_sub(code.base)
-            .ok_or_else(|| format!("hotfix target {name:?} resolved outside the module"))?;
-        vapor_forge_targets::unix::checks::check(
-            module,
-            crate::module_targets::unix::PLATFORM,
-            name,
-            code.bytes,
-            offset,
-        )
-        .map_err(|error| format!("hotfix target {name:?}: {error}"))?;
+        crate::module_targets::unix::check_target(module, code, name, address)
+            .map_err(|error| format!("hotfix target {name:?}: {error}"))?;
     }
     Ok(())
 }

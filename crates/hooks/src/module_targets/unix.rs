@@ -58,11 +58,7 @@ pub(crate) fn check_resolved_target(
     name: &str,
     address: usize,
 ) -> bool {
-    let Some(offset) = address.checked_sub(code.base) else {
-        error!(hook = name, "pattern resolved outside the module");
-        return false;
-    };
-    match vapor_forge_targets::unix::checks::check(module, PLATFORM, name, code.bytes, offset) {
+    match check_target(module, code, name, address) {
         Ok(()) => {
             debug!(hook = name, "pattern check passed");
             true
@@ -71,6 +67,72 @@ pub(crate) fn check_resolved_target(
             error!(hook = name, %error, "pattern check failed");
             false
         }
+    }
+}
+
+/// Check that `address` is target `name` of `module`: its body check, and
+/// its identity check where it has one.
+pub(crate) fn check_target(
+    module: &str,
+    code: &CodeRegion,
+    name: &str,
+    address: usize,
+) -> Result<(), String> {
+    let offset = address
+        .checked_sub(code.base)
+        .ok_or("resolved outside the module")?;
+    vapor_forge_targets::unix::checks::check(module, PLATFORM, name, code.bytes, offset)?;
+    identity_verdict(module, code, name, address)
+}
+
+/// Identity verdicts by code region, target and address. Recipe evaluation
+/// records them while it has the image; a target located otherwise reads
+/// the image on its first check.
+static IDENTITY: std::sync::Mutex<Vec<IdentityVerdict>> = std::sync::Mutex::new(Vec::new());
+
+/// Code region base, target, address and verdict.
+type IdentityVerdict = (usize, String, usize, Result<(), String>);
+
+fn identity_verdict(
+    module: &str,
+    code: &CodeRegion,
+    name: &str,
+    address: usize,
+) -> Result<(), String> {
+    if !vapor_forge_targets::unix::identity::applies(module, name) {
+        return Ok(());
+    }
+    let recorded = IDENTITY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(base, target, at, _)| *base == code.base && target == name && *at == address)
+        .map(|(.., verdict)| verdict.clone());
+    if let Some(verdict) = recorded {
+        return verdict;
+    }
+    let verdict = mapped_image(code).and_then(|(image, slide)| {
+        vapor_forge_targets::unix::identity::check(
+            &image,
+            module,
+            name,
+            (address as u64).wrapping_sub(slide),
+        )
+        .map(drop)
+    });
+    record_identity(code.base, name, address, verdict.clone());
+    verdict
+}
+
+fn record_identity(base: usize, name: &str, address: usize, verdict: Result<(), String>) {
+    let mut verdicts = IDENTITY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !verdicts
+        .iter()
+        .any(|(at_base, target, at, _)| *at_base == base && target == name && *at == address)
+    {
+        verdicts.push((base, name.to_owned(), address, verdict));
     }
 }
 
@@ -436,8 +498,21 @@ fn locate_module(
             })
     };
     let check = |name: &str, address: u64| {
-        let offset = absolute(address).ok_or("outside the module's code")? - code.base;
-        vapor_forge_targets::unix::checks::check(module, PLATFORM, name, code.bytes, offset)
+        let running = absolute(address).ok_or("outside the module's code")?;
+        vapor_forge_targets::unix::checks::check(
+            module,
+            PLATFORM,
+            name,
+            code.bytes,
+            running - code.base,
+        )?;
+        if !vapor_forge_targets::unix::identity::applies(module, name) {
+            return Ok(());
+        }
+        let verdict =
+            vapor_forge_targets::unix::identity::check(&image, module, name, address).map(drop);
+        record_identity(code.base, name, running, verdict.clone());
+        verdict
     };
     let patterns = |name: &str| {
         let entry = registry

@@ -275,6 +275,23 @@ mod x86_64 {
         assert!(image.interface("IClientApps").is_err());
     }
 
+    #[test]
+    fn identity_names_the_method_a_proxy_serializes() {
+        use crate::names::PROXY_GET_STEAM_ID;
+        use crate::unix::identity;
+
+        let sample = sample();
+        let image = image(&sample);
+        assert!(identity::check(&image, "steamclient", PROXY_GET_STEAM_ID, sample.at[6]).is_ok());
+        // Another method's wrapper of the same interface.
+        assert_eq!(
+            identity::check(&image, "steamclient", PROXY_GET_STEAM_ID, sample.at[7]),
+            Err("serializes IClientUser::GetAppOwnershipInfo, not GetSteamID".to_owned())
+        );
+        // Not a proxy wrapper.
+        assert!(identity::check(&image, "steamclient", PROXY_GET_STEAM_ID, sample.at[1]).is_err());
+    }
+
     /// The sample as the loader maps it at `BASE`: an ELF header and program
     /// headers, the segments at their addresses, pointers relocated and the
     /// data covered by `PT_GNU_RELRO`, and an `.eh_frame_hdr` for the

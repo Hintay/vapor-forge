@@ -71,9 +71,15 @@ impl Analysis<'_> {
             names::HTTP_START => Self::is_http_start,
             names::SPAWN_PROCESS => Self::is_spawn_process,
             names::IPC_DISPATCH => Self::is_ipc_dispatch,
-            names::IS_VISIBLE_IN_GAMES_LIST => Self::is_visible_in_games_list_shape,
-            names::FILL_IN_APP_OVERVIEW => Self::is_fill_in_app_overview,
-            names::GET_APP_BY_ID => Self::is_get_app_by_id,
+            names::IS_VISIBLE_IN_GAMES_LIST => |analysis, function| {
+                analysis.is_visible_in_games_list_shape(function) && analysis.has_steam_app_layout()
+            },
+            names::FILL_IN_APP_OVERVIEW => |analysis, function| {
+                analysis.is_fill_in_app_overview(function) && analysis.has_steam_app_layout()
+            },
+            names::GET_APP_BY_ID => |analysis, function| {
+                analysis.is_get_app_by_id(function) && analysis.has_steam_app_layout()
+            },
             names::UI_RUN_FRAME => Self::is_app_controller_run_frame,
             names::MARK_APP_CHANGE => Self::is_mark_app_change,
             names::CUSER_GET_STEAM_ID => Self::is_member_copy,
@@ -787,6 +793,12 @@ impl Analysis<'_> {
         switch
             && self.is_virtual_of(super::IPC_SERVER_TYPE, function)
             && self.reads_arguments(function, &[1, 2, 3])
+    }
+
+    /// The `CSteamApp` getters read the fields the library hooks use at the
+    /// offsets they use them at.
+    fn has_steam_app_layout(&self) -> bool {
+        crate::steam_app::check_layout(&self.image).is_ok()
     }
 
     /// Hides a few AppIDs by number and tests the app's type bits at +0x14.

@@ -26,6 +26,8 @@ pub mod msvc_vtable;
 pub mod names;
 pub mod recipe;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
+pub mod steam_app;
+#[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod unix;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod windows;

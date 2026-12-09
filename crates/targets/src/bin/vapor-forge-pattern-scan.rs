@@ -379,6 +379,7 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
     };
     let report = resolve_and_report(module, path, &data, &code, platform, &variants, patterns)?;
     let mut failed = report.failure_count() > 0;
+    failed |= scan_identity(module, &data, &code, &report)?;
     let resolved: HashMap<_, _> = resolved_targets(&report).collect();
 
     if module == "steamclient" {
@@ -525,6 +526,32 @@ fn scan_recipe_coverage(module: &str, platform: Architecture, patterns: &Pattern
         }
     }
     failed
+}
+
+/// Check the identity of every resolved target that has an identity check,
+/// as the runtime does. Returns true when any fails.
+fn scan_identity(
+    module: &str,
+    data: &[u8],
+    code: &CodeView<'_>,
+    report: &ModuleScanReport,
+) -> Result<bool, String> {
+    let image = Image::parse(data)?;
+    let mut failed = false;
+    for (name, offset) in resolved_targets(report) {
+        if !unix::identity::applies(module, name) {
+            continue;
+        }
+        let label = format!("{name} identity");
+        match unix::identity::check(&image, module, name, code.vaddr + offset as u64) {
+            Ok(detail) => println!("  OK   {label:<58} {detail}"),
+            Err(error) => {
+                failed = true;
+                println!("  FAIL {label:<58} required ({error})");
+            }
+        }
+    }
+    Ok(failed)
 }
 
 /// Resolved entries of a report, in pattern order.
@@ -703,6 +730,7 @@ fn scan_arm64_module(
     );
     let report = resolve_and_report(module, path, data, &code, platform, &variants, patterns)?;
     let mut failed = report.failure_count() > 0;
+    failed |= scan_identity(module, data, &code, &report)?;
     let resolved: Vec<_> = resolved_targets(&report).collect();
     let target = |name: &str| {
         resolved

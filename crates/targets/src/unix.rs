@@ -13,6 +13,7 @@ pub mod cuser_adapter;
 pub mod engine_work_item_site;
 pub mod env_writer;
 pub mod http;
+pub mod identity;
 pub mod vtable_scan;
 
 use std::cell::RefCell;
@@ -386,7 +387,8 @@ pub fn scan_recipes(
     };
     let check = |name: &str, address: u64| {
         let offset = offset(address).ok_or("outside the scanned code")?;
-        crate::unix::checks::check(module, platform, name, code.bytes, offset)
+        crate::unix::checks::check(module, platform, name, code.bytes, offset)?;
+        crate::unix::identity::check(&image, module, name, address).map(drop)
     };
     let located = locate(&image, table, module, &check, patterns);
     let copies = check_copies(&image, table, module, &check, &located);

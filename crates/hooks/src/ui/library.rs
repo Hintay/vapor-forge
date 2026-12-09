@@ -326,6 +326,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn steam_app_fields_are_the_ones_the_layout_check_proves() {
+        let wide = cfg!(target_pointer_width = "64");
+        for (field, offset) in [
+            ("app_id", CSteamApp::APP_ID_OFFSET),
+            ("app_state_flags", CSteamApp::APP_STATE_FLAGS_OFFSET),
+            ("ownership_flags", CSteamApp::OWNERSHIP_FLAGS_OFFSET),
+            ("purchased_time", CSteamApp::PURCHASED_TIME_OFFSET),
+        ] {
+            assert_eq!(
+                vapor_forge_targets::steam_app::expected_offset(field, wide),
+                Some(offset as i64),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
     fn reset_invalidates_a_drained_removal_before_touching_the_app() {
         let mut state = Removals {
             generation: 0,

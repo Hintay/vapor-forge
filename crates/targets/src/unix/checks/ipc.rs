@@ -74,18 +74,18 @@ macro_rules! with_ipc_checks_x86 {
             ),
             BodyCheck::new(
                 "IClientAppManager::IsAppDlcInstalled",
-                |code, offset| $crate::unix::checks::ipc::app_argument_x86($bits, code, offset),
-                "reads the app id argument",
+                |code, offset| $crate::unix::checks::ipc::dlc_installed_x86($bits, code, offset),
+                "reads the app and DLC ids",
             ),
             BodyCheck::new(
                 "IClientAppManager::BIsDlcEnabled",
-                |code, offset| $crate::unix::checks::ipc::app_argument_x86($bits, code, offset),
-                "reads the app id argument",
+                |code, offset| $crate::unix::checks::ipc::dlc_enabled_x86($bits, code, offset),
+                "clears the out flag + compares the app and DLC ids",
             ),
             BodyCheck::new(
                 "CSteamEngine::GetAppID",
                 |code, offset| $crate::unix::checks::ipc::member_lookup_x86($bits, code, offset),
-                "leaf member lookup through this",
+                "leaf pipe lookup through this, -1 for a free slot",
             ),
             BodyCheck::new(
                 "CUser::GetSteamID",
@@ -171,18 +171,18 @@ macro_rules! with_ipc_checks_arm64 {
             ),
             BodyCheck::new(
                 "IClientAppManager::IsAppDlcInstalled",
-                $crate::unix::checks::ipc::app_argument_arm64,
-                "reads the app id argument",
+                $crate::unix::checks::ipc::dlc_installed_arm64,
+                "reads the app and DLC ids",
             ),
             BodyCheck::new(
                 "IClientAppManager::BIsDlcEnabled",
-                $crate::unix::checks::ipc::app_argument_arm64,
-                "reads the app id argument",
+                $crate::unix::checks::ipc::dlc_enabled_arm64,
+                "clears the out flag + compares the app and DLC ids",
             ),
             BodyCheck::new(
                 "CSteamEngine::GetAppID",
                 $crate::unix::checks::ipc::member_lookup_arm64,
-                "leaf member lookup through this",
+                "leaf pipe lookup through this, -1 for a free slot",
             ),
             BodyCheck::new(
                 "CUser::GetSteamID",
@@ -299,36 +299,267 @@ pub(crate) fn config_store_arm64(
     Some(Evidence::required([("config-store uint64 ABI", complete)]))
 }
 
-/// The DLC checks take `(this, app id, …)`. i686 builds that keep a frame
-/// pointer read the app id at `[ebp + 0xc]`, where argument tracing does not
-/// follow it.
-pub(crate) fn app_argument_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
-    let traced = arg_flow::trace(bits, code, offset, ARGUMENT_WINDOW)
-        .arguments_read
-        .contains(&1);
-    let framed = bits == 32 && {
-        let bytes = code.get(offset..code.len().min(offset.saturating_add(ARGUMENT_WINDOW)))?;
-        Decoder::with_ip(32, bytes, offset as u64, DecoderOptions::NONE)
-            .into_iter()
-            .take_while(|instruction| !instruction.is_invalid())
-            .any(|instruction| {
-                (0..instruction.op_count()).any(|operand| {
-                    instruction.op_kind(operand) == OpKind::Memory
-                        && instruction.memory_base() == Register::EBP
-                        && instruction.memory_index() == Register::None
-                        && instruction.memory_displacement32() == 0xC
-                })
-            })
+/// Bytes read from a DLC gate for its argument facts.
+const DLC_WINDOW: usize = 0x80;
+
+/// `IsAppDlcInstalled(this, app, dlc)` reads both ids.
+pub(crate) fn dlc_installed_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
+    let traced = arg_flow::trace(bits, code, offset, ARGUMENT_WINDOW).arguments_read;
+    let framed = framed_x86_arguments(bits, code, offset)?;
+    let reads = |argument: u8| traced.contains(&argument) || framed.contains(&argument);
+    Some(Evidence::required([
+        ("app id argument", reads(1)),
+        ("DLC id argument", reads(2)),
+    ]))
+}
+
+/// `BIsDlcEnabled(this, app, dlc, out)` clears `*out` and compares the two
+/// ids before anything else.
+pub(crate) fn dlc_enabled_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
+    let facts = X86ArgumentFacts::trace(bits, code, offset, DLC_WINDOW)?;
+    Some(Evidence::required([
+        ("out flag cleared", facts.cleared_bytes.contains(&3)),
+        ("app and DLC ids compared", facts.compares(1, 2)),
+    ]))
+}
+
+pub(crate) fn dlc_installed_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
+    let read = arm64::arguments_read(code, offset, ARGUMENT_WINDOW);
+    Some(Evidence::required([
+        ("app id argument", read.contains(&1)),
+        ("DLC id argument", read.contains(&2)),
+    ]))
+}
+
+pub(crate) fn dlc_enabled_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
+    let steps = arm64::trace(code, offset, DLC_WINDOW);
+    let from = |step: &arm64::Step, register: u8, argument: u8| {
+        step.origin(register) == Some(Origin::Argument(argument))
     };
-    Some(Evidence::required([("app id argument", traced || framed)]))
+    let cleared = steps.iter().any(|step| match step.insn {
+        Insn::Store {
+            rt,
+            rn,
+            offset: 0,
+            size: 1,
+            simd: false,
+        } => from(step, rn, 3) && (rt == ZERO_REGISTER || step.constant(rt) == Some(0)),
+        _ => false,
+    });
+    let compared = steps.iter().any(|step| match step.insn {
+        Insn::CmpReg { rn, rm } => {
+            (from(step, rn, 1) && from(step, rm, 2)) || (from(step, rn, 2) && from(step, rm, 1))
+        }
+        _ => false,
+    });
+    Some(Evidence::required([
+        ("out flag cleared", cleared),
+        ("app and DLC ids compared", compared),
+    ]))
 }
 
-pub(crate) fn app_argument_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
-    let read = arm64::arguments_read(code, offset, ARGUMENT_WINDOW).contains(&1);
-    Some(Evidence::required([("app id argument", read)]))
+/// The zero register, as a store's source.
+const ZERO_REGISTER: u8 = 31;
+
+/// Stack arguments an i686 body with a frame pointer reads as
+/// `[ebp + 8 + 4n]`, which argument tracing does not follow; empty on x64.
+fn framed_x86_arguments(bits: u32, code: &[u8], offset: usize) -> Option<Vec<u8>> {
+    if bits != 32 {
+        return Some(Vec::new());
+    }
+    let bytes = code.get(offset..code.len().min(offset.saturating_add(ARGUMENT_WINDOW)))?;
+    let mut read = Vec::new();
+    for instruction in Decoder::with_ip(32, bytes, offset as u64, DecoderOptions::NONE) {
+        if instruction.is_invalid() {
+            break;
+        }
+        for operand in 0..instruction.op_count() {
+            if instruction.op_kind(operand) == OpKind::Memory
+                && instruction.memory_base() == Register::EBP
+                && instruction.memory_index() == Register::None
+            {
+                let displacement = i64::from(instruction.memory_displacement32() as i32);
+                if displacement >= 8 && displacement % 4 == 0 {
+                    let argument = ((displacement - 8) / 4) as u8;
+                    if !read.contains(&argument) {
+                        read.push(argument);
+                    }
+                }
+            }
+        }
+    }
+    Some(read)
 }
 
-/// A leaf that reads through `this` and returns: no calls, and a return
+/// What straight-line x86 code does with its arguments: which pairs it
+/// compares and which it clears a byte through. Arguments are followed
+/// through register copies and through stack slots addressed from `esp` or
+/// a frame pointer; a call forgets the registers it may change.
+#[derive(Default)]
+struct X86ArgumentFacts {
+    compared: Vec<(u8, u8)>,
+    cleared_bytes: Vec<u8>,
+}
+
+impl X86ArgumentFacts {
+    fn compares(&self, first: u8, second: u8) -> bool {
+        self.compared
+            .iter()
+            .any(|&pair| pair == (first, second) || pair == (second, first))
+    }
+
+    fn trace(bits: u32, code: &[u8], offset: usize, window: usize) -> Option<Self> {
+        const SYSV: [Register; 4] = [Register::RDI, Register::RSI, Register::RDX, Register::RCX];
+        const CALLER_SAVED: [Register; 9] = [
+            Register::RAX,
+            Register::RCX,
+            Register::RDX,
+            Register::RSI,
+            Register::RDI,
+            Register::R8,
+            Register::R9,
+            Register::R10,
+            Register::R11,
+        ];
+        let bytes = code.get(offset..code.len().min(offset.saturating_add(window)))?;
+        let mut state = X86ArgumentState {
+            bits,
+            registers: if bits == 64 {
+                SYSV.iter().copied().zip(0..).collect()
+            } else {
+                Vec::new()
+            },
+            depth: 0,
+            frame: None,
+        };
+        let mut facts = Self::default();
+        for instruction in Decoder::with_ip(bits, bytes, offset as u64, DecoderOptions::NONE) {
+            if instruction.is_invalid() || instruction.flow_control() == FlowControl::Return {
+                break;
+            }
+            let destination = (instruction.op_count() > 0
+                && instruction.op0_kind() == OpKind::Register)
+                .then(|| instruction.op0_register().full_register());
+            match instruction.mnemonic() {
+                Mnemonic::Cmp => {
+                    if let (Some(first), Some(second)) =
+                        (state.value(&instruction, 0), state.value(&instruction, 1))
+                    {
+                        facts.compared.push((first, second));
+                    }
+                }
+                Mnemonic::Test => {}
+                Mnemonic::Mov if instruction.op0_kind() == OpKind::Memory => {
+                    let clears_byte = instruction.memory_size().size() == 1
+                        && instruction.memory_index() == Register::None
+                        && instruction.memory_displacement64() == 0
+                        && instruction.op1_kind() == OpKind::Immediate8
+                        && instruction.immediate(1) == 0;
+                    if let Some(argument) = clears_byte
+                        .then(|| state.held(instruction.memory_base().full_register()))
+                        .flatten()
+                    {
+                        facts.cleared_bytes.push(argument);
+                    }
+                }
+                Mnemonic::Push => state.depth += i64::from(bits / 8),
+                Mnemonic::Pop => {
+                    state.depth -= i64::from(bits / 8);
+                    state.forget(destination);
+                }
+                Mnemonic::Sub | Mnemonic::Add if destination == Some(Register::RSP) => {
+                    let amount = instruction.immediate(1) as u32 as i32 as i64;
+                    state.depth += if instruction.mnemonic() == Mnemonic::Sub {
+                        amount
+                    } else {
+                        -amount
+                    };
+                }
+                Mnemonic::Mov
+                    if destination == Some(Register::RBP)
+                        && instruction.op1_kind() == OpKind::Register
+                        && instruction.op1_register().full_register() == Register::RSP =>
+                {
+                    state.frame = Some(state.depth);
+                    state.forget(destination);
+                }
+                _ if matches!(
+                    instruction.flow_control(),
+                    FlowControl::Call | FlowControl::IndirectCall
+                ) =>
+                {
+                    let caller_saved = if bits == 64 {
+                        &CALLER_SAVED[..]
+                    } else {
+                        &CALLER_SAVED[..3]
+                    };
+                    state
+                        .registers
+                        .retain(|(held, _)| !caller_saved.contains(held));
+                }
+                mnemonic => {
+                    let copied = (mnemonic == Mnemonic::Mov)
+                        .then(|| state.value(&instruction, 1))
+                        .flatten();
+                    state.forget(destination);
+                    if let (Some(register), Some(argument)) = (destination, copied) {
+                        state.registers.push((register, argument));
+                    }
+                }
+            }
+        }
+        Some(facts)
+    }
+}
+
+/// Where [`X86ArgumentFacts::trace`] has the arguments.
+struct X86ArgumentState {
+    bits: u32,
+    /// Full registers holding an argument.
+    registers: Vec<(Register, u8)>,
+    /// Bytes pushed or reserved below the return address.
+    depth: i64,
+    /// The depth the frame pointer was set at.
+    frame: Option<i64>,
+}
+
+impl X86ArgumentState {
+    fn held(&self, register: Register) -> Option<u8> {
+        self.registers
+            .iter()
+            .find(|(held, _)| *held == register)
+            .map(|&(_, argument)| argument)
+    }
+
+    fn forget(&mut self, register: Option<Register>) {
+        if let Some(register) = register {
+            self.registers.retain(|(held, _)| *held != register);
+        }
+    }
+
+    /// The argument operand `operand` of `instruction` holds or addresses.
+    fn value(&self, instruction: &iced_x86::Instruction, operand: u32) -> Option<u8> {
+        match instruction.op_kind(operand) {
+            OpKind::Register => self.held(instruction.op_register(operand).full_register()),
+            OpKind::Memory if self.bits == 32 && instruction.memory_index() == Register::None => {
+                let word = 4;
+                let displacement = i64::from(instruction.memory_displacement32() as i32);
+                let above_return = match instruction.memory_base() {
+                    Register::ESP => displacement - self.depth - word,
+                    Register::EBP => displacement - self.frame? - word,
+                    _ => return None,
+                };
+                (above_return >= 0 && above_return % word == 0)
+                    .then(|| u8::try_from(above_return / word).ok())
+                    .flatten()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// `GetAppID` looks the calling pipe up in an engine map whose free slots
+/// hold -1: a leaf that reads through `this`, compares with -1 and returns
 /// within [`LOOKUP_WINDOW`] bytes. On x64 `this` is `rdi`; on x86 it is the
 /// first stack argument, wherever pushes in the prologue move it.
 pub(crate) fn member_lookup_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
@@ -336,6 +567,7 @@ pub(crate) fn member_lookup_x86(bits: u32, code: &[u8], offset: usize) -> Option
     let mut reads_rdi = false;
     let mut leaf = true;
     let mut returns = false;
+    let mut free_slot = false;
     for instruction in Decoder::with_ip(bits, bytes, offset as u64, DecoderOptions::NONE) {
         if instruction.is_invalid() {
             break;
@@ -355,6 +587,13 @@ pub(crate) fn member_lookup_x86(bits: u32, code: &[u8], offset: usize) -> Option
             instruction.op_kind(operand) == OpKind::Memory
                 && instruction.memory_base() == Register::RDI
         });
+        free_slot |= instruction.mnemonic() == Mnemonic::Cmp
+            && instruction.op_count() == 2
+            && matches!(
+                instruction.op1_kind(),
+                OpKind::Immediate8to32 | OpKind::Immediate32 | OpKind::Immediate8to64
+            )
+            && instruction.immediate(1) as u32 == u32::MAX;
     }
     let reads_this = match bits {
         64 => reads_rdi,
@@ -365,13 +604,14 @@ pub(crate) fn member_lookup_x86(bits: u32, code: &[u8], offset: usize) -> Option
     Some(Evidence::required([
         ("this read", reads_this),
         ("leaf", leaf),
+        ("free slot compare", free_slot),
         ("return", returns),
     ]))
 }
 
 /// The arm64 entry is a `this`-adjusting thunk into the lookup the engine
 /// also calls directly. The thunk's target, or the entry when it is not one,
-/// must be a leaf that reads through `this` and returns.
+/// must be a leaf that reads through `this`, compares with -1 and returns.
 pub(crate) fn member_lookup_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
     let target =
         crate::unix::cuser_adapter::arm64::adapter_thunk_target(code, offset).unwrap_or(offset);
@@ -381,10 +621,12 @@ pub(crate) fn member_lookup_arm64(code: &[u8], offset: usize) -> Option<Evidence
     let reads_this = reachable().any(|step| {
         matches!(step.insn, Insn::Load { rn, .. } if step.origin(rn) == Some(Origin::Argument(0)))
     });
+    let free_slot = reachable().any(|step| matches!(step.insn, Insn::CmpImm { imm: -1, .. }));
     let returns = reachable().any(|step| matches!(step.insn, Insn::Ret));
     Some(Evidence::required([
         ("this read", reads_this),
         ("leaf", leaf),
+        ("free slot compare", free_slot),
         ("return", returns),
     ]))
 }
@@ -552,42 +794,95 @@ mod tests {
     }
 
     #[test]
-    fn app_argument_x64_and_framed_x86() {
+    fn dlc_installed_reads_both_ids() {
         let x64 = assemble(64, |a| {
+            a.cmp(esi, edx)?;
+            a.sete(al)?;
+            a.ret()
+        });
+        assert!(complete(dlc_installed_x86(64, &x64, 0)));
+        let app_only = assemble(64, |a| {
             a.cmp(esi, 0)?;
             a.sete(al)?;
             a.ret()
         });
-        assert!(complete(app_argument_x86(64, &x64, 0)));
-        let ignores = assemble(64, |a| {
-            a.xor(eax, eax)?;
-            a.ret()
-        });
-        assert!(!complete(app_argument_x86(64, &ignores, 0)));
+        assert!(!complete(dlc_installed_x86(64, &app_only, 0)));
 
         let framed = assemble(32, |a| {
             a.push(ebp)?;
             a.mov(ebp, esp)?;
-            a.cmp(dword_ptr(ebp + 0xC), edi)?;
+            a.mov(eax, dword_ptr(ebp + 0x10))?;
+            a.cmp(dword_ptr(ebp + 0xC), eax)?;
             a.sete(al)?;
             a.pop(ebp)?;
             a.ret()
         });
-        assert!(complete(app_argument_x86(32, &framed, 0)));
+        assert!(complete(dlc_installed_x86(32, &framed, 0)));
     }
 
     #[test]
-    fn app_argument_on_arm64() {
+    fn dlc_enabled_clears_the_flag_and_compares_the_ids() {
+        let x64 = assemble(64, |a| {
+            a.push(rbx)?;
+            a.mov(ebx, edx)?;
+            a.test(rcx, rcx)?;
+            a.mov(rbp, rcx)?;
+            a.mov(byte_ptr(rcx), 0)?;
+            a.cmp(esi, ebx)?;
+            a.pop(rbx)?;
+            a.ret()
+        });
+        assert!(complete(dlc_enabled_x86(64, &x64, 0)));
+        // IsAppDlcInstalled compares the ids but has no flag to clear.
+        let installed = assemble(64, |a| {
+            a.cmp(esi, edx)?;
+            a.sete(al)?;
+            a.ret()
+        });
+        assert!(!complete(dlc_enabled_x86(64, &installed, 0)));
+
+        let framed = assemble(32, |a| {
+            a.push(ebp)?;
+            a.mov(ebp, esp)?;
+            a.push(edi)?;
+            a.mov(eax, dword_ptr(ebp + 0x14))?;
+            a.mov(edi, dword_ptr(ebp + 0x10))?;
+            a.mov(byte_ptr(eax), 0)?;
+            a.cmp(dword_ptr(ebp + 0xC), edi)?;
+            a.pop(edi)?;
+            a.pop(ebp)?;
+            a.ret()
+        });
+        assert!(complete(dlc_enabled_x86(32, &framed, 0)));
+
+        let frameless = assemble(32, |a| {
+            a.push(ebx)?;
+            a.sub(esp, 0x10)?;
+            a.mov(eax, dword_ptr(esp + 0x24))?;
+            a.mov(byte_ptr(eax), 0)?;
+            a.mov(edx, dword_ptr(esp + 0x1C))?;
+            a.cmp(edx, dword_ptr(esp + 0x20))?;
+            a.add(esp, 0x10)?;
+            a.pop(ebx)?;
+            a.ret()
+        });
+        assert!(complete(dlc_enabled_x86(32, &frameless, 0)));
+    }
+
+    #[test]
+    fn dlc_gates_on_arm64() {
+        // cmp w1, w2; cset w0, eq; ret
+        let installed = words(&[0x6B02_003F, 0x1A9F_17E0, 0xD65F_03C0]);
+        assert!(complete(dlc_installed_arm64(&installed, 0)));
+        assert!(!complete(dlc_enabled_arm64(&installed, 0)));
         // cmp w1, #0; cset w0, eq; ret
-        assert!(complete(app_argument_arm64(
+        assert!(!complete(dlc_installed_arm64(
             &words(&[0x7100_003F, 0x1A9F_17E0, 0xD65F_03C0]),
             0
         )));
-        // mov w0, #0; ret
-        assert!(!complete(app_argument_arm64(
-            &words(&[0x5280_0000, 0xD65F_03C0]),
-            0
-        )));
+        // strb wzr, [x3]; cmp w1, w2; cset w0, eq; ret
+        let enabled = words(&[0x3900_007F, 0x6B02_003F, 0x1A9F_17E0, 0xD65F_03C0]);
+        assert!(complete(dlc_enabled_arm64(&enabled, 0)));
     }
 
     #[test]
@@ -595,10 +890,16 @@ mod tests {
         let leaf = assemble(64, |a| {
             a.movsxd(rax, dword_ptr(rdi + 0x40))?;
             a.mov(esi, dword_ptr(rdi - 0x200))?;
+            a.cmp(eax, -1)?;
             a.xor(eax, eax)?;
             a.ret()
         });
         assert!(complete(member_lookup_x86(64, &leaf, 0)));
+        let getter = assemble(64, |a| {
+            a.mov(eax, dword_ptr(rdi + 0x40))?;
+            a.ret()
+        });
+        assert!(!complete(member_lookup_x86(64, &getter, 0)));
         let calls = assemble(64, |a| {
             a.mov(eax, dword_ptr(rdi + 0x10))?;
             a.call(0x1000u64)?;
@@ -617,6 +918,7 @@ mod tests {
         let direct = assemble(32, |a| {
             a.mov(eax, dword_ptr(esp + 4))?;
             a.mov(eax, dword_ptr(eax + 0x10))?;
+            a.cmp(eax, -1)?;
             a.ret()
         });
         assert!(complete(member_lookup_x86(32, &direct, 0)));
@@ -624,6 +926,7 @@ mod tests {
             a.push(ebx)?;
             a.mov(edx, dword_ptr(esp + 8))?;
             a.mov(eax, dword_ptr(edx + 0xD8))?;
+            a.cmp(eax, -1)?;
             a.pop(ebx)?;
             a.ret()
         });
@@ -641,14 +944,19 @@ mod tests {
             0xD503_201F,
             0xD503_201F,
         ];
-        // ldr w8, [x0, #0x130]; ldr w0, [x8, #0x14]; ret
-        let leaf = [0xB941_3008, 0xB940_1500, 0xD65F_03C0];
+        // ldr w8, [x0, #0x130]; cmn w8, #1; ldr w0, [x8, #0x14]; ret
+        let leaf = [0xB941_3008, 0x3100_051F, 0xB940_1500, 0xD65F_03C0];
         code.extend(leaf);
         assert!(complete(member_lookup_arm64(&words(&code), 0)));
         assert!(complete(member_lookup_arm64(&words(&leaf), 0)));
-        // ldr w8, [x0, #0x130]; bl; ret
+        // ldr w8, [x0, #0x130]; cmn w8, #1; bl; ret
         assert!(!complete(member_lookup_arm64(
-            &words(&[0xB941_3008, 0x9400_0000, 0xD65F_03C0]),
+            &words(&[0xB941_3008, 0x3100_051F, 0x9400_0000, 0xD65F_03C0]),
+            0
+        )));
+        // ldr w0, [x0, #0x130]; ret
+        assert!(!complete(member_lookup_arm64(
+            &words(&[0xB941_3000, 0xD65F_03C0]),
             0
         )));
     }
