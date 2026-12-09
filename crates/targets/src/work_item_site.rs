@@ -34,6 +34,9 @@ const WINDOW: usize = 0x200;
 /// Bytes searched backwards for the i686 PIC anchor. The `get_pc_thunk` call
 /// sits in the prologue, a few instructions before any pattern can match.
 const PIC_LOOKBACK: usize = 0x100;
+/// Bytes searched forwards for the i686 PIC anchor when the site is the
+/// function entry, which puts the prologue's `get_pc_thunk` call after it.
+const PIC_LOOKAHEAD: usize = 0x40;
 const MIN_ITEM_SIZE: usize = 0x40;
 const MAX_ITEM_SIZE: usize = 0x1000;
 /// Steam's work item embeds four cumulative timers. Requiring most of them
@@ -94,7 +97,7 @@ fn decode_site(
     let window = code.get(offset..).ok_or("site is past the code region")?;
     let window = &window[..window.len().min(WINDOW)];
     let pic = if bitness == 32 {
-        Some(find_pic_anchor(code_base, code, offset).ok_or("no i686 PIC anchor before the site")?)
+        Some(find_pic_anchor(code_base, code, offset).ok_or("no i686 PIC anchor at the site")?)
     } else {
         None
     };
@@ -390,50 +393,51 @@ fn immediate(instruction: &Instruction) -> Option<usize> {
 
 /// The i686 `call __x86.get_pc_thunk.<reg>` / `add <reg>, imm32` prologue pair
 /// that establishes the GOT-relative base every global reference is taken from.
+/// The nearest pair before the site is taken; a site at the function entry has
+/// its pair just after it, in the prologue.
 pub(crate) fn find_pic_anchor(
     code_base: usize,
     code: &[u8],
     site_offset: usize,
 ) -> Option<(Register, usize)> {
     let start = site_offset.saturating_sub(PIC_LOOKBACK);
-    for call_offset in (start..site_offset).rev() {
-        if code.get(call_offset) != Some(&0xe8) {
-            continue;
-        }
-        let Some(relative) = read_i32(code, call_offset + 1) else {
-            continue;
-        };
-        let after_call = (code_base as u32)
-            .wrapping_add(call_offset as u32)
-            .wrapping_add(5);
-        let Some(thunk_offset) = (after_call.wrapping_add(relative as u32) as usize)
-            .checked_sub(code_base)
-            .filter(|offset| *offset < code.len())
-        else {
-            continue;
-        };
-        let Some(thunk) = code.get(thunk_offset..thunk_offset + 4) else {
-            continue;
-        };
-        // mov <reg>, [esp] ; ret
-        if thunk[0] != 0x8b || thunk[1] & 0xc7 != 0x04 || thunk[2] != 0x24 || thunk[3] != 0xc3 {
-            continue;
-        }
-        let register_code = (thunk[1] >> 3) & 7;
-        let add_offset = call_offset + 5;
-        let immediate = if register_code == 0 && code.get(add_offset) == Some(&0x05) {
-            read_u32(code, add_offset + 1)?
-        } else if code.get(add_offset) == Some(&0x81)
-            && code.get(add_offset + 1) == Some(&(0xc0 | register_code))
-        {
-            read_u32(code, add_offset + 2)?
-        } else {
-            continue;
-        };
-        let register = x86_register(register_code)?;
-        return Some((register, after_call.wrapping_add(immediate) as usize));
+    let end = site_offset.saturating_add(PIC_LOOKAHEAD).min(code.len());
+    (start..site_offset)
+        .rev()
+        .chain(site_offset..end)
+        .find_map(|call_offset| pic_anchor_at(code_base, code, call_offset))
+}
+
+/// The anchor pair when its call starts at `call_offset`.
+fn pic_anchor_at(code_base: usize, code: &[u8], call_offset: usize) -> Option<(Register, usize)> {
+    if code.get(call_offset) != Some(&0xe8) {
+        return None;
     }
-    None
+    let relative = read_i32(code, call_offset + 1)?;
+    let after_call = (code_base as u32)
+        .wrapping_add(call_offset as u32)
+        .wrapping_add(5);
+    let thunk_offset = (after_call.wrapping_add(relative as u32) as usize)
+        .checked_sub(code_base)
+        .filter(|offset| *offset < code.len())?;
+    let thunk = code.get(thunk_offset..thunk_offset + 4)?;
+    // mov <reg>, [esp] ; ret
+    if thunk[0] != 0x8b || thunk[1] & 0xc7 != 0x04 || thunk[2] != 0x24 || thunk[3] != 0xc3 {
+        return None;
+    }
+    let register_code = (thunk[1] >> 3) & 7;
+    let add_offset = call_offset + 5;
+    let immediate = if register_code == 0 && code.get(add_offset) == Some(&0x05) {
+        read_u32(code, add_offset + 1)?
+    } else if code.get(add_offset) == Some(&0x81)
+        && code.get(add_offset + 1) == Some(&(0xc0 | register_code))
+    {
+        read_u32(code, add_offset + 2)?
+    } else {
+        return None;
+    };
+    let register = x86_register(register_code)?;
+    Some((register, after_call.wrapping_add(immediate) as usize))
 }
 
 pub(crate) fn x86_register(code: u8) -> Option<Register> {
@@ -1047,13 +1051,18 @@ mod tests {
     /// i686 PIC: a `get_pc_thunk` call in the prologue, the pool passed on the
     /// stack, and the item kept in the allocator's return register throughout.
     fn x86_site() -> Site {
+        x86_site_and_entry().0
+    }
+
+    /// The i686 site and the entry of the function it is in.
+    fn x86_site_and_entry() -> (Site, usize) {
         let item = &X86_ITEM;
         // Globals are addressed from the anchor, which is only known once the
         // prologue is laid out. Every displacement is a full imm32 on both
         // passes, so the layout does not move between them.
         let layout = |anchor: usize| {
             let from_anchor = |address: usize| address.wrapping_sub(anchor) as i32;
-            assemble(32, |a, [after_thunk, site, enqueue]| {
+            assemble(32, |a, [entry, after_thunk, site, enqueue]| {
                 // `__x86.get_pc_thunk.bx`, placed ahead of the function so a
                 // truncated body still reaches it.
                 let mut thunk = a.create_label();
@@ -1061,6 +1070,7 @@ mod tests {
                 a.set_label(&mut thunk)?;
                 a.mov(ebx, dword_ptr(esp))?;
                 a.ret()?;
+                a.set_label(entry)?;
                 a.push(edi)?;
                 a.push(esi)?;
                 a.push(ebx)?;
@@ -1106,13 +1116,16 @@ mod tests {
                 a.ret()
             })
         };
-        let (_, [after_thunk, ..]) = layout(0);
-        let (code, [_, site, enqueue]) = layout(after_thunk.wrapping_add(PIC_ADD as usize));
-        Site {
-            code,
-            site,
-            enqueue,
-        }
+        let (_, [_, after_thunk, ..]) = layout(0);
+        let (code, [entry, _, site, enqueue]) = layout(after_thunk.wrapping_add(PIC_ADD as usize));
+        (
+            Site {
+                code,
+                site,
+                enqueue,
+            },
+            entry,
+        )
     }
 
     /// x86_64 with the pool global read before the allocation and parked in a
@@ -1209,6 +1222,12 @@ mod tests {
     }
 
     #[test]
+    fn decodes_the_i686_site_from_the_function_entry() {
+        let (site, entry) = x86_site_and_entry();
+        assert_eq!(decode(32, BASE, &site.code, entry), Ok(X86_ITEM.decoded()));
+    }
+
+    #[test]
     fn decodes_the_x86_64_site() {
         let site = x64_site_pool_first();
         assert_eq!(
@@ -1253,7 +1272,7 @@ mod tests {
         let body = &site.code[site.site - BASE..];
         assert_eq!(
             decode(32, site.site, body, site.site),
-            Err("no i686 PIC anchor before the site")
+            Err("no i686 PIC anchor at the site")
         );
     }
 }
