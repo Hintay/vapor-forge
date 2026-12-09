@@ -27,7 +27,7 @@ use vapor_forge_targets::unix::vtable_scan::{self, ElfClass};
 
 fn main() {
     if let Err(error) = run() {
-        eprintln!("vapor-forge-pattern-scan: {error}");
+        eprintln!("vapor-forge-target-scan: {error}");
         std::process::exit(1);
     }
 }
@@ -125,7 +125,7 @@ fn next_path(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Path
 /// `--patterns` scans a hotfix over the shipped table of the platform it
 /// names; neither scans the shipped table of this host.
 fn usage() -> String {
-    "usage: vapor-forge-pattern-scan [--arch linux-x86|linux-x86_64|linux-arm64|macos-arm64|windows-x86_64] [--patterns HOTFIX] [--steamclient PATH] [--steamui PATH]".to_owned()
+    "usage: vapor-forge-target-scan [--arch linux-x86|linux-x86_64|linux-arm64|macos-arm64|windows-x86_64] [--patterns HOTFIX] [--steamclient PATH] [--steamui PATH]".to_owned()
 }
 
 /// The target file `--arch` names.

@@ -1,0 +1,159 @@
+name: Steam client drift
+
+# Scan the current public Steam client of every supported platform with the
+# shipped target tables. A failure means a Steam update moved a target. A
+# run whose client versions and scan inputs already passed is skipped.
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CDN: https://client-update.akamai.steamstatic.com
+
+jobs:
+  scan:
+    name: Scan public clients
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      # platform, manifest, scan arch, client directory, steamclient, steamui
+      - name: Read client versions
+        id: versions
+        run: |
+          cat > "$RUNNER_TEMP/clients.txt" <<'EOF'
+          steamrt64 steam_client_steamrt64 linux-x86_64 public-steamrt/steamrt64 steamclient.so steamui.so
+          ubuntu12 steam_client_ubuntu12 linux-x86 public-ubuntu12/ubuntu12_32 steamclient.so steamui.so
+          osx steam_client_osx macos-arm64 public-osx steamclient.dylib steamui.dylib
+          linuxarm64 steam_client_linuxarm64 linux-arm64 public-linuxarm64/steamrtarm64 steamclient.so steamui.so
+          win64 steam_client_win64 windows-x86_64 public-win64 steamclient64.dll SteamUI.dll
+          EOF
+          : > "$RUNNER_TEMP/versions.txt"
+          while read -r platform manifest _; do
+            version=$(curl -fsS --retry 3 "$CDN/$manifest" \
+              | sed -n 's/^[[:space:]]*"version"[[:space:]]*"\([0-9]*\)".*/\1/p' | head -n 1)
+            if [ -z "$version" ]; then
+              echo "::error title=$platform::no version in $manifest"
+              exit 1
+            fi
+            echo "$platform $version" >> "$RUNNER_TEMP/versions.txt"
+          done < "$RUNNER_TEMP/clients.txt"
+          cat "$RUNNER_TEMP/versions.txt"
+          echo "key=$(sha256sum "$RUNNER_TEMP/versions.txt" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      # The marker exists only for version and input combinations that
+      # passed; a failing combination is scanned again on the next run.
+      - name: Look up a passed scan
+        id: passed
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/drift-passed
+          key: drift-passed-${{ steps.versions.outputs.key }}-${{ hashFiles('Cargo.lock', 'crates/targets/**', 'res/targets/**', '.github/workflows/steam-drift.yml') }}
+          lookup-only: true
+
+      - name: Report unchanged clients
+        if: steps.passed.outputs.cache-hit == 'true'
+        run: |
+          {
+            echo "Clients and target tables are unchanged since a passing scan."
+            echo
+            echo "| Platform | Version |"
+            echo "|---|---|"
+            sed 's/^\(.*\) \(.*\)$/| \1 | \2 |/' "$RUNNER_TEMP/versions.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Rust toolchain
+        if: steps.passed.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+
+      - name: Cache cargo registry + build
+        if: steps.passed.outputs.cache-hit != 'true'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: drift-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: drift-${{ runner.os }}-
+
+      - name: Build scan tools
+        if: steps.passed.outputs.cache-hit != 'true'
+        run: >-
+          cargo build --release --locked -p vapor-forge-targets --features tools
+          --bin vapor-forge-steam-cdn-fetch --bin vapor-forge-target-scan
+
+      # Only the two client libraries are read from each package, and they
+      # stay on the runner; only the scan logs are kept.
+      - name: Fetch and scan
+        if: steps.passed.outputs.cache-hit != 'true'
+        env:
+          CLIENTS: ${{ runner.temp }}/steam-clients
+          LOGS: ${{ runner.temp }}/drift-logs
+        run: |
+          mkdir -p "$LOGS"
+          bin=target/release
+          failed=0
+          {
+            echo "| Platform | Version | Result |"
+            echo "|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          while read -r platform _ arch dir client ui; do
+            version=$(awk -v platform="$platform" '$1 == platform { print $2 }' "$RUNNER_TEMP/versions.txt")
+            fetch_log="$LOGS/$platform-fetch.txt"
+            scan_log="$LOGS/$platform-scan.txt"
+            if ! "$bin/vapor-forge-steam-cdn-fetch" --channel public --platform "$platform" \
+                --version "$version" --out "$CLIENTS" --libraries-only > "$fetch_log" 2>&1; then
+              echo "| $platform | $version | fetch failed |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error title=$platform $version::fetching the client failed"
+              cat "$fetch_log"
+              failed=1
+              continue
+            fi
+            if "$bin/vapor-forge-target-scan" --arch "$arch" \
+                --steamclient "$CLIENTS/$dir/$client" \
+                --steamui "$CLIENTS/$dir/$ui" > "$scan_log" 2>&1; then
+              echo "| $platform | $version | ok |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              failures=$(grep -c '^  \(FAIL\|MISS\|AMB\)' "$scan_log" || true)
+              echo "| $platform | $version | $failures failed |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error title=$platform $version::$failures targets failed"
+              grep -E '^  (FAIL|MISS|AMB)|^vapor-forge-target-scan:' "$scan_log" || true
+              failed=1
+            fi
+          done < "$RUNNER_TEMP/clients.txt"
+          if [ "$failed" = 0 ]; then
+            cp "$RUNNER_TEMP/versions.txt" "$RUNNER_TEMP/drift-passed"
+          fi
+          exit "$failed"
+
+      - name: Record the passed scan
+        if: steps.passed.outputs.cache-hit != 'true' && success()
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/drift-passed
+          key: drift-passed-${{ steps.versions.outputs.key }}-${{ hashFiles('Cargo.lock', 'crates/targets/**', 'res/targets/**', '.github/workflows/steam-drift.yml') }}
+
+      - name: Upload scan logs
+        if: always() && steps.passed.outputs.cache-hit != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: drift-logs
+          path: ${{ runner.temp }}/drift-logs
+          retention-days: 30

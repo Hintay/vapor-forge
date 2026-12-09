@@ -1,7 +1,7 @@
 //! Body checks: evidence that a resolved pattern is the function it names.
 //!
 //! Checks are registered per library and platform. The runtime
-//! checks every resolved hook target against them, and `vapor-forge-pattern-scan`
+//! checks every resolved hook target against them, and `vapor-forge-target-scan`
 //! reports the same evidence for sample binaries.
 
 #[macro_use]

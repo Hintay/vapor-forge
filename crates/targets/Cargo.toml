@@ -12,8 +12,8 @@ tools = ["runtime-semantic", "dep:iced-x86", "dep:keyvalues-parser", "dep:serde"
 runtime-semantic = ["dep:iced-x86"]
 
 [[bin]]
-name = "vapor-forge-pattern-scan"
-path = "src/bin/vapor-forge-pattern-scan.rs"
+name = "vapor-forge-target-scan"
+path = "src/bin/vapor-forge-target-scan.rs"
 required-features = ["tools"]
 
 [[bin]]
