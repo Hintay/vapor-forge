@@ -30,7 +30,34 @@ mod linux_audit {
 
     const LAV_CURRENT: c_uint = 2;
 
+    /// Every process started with LD_AUDIT, games included, runs these
+    /// callbacks, and its stderr usually ends up in the journal. Per-object
+    /// loader events are therefore written only when this variable is set.
+    const AUDIT_TRACE_ENV: &str = "VAPOR_FORGE_AUDIT_TRACE";
+
     type Lmid = libc::c_long;
+
+    fn audit_trace_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var_os(AUDIT_TRACE_ENV).is_some_and(|value| !value.is_empty())
+        })
+    }
+
+    fn trace(message: &str) {
+        if audit_trace_enabled() {
+            log_early(message);
+        }
+    }
+
+    /// # Safety
+    /// `value` must be null or a readable NUL-terminated C string.
+    unsafe fn trace_cstr(prefix: &str, value: *const c_char) {
+        if audit_trace_enabled() {
+            // SAFETY: forwarded from the caller.
+            unsafe { log_cstr(prefix, value) };
+        }
+    }
 
     #[repr(C)]
     struct LinkMap {
@@ -43,13 +70,17 @@ mod linux_audit {
 
     #[no_mangle]
     pub extern "C" fn la_version(version: c_uint) -> c_uint {
-        LIFECYCLE.mark_version_seen();
-        log_early("la_version");
-        if version == 0 {
-            0
-        } else {
-            LAV_CURRENT.min(version)
+        // Every process Steam starts inherits LD_AUDIT, but the hooks only
+        // live in the Steam executable. Returning 0 makes ld.so unload the
+        // module, so other processes get no audit callbacks. The variable
+        // itself stays in their environment and still reaches the client
+        // through Steam's launcher chain.
+        if version == 0 || !is_steam_client_process() {
+            return 0;
         }
+        LIFECYCLE.mark_version_seen();
+        trace("la_version");
+        LAV_CURRENT.min(version)
     }
 
     #[no_mangle]
@@ -59,7 +90,7 @@ mod linux_audit {
         _flag: c_uint,
     ) -> *mut c_char {
         // SAFETY: glibc passes a valid C string for the object name.
-        unsafe { log_cstr("la_objsearch", name) };
+        unsafe { trace_cstr("la_objsearch", name) };
         name.cast_mut()
     }
 
@@ -72,25 +103,27 @@ mod linux_audit {
         LIFECYCLE.mark_object_seen();
 
         if map.is_null() {
-            log_early("la_objopen: <null link_map>");
+            trace("la_objopen: <null link_map>");
         } else {
             let map = map.cast::<LinkMap>();
             // SAFETY: glibc calls la_objopen with a valid link_map pointer.
             let name = unsafe { (*map).l_name };
             // SAFETY: link_map.l_name is a loader-owned C string.
-            unsafe { log_cstr("la_objopen", name) };
+            unsafe { trace_cstr("la_objopen", name) };
 
             // SAFETY: bounded read of loader-owned C string.
             let module_name = unsafe { bounded_cstr_to_string(name, 4096) };
             if module_name.as_deref().is_some_and(is_steam_target_name) {
-                log_early("la_objopen: Steam target module observed");
+                trace("la_objopen: Steam target module observed");
             }
             let target_kind = module_name
                 .as_deref()
                 .and_then(|n| STEAM_MODULES.mark_seen_by_name(n));
 
             if let Some(kind) = target_kind {
-                log_early(&format!("la_objopen: marked {} seen", kind.as_str()));
+                if audit_trace_enabled() {
+                    log_early(&format!("la_objopen: marked {} seen", kind.as_str()));
+                }
                 // Don't install from la_objopen because relocations aren't complete.
                 // la_activity(LA_ACT_CONSISTENT) will fire after dlmopen finishes.
             }
@@ -102,7 +135,7 @@ mod linux_audit {
     #[no_mangle]
     pub extern "C" fn la_preinit(_cookie: *mut usize) {
         LIFECYCLE.mark_ready_for_heavy_init();
-        log_early("la_preinit: ready for heavy init");
+        trace("la_preinit: ready for heavy init");
         // Do not install hooks here. Even if steamclient is already mapped,
         // relocations may not be complete. la_activity(LA_ACT_CONSISTENT)
         // is the reliable signal that all pending relocations are done.
@@ -127,17 +160,6 @@ mod linux_audit {
         if !steamclient_seen && !steamui_seen {
             return;
         }
-        // steamwebhelper and other children inherit LD_AUDIT and load a
-        // steamclient.so of their own to talk to the client; only the client
-        // process carries the hook targets.
-        if !is_steam_client_process() {
-            static SKIPPED: AtomicBool = AtomicBool::new(false);
-            if !SKIPPED.swap(true, Ordering::AcqRel) {
-                log_early("la_activity: not the Steam client process; hooks skipped");
-            }
-            return;
-        }
-
         use vapor_forge_hooks::{ensure_runtime_initialized, install_hook_batch, HookBatch};
 
         clear_audit_env_for_steam();
