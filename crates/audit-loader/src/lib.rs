@@ -35,6 +35,9 @@ mod linux_audit {
     /// loader events are therefore written only when this variable is set.
     const AUDIT_TRACE_ENV: &str = "VAPOR_FORGE_AUDIT_TRACE";
 
+    /// Set by the steamrt bootstrap for the client it re-executes.
+    const STEAMRT_RECURSION_GUARD_ENV: &str = "STEAM_STEAMRT_RECURSION_GUARD";
+
     type Lmid = libc::c_long;
 
     fn audit_trace_enabled() -> bool {
@@ -76,6 +79,9 @@ mod linux_audit {
         // itself stays in their environment and still reaches the client
         // through Steam's launcher chain.
         if version == 0 || !is_steam_client_process() {
+            if is_launcher_service_process() {
+                clear_audit_env_for_launcher_service();
+            }
             return 0;
         }
         LIFECYCLE.mark_version_seen();
@@ -139,6 +145,15 @@ mod linux_audit {
         // Do not install hooks here. Even if steamclient is already mapped,
         // relocations may not be complete. la_activity(LA_ACT_CONSISTENT)
         // is the reliable signal that all pending relocations are done.
+
+        // The client copies its environment for the processes it starts
+        // before it loads its modules, so the variable has to go before its
+        // main runs. Only the client the bootstrap re-executed carries the
+        // bootstrap's recursion guard; the bootstrap itself must pass the
+        // variable on.
+        if std::env::var_os(STEAMRT_RECURSION_GUARD_ENV).is_some_and(|value| !value.is_empty()) {
+            clear_audit_env_for_steam();
+        }
     }
 
     #[no_mangle]
@@ -181,35 +196,75 @@ mod linux_audit {
             return;
         }
 
-        // Only the client process, once it loads Steam's client modules,
-        // clears the variable. The steamrt64 bootstrap is also a `steam`
-        // binary and re-executes the client, which must still inherit it.
+        // Called in la_preinit for a client started by the steamrt
+        // bootstrap, otherwise once the client loads its modules. The
+        // bootstrap is also a `steam` binary and re-executes the client,
+        // which must still inherit the variable.
+        //
+        // This module's libc is a separate copy whose environment points at
+        // the same initial array as the client's. The removal edits that
+        // array in place, so the client sees it until its own libc moves the
+        // environment elsewhere on a later setenv.
 
         // SAFETY: The audit module is already loaded in this process, so
         // removing the variable only stops child processes from inheriting it.
-        // The environment lock in glibc serialises this with setenv/putenv.
         if unsafe { libc::unsetenv(c"LD_AUDIT".as_ptr()) } == 0 {
-            log_early("la_activity: cleared inherited LD_AUDIT");
+            log_early("audit: cleared inherited LD_AUDIT");
         } else {
-            log_early("la_activity: failed to clear inherited LD_AUDIT");
+            log_early("audit: failed to clear inherited LD_AUDIT");
         }
+    }
+
+    /// pressure-vessel's launcher service starts on the bootstrap's side of
+    /// the container and runs what the client asks to run outside it: games,
+    /// Proton's shader and prefix tasks, system helpers. It is not on the way
+    /// to the client, so it drops the variable for everything it starts.
+    ///
+    /// ld.so calls la_version before this process's own libc starts, and both
+    /// libc copies then share the initial environment array, so the removal
+    /// is what the service's libc later sees.
+    fn clear_audit_env_for_launcher_service() {
+        // SAFETY: the module is about to be unloaded from this process; the
+        // removal only stops the service's children from inheriting it.
+        if unsafe { libc::unsetenv(c"LD_AUDIT".as_ptr()) } == 0 {
+            trace("audit: cleared LD_AUDIT for the launcher service");
+        } else {
+            log_early("audit: failed to clear LD_AUDIT for the launcher service");
+        }
+    }
+
+    fn current_executable() -> Option<String> {
+        static EXECUTABLE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        EXECUTABLE
+            .get_or_init(|| {
+                std::fs::read_link("/proc/self/exe")
+                    .ok()
+                    .and_then(|executable| executable.into_os_string().into_string().ok())
+            })
+            .clone()
     }
 
     /// Whether this process runs the Steam client executable. Launcher scripts
     /// are named `steam` too; their executed image is the interpreter, so
     /// /proc/self/exe excludes them.
     fn is_steam_client_process() -> bool {
-        static CLIENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *CLIENT.get_or_init(|| {
-            std::fs::read_link("/proc/self/exe")
-                .ok()
-                .and_then(|executable| executable.to_str().map(is_steam_executable_path))
-                .unwrap_or(false)
-        })
+        current_executable().is_some_and(|path| is_steam_executable_path(&path))
+    }
+
+    fn is_launcher_service_process() -> bool {
+        current_executable().is_some_and(|path| is_launcher_service_path(&path))
     }
 
     fn is_steam_executable_path(path: &str) -> bool {
         path.rsplit('/').next() == Some("steam")
+    }
+
+    /// The service is installed as `steam-runtime-launcher-service` and, in the
+    /// pressure-vessel runtime, as a per-architecture
+    /// `<multiarch tuple>-srt-launcher-service`.
+    fn is_launcher_service_path(path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        name == "steam-runtime-launcher-service" || name.ends_with("-srt-launcher-service")
     }
 
     unsafe fn bounded_cstr_to_string(ptr: *const c_char, max_len: usize) -> Option<String> {
@@ -239,7 +294,7 @@ mod linux_audit {
 
     #[cfg(test)]
     mod tests {
-        use super::is_steam_executable_path;
+        use super::{is_launcher_service_path, is_steam_executable_path};
 
         #[test]
         fn identifies_the_steam_client_executable() {
@@ -254,6 +309,28 @@ mod linux_audit {
             assert!(!is_steam_executable_path("/usr/bin/steamwebhelper"));
             assert!(!is_steam_executable_path(
                 "/home/deck/.local/share/Steam/steamrt64/steamwebhelper"
+            ));
+        }
+
+        #[test]
+        fn identifies_the_launcher_service() {
+            assert!(is_launcher_service_path(
+                "/home/deck/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt/\
+                 pressure-vessel/libexec/steam-runtime-tools-0/x86_64-linux-gnu-srt-launcher-service"
+            ));
+            assert!(is_launcher_service_path(
+                "/usr/libexec/steam-runtime-tools-0/i386-linux-gnu-srt-launcher-service"
+            ));
+            assert!(is_launcher_service_path(
+                "/home/deck/.local/share/Steam/ubuntu12_32/steam-runtime/amd64/usr/bin/\
+                 steam-runtime-launcher-service"
+            ));
+            assert!(!is_launcher_service_path(
+                "/home/deck/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-steamrt/\
+                 pressure-vessel/bin/steam-runtime-launch-client"
+            ));
+            assert!(!is_launcher_service_path(
+                "/usr/libexec/steam-runtime-tools-0/x86_64-linux-gnu-srt-bwrap"
             ));
         }
     }

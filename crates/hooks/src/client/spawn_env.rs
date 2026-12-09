@@ -64,6 +64,13 @@ const PRELOAD_WRITE_MODE: u32 = 0;
 #[cfg(target_os = "macos")]
 const PRELOAD_WRITE_MODE: u32 = 3;
 
+/// Writer mode that removes the key from the child's environment. Launches
+/// that go through pressure-vessel's launcher service start from that
+/// service's environment and apply the map on top as set/unset edits, so a
+/// key missing from the map keeps the service's value.
+#[cfg(not(target_os = "macos"))]
+const UNSET_MODE: u32 = 1;
+
 // Native libraries to merge into the preload value Steam writes while the
 // tagged env map's BuildSpawnEnvBlock call is active.
 static PENDING_PRELOAD: std::sync::Mutex<Option<(usize, Vec<String>)>> =
@@ -97,6 +104,32 @@ impl EnvWriter {
                     0,
                     vapor_forge_targets::unix::env_writer::PATH_SEPARATOR,
                 )
+            },
+        }
+    }
+
+    /// Remove `key` from the child's environment, a value inherited by
+    /// whatever starts the child included. Returns false when the writer
+    /// cannot express a removal.
+    ///
+    /// # Safety
+    /// `map` must be Steam's live env map and `key` NUL-terminated for the
+    /// duration of the call.
+    #[cfg(not(target_os = "macos"))]
+    unsafe fn unset(self, map: *mut c_void, key: *const c_char) -> bool {
+        match self {
+            Self::KeyValue(_) => false,
+            // SAFETY: the caller's contract. The writer accepts a null value
+            // in this mode only.
+            Self::KeyValueSeparator(write) => unsafe {
+                write(
+                    map,
+                    key,
+                    core::ptr::null(),
+                    UNSET_MODE,
+                    vapor_forge_targets::unix::env_writer::PATH_SEPARATOR,
+                );
+                true
             },
         }
     }
@@ -234,7 +267,12 @@ pub(crate) unsafe extern "C" fn hk_build_spawn_env_block(
         // BuildSpawnEnvBlock forks and executes the child while the original call
         // is active. Update its input map before Steam snapshots the environment.
         // SAFETY: both pointers were validated above and belong to this invocation.
-        native_libs = unsafe { inject_spawn_environment(game_id, env_map) };
+        let injected = unsafe { inject_spawn_environment(game_id, env_map) };
+        native_libs = injected.native_libs;
+        if !injected.audit_set {
+            // SAFETY: env_map is this invocation's live map.
+            unsafe { drop_inherited_audit(env_map) };
+        }
     }
 
     // Steam overwrites LD_PRELOAD inside the original call; let the
@@ -267,12 +305,42 @@ pub(crate) unsafe extern "C" fn hk_build_spawn_env_block(
     result
 }
 
-/// Returns the native libraries written as LD_PRELOAD, if any, so the caller
-/// can keep them merged into Steam's later write.
-unsafe fn inject_spawn_environment(
-    game_id: *mut c_void,
-    env_map: *mut c_void,
-) -> Option<Vec<String>> {
+/// What [`inject_spawn_environment`] wrote into the map.
+#[derive(Default)]
+struct SpawnInjection {
+    /// The native libraries written as the preload list, which the caller
+    /// keeps merged into Steam's later write.
+    native_libs: Option<Vec<String>>,
+    /// Whether LD_AUDIT now names the Proton helper.
+    audit_set: bool,
+}
+
+/// The game inherits LD_AUDIT from the process that starts it: the client's
+/// own audit modules would then be loaded into every game process. Remove it
+/// unless this launch set the Proton helper.
+///
+/// # Safety
+/// `env_map` must be the live map of the active BuildSpawnEnvBlock call.
+#[cfg(not(target_os = "macos"))]
+unsafe fn drop_inherited_audit(env_map: *mut c_void) {
+    let Some(writer) = env_writer() else {
+        return;
+    };
+    // SAFETY: the caller's contract; the key is a static C string.
+    if unsafe { writer.unset(env_map, c"LD_AUDIT".as_ptr()) } {
+        debug!("launch environment: inherited LD_AUDIT removed");
+    }
+}
+
+/// The macOS client is not loaded through LD_AUDIT, so there is nothing to
+/// remove.
+///
+/// # Safety
+/// No requirement; the signature matches the other platforms.
+#[cfg(target_os = "macos")]
+unsafe fn drop_inherited_audit(_env_map: *mut c_void) {}
+
+unsafe fn inject_spawn_environment(game_id: *mut c_void, env_map: *mut c_void) -> SpawnInjection {
     // CGameID low 24 bits = AppId.
     // SAFETY: game_id is a valid CGameID* from Steam's caller.
     let raw = unsafe { *(game_id as *const u32) };
@@ -283,13 +351,14 @@ unsafe fn inject_spawn_environment(
     let ipc_server = IPC_SERVER.get();
 
     if injection.is_none() && ipc_server.is_none() {
-        return None;
+        return SpawnInjection::default();
     }
 
     let Some(set_env) = env_writer() else {
         warn!(app = app_id.0, "library_inject: SetEnvString unresolved");
-        return None;
+        return SpawnInjection::default();
     };
+    let mut audit_set = false;
 
     // Native library injection through the loader's preload variable.
     let mut native_libs = None;
@@ -364,6 +433,7 @@ unsafe fn inject_spawn_environment(
                     if let Ok(audit_val) = std::ffi::CString::new(path.as_str()) {
                         /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
                         unsafe { set_env.write(env_map, c"LD_AUDIT".as_ptr(), audit_val.as_ptr()) };
+                        audit_set = true;
                         info!(
                             app = app_id.0,
                             helper = %path,
@@ -414,6 +484,7 @@ unsafe fn inject_spawn_environment(
                 if let Ok(audit_val) = std::ffi::CString::new(path.as_str()) {
                     /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
                     unsafe { set_env.write(env_map, c"LD_AUDIT".as_ptr(), audit_val.as_ptr()) };
+                    audit_set = true;
                     debug!(app = app_id.0, helper = %path, "library_inject: helper loaded for IPC only");
                 }
             }
@@ -432,6 +503,7 @@ unsafe fn inject_spawn_environment(
                     ) {
                         /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
                         unsafe { set_env.write(env_map, c"LD_AUDIT".as_ptr(), audit_val.as_ptr()) };
+                        audit_set = true;
                         /* SAFETY: the typed Steam function and arguments satisfy the active FFI callback contract. */
                         unsafe {
                             set_env.write(
@@ -449,7 +521,10 @@ unsafe fn inject_spawn_environment(
             }
         }
     }
-    native_libs
+    SpawnInjection {
+        native_libs,
+        audit_set,
+    }
 }
 
 pub(crate) fn resolve_set_env_string(targets: &impl ModuleTargets) {
