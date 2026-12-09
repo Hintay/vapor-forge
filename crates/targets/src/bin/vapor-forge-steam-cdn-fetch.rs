@@ -1,28 +1,17 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use keyvalues_parser::Obj;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use vapor_forge_targets::elf::{ElfClass, ElfImage};
-use vapor_forge_targets::macho::is_macho;
-use vapor_forge_targets::registry::{parse_toml_patterns, parse_toml_table, Architecture};
-use vapor_forge_targets::scan::{
-    scan_module, CodeView, ModuleScanReport, PatternRef, PatternScanEntry,
-};
-use vapor_forge_targets::unix;
 use zip::ZipArchive;
 
 const CDN_BASE: &str = "https://client-update.akamai.steamstatic.com";
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
-const PATTERNS_X86: &str = include_str!("../../../../res/targets/linux-x86.toml");
-const PATTERNS_X86_64: &str = include_str!("../../../../res/targets/linux-x86_64.toml");
-const PATTERNS_MACOS_ARM64: &str = include_str!("../../../../res/targets/macos-arm64.toml");
-const PATTERNS_LINUX_ARM64: &str = include_str!("../../../../res/targets/linux-arm64.toml");
 
 fn main() {
     if let Err(error) = run() {
@@ -57,34 +46,20 @@ fn run() -> Result<(), String> {
         packages.push(fetch_package(&args, &manifest, package)?);
     }
 
-    let (scans, scan_failed) = if args.scan {
-        scan_extracted_libraries(&args, &packages)?
-    } else {
-        (Vec::new(), false)
-    };
-
     if args.format == OutputFormat::Json {
-        let pattern_failures = collect_pattern_failures(&scans);
         let output = JsonOutput {
             manifest_url: manifest_url.to_owned(),
             channel: args.channel.name(),
             version: manifest.version,
             out_dir: args.out_dir.display().to_string(),
             packages,
-            scan_enabled: args.scan,
-            scans,
-            pattern_failures,
         };
         let json = serde_json::to_string_pretty(&output)
             .map_err(|error| format!("serialize JSON failed: {error}"))?;
         println!("{json}");
     }
 
-    if scan_failed {
-        Err("one or more patterns failed".to_owned())
-    } else {
-        Ok(())
-    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -135,6 +110,12 @@ impl Channel {
             (Self::PublicBeta, Platform::LinuxArm64) => {
                 "https://client-update.akamai.steamstatic.com/steam_client_publicbeta_linuxarm64"
             }
+            (Self::Public, Platform::Win64) => {
+                "https://client-update.akamai.steamstatic.com/steam_client_win64"
+            }
+            (Self::PublicBeta, Platform::Win64) => {
+                "https://client-update.akamai.steamstatic.com/steam_client_publicbeta_win64"
+            }
         }
     }
 }
@@ -146,6 +127,8 @@ enum Platform {
     Osx,
     /// The native arm64 Linux client (`steamrtarm64/`).
     LinuxArm64,
+    /// The 64-bit Windows client.
+    Win64,
 }
 
 impl Platform {
@@ -155,6 +138,7 @@ impl Platform {
             "ubuntu12" => Ok(Self::Ubuntu12),
             "osx" | "macos" => Ok(Self::Osx),
             "linuxarm64" | "linux-arm64" => Ok(Self::LinuxArm64),
+            "win64" | "windows" => Ok(Self::Win64),
             other => Err(format!("unsupported platform {other:?}")),
         }
     }
@@ -188,6 +172,8 @@ enum PackageKind {
     OsxUi,
     /// `bins_linuxarm64_linuxarm64`, which carries the steamrtarm64 client.
     LinuxArm64,
+    /// `bins_win64`, which carries steamclient64.dll and SteamUI.dll.
+    Win64,
 }
 
 impl PackageKind {
@@ -200,7 +186,8 @@ impl PackageKind {
             (Self::OsxClient, _) => "bins_client_osx",
             (Self::OsxUi, _) => "bins_osx",
             (Self::LinuxArm64, _) => "bins_linuxarm64_linuxarm64",
-            (_, Platform::Osx | Platform::LinuxArm64) => {
+            (Self::Win64, _) => "bins_win64",
+            (_, Platform::Osx | Platform::LinuxArm64 | Platform::Win64) => {
                 unreachable!("x86 Linux packages are requested only for x86 platforms")
             }
         }
@@ -212,6 +199,7 @@ impl PackageKind {
             Self::SteamRt => "steamrt",
             Self::OsxClient | Self::OsxUi => "osx",
             Self::LinuxArm64 => "linuxarm64",
+            Self::Win64 => "win64",
         }
     }
 }
@@ -226,7 +214,7 @@ const ROOTS_UBUNTU12_32: &[&str] = &["ubuntu12_32"];
 const ROOTS_STEAMRT64: &[&str] = &["steamrt64"];
 const ROOTS_STEAMRT_BOTH: &[&str] = &["steamrt32", "steamrt64"];
 const ROOTS_STEAMRTARM64: &[&str] = &["steamrtarm64"];
-/// macOS packages hold their libraries at the archive root.
+/// macOS and Windows packages hold their libraries at the archive root.
 const ROOTS_ARCHIVE_ROOT: &[&str] = &[];
 
 struct Args {
@@ -237,7 +225,7 @@ struct Args {
     out_dir: PathBuf,
     keep_zip: bool,
     format: OutputFormat,
-    scan: bool,
+    libraries_only: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -255,7 +243,7 @@ impl Args {
         let mut out_dir = std::env::temp_dir().join("vapor-steam-cdn");
         let mut keep_zip = true;
         let mut format = OutputFormat::Text;
-        let mut scan = false;
+        let mut libraries_only = false;
         let mut args = args.into_iter();
 
         while let Some(arg) = args.next() {
@@ -266,7 +254,7 @@ impl Args {
                 "--version" => version = Some(next_value(&mut args, "--version")?),
                 "--out" => out_dir = PathBuf::from(next_value(&mut args, "--out")?),
                 "--no-keep-zip" => keep_zip = false,
-                "--scan" => scan = true,
+                "--libraries-only" => libraries_only = true,
                 "--format" => {
                     let value = next_value(&mut args, "--format")?;
                     format = match value.as_str() {
@@ -288,7 +276,7 @@ impl Args {
             out_dir,
             keep_zip,
             format,
-            scan,
+            libraries_only,
         })
     }
 
@@ -307,6 +295,9 @@ impl Args {
         if self.platform == Platform::LinuxArm64 {
             return vec![request(PackageKind::LinuxArm64, ROOTS_STEAMRTARM64)];
         }
+        if self.platform == Platform::Win64 {
+            return vec![request(PackageKind::Win64, ROOTS_ARCHIVE_ROOT)];
+        }
         match self.arch {
             None => match (self.platform, self.channel) {
                 (Platform::SteamRt64, _) => vec![request(PackageKind::SteamRt, ROOTS_STEAMRT64)],
@@ -316,7 +307,9 @@ impl Args {
                 (Platform::Ubuntu12, Channel::PublicBeta) => {
                     vec![request(PackageKind::SteamRt, ROOTS_STEAMRT_BOTH)]
                 }
-                (Platform::Osx | Platform::LinuxArm64, _) => unreachable!("handled above"),
+                (Platform::Osx | Platform::LinuxArm64 | Platform::Win64, _) => {
+                    unreachable!("handled above")
+                }
             },
             Some(Arch::X86) => vec![request(PackageKind::Ubuntu12, ROOTS_UBUNTU12_32)],
             Some(Arch::X64) => vec![request(PackageKind::SteamRt, ROOTS_STEAMRT64)],
@@ -343,13 +336,15 @@ fn usage() -> String {
     concat!(
         "usage: vapor-forge-steam-cdn-fetch ",
         "[--channel public|publicbeta] [--arch x86|x64|both] ",
-        "[--platform steamrt64|ubuntu12|osx|linuxarm64] ",
-        "[--version MANIFEST_VERSION] [--out DIR] [--no-keep-zip] ",
-        "[--scan] [--format text|json]\n",
+        "[--platform steamrt64|ubuntu12|osx|linuxarm64|win64] ",
+        "[--version MANIFEST_VERSION] [--out DIR] [--no-keep-zip] [--libraries-only] ",
+        "[--format text|json]\n",
         "\n",
         "Defaults: --platform steamrt64 uses the current 64-bit client; ",
         "--platform ubuntu12 selects the legacy client (public: x86; publicbeta: steamrt32+steamrt64); ",
-        "--platform osx fetches the universal macOS libraries and scans their arm64 slice; ",
+        "--platform osx fetches the universal macOS libraries; ",
+        "--libraries-only reads just the client libraries through HTTP range requests, ",
+        "checked by their zip CRC-32 instead of the package SHA-256; ",
         "--out $TMPDIR/vapor-steam-cdn"
     )
     .to_owned()
@@ -373,9 +368,6 @@ struct JsonOutput {
     version: String,
     out_dir: String,
     packages: Vec<JsonPackage>,
-    scan_enabled: bool,
-    scans: Vec<JsonPatternScan>,
-    pattern_failures: Vec<JsonPatternFailure>,
 }
 
 #[derive(Serialize)]
@@ -384,9 +376,14 @@ struct JsonPackage {
     url: String,
     size: u64,
     sha2: String,
-    zip_path: String,
+    /// Absent when only the libraries were read.
+    zip_path: Option<String>,
     reused_zip: bool,
-    verified_sha2: String,
+    /// Absent when only the libraries were read: each is then checked by
+    /// its zip CRC-32 instead.
+    verified_sha2: Option<String>,
+    /// Bytes fetched from the CDN.
+    downloaded: u64,
     extracted: Vec<JsonExtractedFile>,
 }
 
@@ -395,42 +392,6 @@ struct JsonExtractedFile {
     path: String,
     size: u64,
     modified: String,
-}
-
-#[derive(Serialize)]
-struct JsonPatternScan {
-    module: String,
-    path: String,
-    arch_bits: u8,
-    status: &'static str,
-    reason: Option<String>,
-    text_file_off: Option<u64>,
-    text_vaddr: Option<u64>,
-    text_size: Option<usize>,
-    ok_count: usize,
-    miss_count: usize,
-    failures: Vec<JsonPatternFailure>,
-    entries: Vec<JsonPatternEntry>,
-}
-
-#[derive(Clone, Serialize)]
-struct JsonPatternFailure {
-    module: String,
-    path: String,
-    arch_bits: u8,
-    pattern: String,
-    status: String,
-    hits: usize,
-    error: Option<String>,
-}
-
-#[derive(Serialize)]
-struct JsonPatternEntry {
-    pattern: String,
-    status: String,
-    hits: usize,
-    target_offset: Option<usize>,
-    error: Option<String>,
 }
 
 impl Manifest {
@@ -573,6 +534,31 @@ fn fetch_package(
         ));
     }
 
+    let output_dir = args
+        .out_dir
+        .join(format!("{}-{}", args.channel.name(), kind.output_name()));
+    if args.libraries_only {
+        let mut reader = RangeReader::new(&url, package.size);
+        let extracted =
+            extract_steam_libraries(args, request.library_roots, &mut reader, &output_dir)?;
+        let downloaded = reader.downloaded;
+        args.text_print(format_args!(
+            "ranged_requests={} downloaded={downloaded}",
+            reader.requests
+        ));
+        return Ok(JsonPackage {
+            package: key,
+            url,
+            size: package.size,
+            sha2: package.sha2.clone(),
+            zip_path: None,
+            reused_zip: false,
+            verified_sha2: None,
+            downloaded,
+            extracted,
+        });
+    }
+
     let (reused_zip, bytes) = if let Some(bytes) = read_verified_existing_zip(&zip_path, package)? {
         args.text_print(format_args!("reuse_zip=true"));
         (true, bytes)
@@ -603,248 +589,151 @@ fn fetch_package(
             .map_err(|error| format!("write {} failed: {error}", zip_path.display()))?;
     }
 
-    let output_dir = args
-        .out_dir
-        .join(format!("{}-{}", args.channel.name(), kind.output_name()));
-    let extracted = extract_steam_libraries(args, request.library_roots, &bytes, &output_dir)?;
+    let downloaded = if reused_zip { 0 } else { package.size };
+    let extracted = extract_steam_libraries(
+        args,
+        request.library_roots,
+        &mut Cursor::new(&bytes),
+        &output_dir,
+    )?;
     Ok(JsonPackage {
         package: key,
         url,
         size: package.size,
         sha2: package.sha2.clone(),
-        zip_path: zip_path.display().to_string(),
+        zip_path: Some(zip_path.display().to_string()),
         reused_zip,
-        verified_sha2: digest,
+        verified_sha2: Some(digest),
+        downloaded,
         extracted,
     })
 }
 
-fn scan_extracted_libraries(
-    args: &Args,
-    packages: &[JsonPackage],
-) -> Result<(Vec<JsonPatternScan>, bool), String> {
-    let patterns_x86 = parse_toml_patterns(PATTERNS_X86)?;
-    let patterns_x86_64 = parse_toml_patterns(PATTERNS_X86_64)?;
-    let patterns_macos_arm64 = parse_toml_patterns(PATTERNS_MACOS_ARM64)?;
-    let patterns_linux_arm64 = parse_toml_patterns(PATTERNS_LINUX_ARM64)?;
-    let refs_arm64 = ArmPatterns {
-        macos: patterns_macos_arm64
-            .iter()
-            .map(PatternRef::from)
-            .collect::<Vec<_>>(),
-        linux: patterns_linux_arm64
-            .iter()
-            .map(PatternRef::from)
-            .collect::<Vec<_>>(),
-    };
-    let refs_x86 = patterns_x86
-        .iter()
-        .map(PatternRef::from)
-        .collect::<Vec<_>>();
-    let refs_x86_64 = patterns_x86_64
-        .iter()
-        .map(PatternRef::from)
-        .collect::<Vec<_>>();
+/// A remote file read through HTTP range requests. A read past the windows
+/// already fetched starts a small window; a read continuing the last window
+/// doubles its size, so an entry's data comes in a few requests while the
+/// archive's scattered headers cost little.
+struct RangeReader<'a> {
+    agent: ureq::Agent,
+    url: &'a str,
+    size: u64,
+    position: u64,
+    /// Recent windows, by start, the newest last.
+    windows: Vec<(u64, Vec<u8>)>,
+    requests: usize,
+    downloaded: u64,
+}
 
-    let mut libraries = Vec::new();
-    for package in packages {
-        for extracted in &package.extracted {
-            let path = PathBuf::from(&extracted.path);
-            let Some(module) = module_from_library_path(&path) else {
-                continue;
-            };
-            libraries.push((module, path));
-        }
-    }
-    libraries.sort_by(|a, b| a.1.cmp(&b.1));
+impl<'a> RangeReader<'a> {
+    const FIRST_WINDOW: u64 = 4 * 1024;
+    const MAX_WINDOW: u64 = 8 * 1024 * 1024;
+    const KEPT_WINDOWS: usize = 4;
 
-    let mut failed = false;
-    let mut scans = Vec::new();
-    for (module, path) in libraries {
-        match scan_library(module, &path, &refs_x86, &refs_x86_64, &refs_arm64) {
-            Ok(report) => {
-                let fail_count = report.failure_count();
-                failed |= fail_count != 0;
-                args.text_print(format_args!(
-                    "scan {} {}-bit: {} ok={} miss={} failures={} path={}",
-                    report.module,
-                    report.arch.bits(),
-                    if fail_count == 0 { "OK" } else { "MISS" },
-                    report.ok_count(),
-                    report.miss_count(),
-                    fail_count,
-                    report.path.display()
-                ));
-                scans.push(json_scan_from_report(report));
-            }
-            Err(error) => {
-                failed = true;
-                let arch_bits = arch_bits_from_library_path(&path).unwrap_or(0);
-                args.text_print(format_args!(
-                    "scan {module} {}-bit: FAIL path={} ({error})",
-                    arch_bits_label(arch_bits),
-                    path.display()
-                ));
-                scans.push(JsonPatternScan {
-                    module: module.to_owned(),
-                    path: path.display().to_string(),
-                    arch_bits,
-                    status: "error",
-                    reason: Some(error),
-                    text_file_off: None,
-                    text_vaddr: None,
-                    text_size: None,
-                    ok_count: 0,
-                    miss_count: 1,
-                    failures: Vec::new(),
-                    entries: Vec::new(),
-                });
-            }
+    fn new(url: &'a str, size: u64) -> Self {
+        Self {
+            agent: http_agent(),
+            url,
+            size,
+            position: 0,
+            windows: Vec::new(),
+            requests: 0,
+            downloaded: 0,
         }
     }
 
-    Ok((scans, failed))
-}
-
-/// Scan a library with the pattern set of its own format and class, so a tool
-/// built for any host covers every Steam client.
-/// The arm64 pattern sets: the macOS and Linux clients are built by
-/// different compilers and share no patterns.
-struct ArmPatterns<'a> {
-    macos: Vec<PatternRef<'a>>,
-    linux: Vec<PatternRef<'a>>,
-}
-
-fn scan_library(
-    module: &str,
-    path: &Path,
-    patterns_x86: &[PatternRef<'_>],
-    patterns_x86_64: &[PatternRef<'_>],
-    patterns_arm64: &ArmPatterns<'_>,
-) -> Result<ModuleScanReport, String> {
-    let data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let (patterns, platform) = if is_macho(&data) {
-        (patterns_arm64.macos.as_slice(), Architecture::MacosArm64)
-    } else {
-        let image = ElfImage::parse(&data)?;
-        match image.class {
-            _ if image.is_aarch64() => (patterns_arm64.linux.as_slice(), Architecture::LinuxArm64),
-            ElfClass::Elf32 => (patterns_x86, Architecture::X86),
-            ElfClass::Elf64 => (patterns_x86_64, Architecture::X86_64),
+    /// The window holding `position`, fetched if needed.
+    fn window(&mut self, position: u64, want: u64) -> Result<&(u64, Vec<u8>), String> {
+        let holds = |(start, bytes): &(u64, Vec<u8>)| {
+            (*start..start + bytes.len() as u64).contains(&position)
+        };
+        if let Some(index) = self.windows.iter().position(holds) {
+            return Ok(&self.windows[index]);
         }
-    };
-    // Several matches of one pattern are settled by the entry's registered
-    // body check, the rule the runtime applies as well.
-    let accept = |code: &[u8], name: &str, offset: usize| {
-        vapor_forge_targets::unix::checks::check(module, platform, name, code, offset).is_ok()
-    };
-    let mut report = scan_module(module, path, &data, patterns, Some(&accept))?;
-    // Recipe targets are located from the image and checked the same way.
-    let text = match platform {
-        Architecture::X86 => PATTERNS_X86,
-        Architecture::X86_64 => PATTERNS_X86_64,
-        Architecture::MacosArm64 => PATTERNS_MACOS_ARM64,
-        _ => PATTERNS_LINUX_ARM64,
-    };
-    let table = parse_toml_table(text, platform)?;
-    let code = CodeView::from_file(&data)?;
-    // A recipe reading a pattern-located target reads the scanned address.
-    let pattern_address = |name: &str| {
-        report
-            .entries
-            .iter()
-            .find(|entry| entry.name == name)
-            .and_then(|entry| entry.target_offset)
-            .map(|offset| code.vaddr + offset as u64)
-            .ok_or_else(|| format!("the patterns of {name} did not resolve"))
-    };
-    let located = unix::scan_recipes(module, &data, &code, platform, &table, &pattern_address)?;
-    report.entries.extend(located);
-    report.entries.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(report)
-}
-
-fn module_from_library_path(path: &Path) -> Option<&'static str> {
-    match path.file_name()?.to_str()? {
-        "steamclient.so" | "steamclient.dylib" => Some("steamclient"),
-        "steamui.so" | "steamui.dylib" => Some("steamui"),
-        _ => None,
-    }
-}
-
-fn arch_bits_from_library_path(path: &Path) -> Option<u8> {
-    for component in path.components() {
-        match component.as_os_str().to_str()? {
-            "ubuntu12_32" | "linux32" | "steamrt32" => return Some(32),
-            "ubuntu12_64" | "linux64" | "steamrt64" | "steamrtarm64" => return Some(64),
-            _ => {}
+        let continued = self
+            .windows
+            .last()
+            .filter(|(start, bytes)| start + bytes.len() as u64 == position)
+            .map(|(_, bytes)| (2 * bytes.len() as u64).min(Self::MAX_WINDOW));
+        let length = continued.unwrap_or(Self::FIRST_WINDOW).max(want);
+        let end = position.saturating_add(length).min(self.size);
+        let bytes = self.fetch(position, end)?;
+        if self.windows.len() == Self::KEPT_WINDOWS {
+            self.windows.remove(0);
         }
+        self.windows.push((position, bytes));
+        Ok(self.windows.last().expect("just pushed"))
     }
-    None
-}
 
-fn arch_bits_label(bits: u8) -> String {
-    if bits == 0 {
-        "unknown".to_owned()
-    } else {
-        format!("{bits}")
-    }
-}
-
-fn json_scan_from_report(report: ModuleScanReport) -> JsonPatternScan {
-    let arch_bits = report.arch.bits();
-    let path = report.path.display().to_string();
-    let ok_count = report.ok_count();
-    let miss_count = report.miss_count();
-    let failures = report
-        .failures()
-        .map(|entry| json_failure(&report, entry))
-        .collect();
-    let entries = report.entries.iter().map(json_entry).collect();
-
-    JsonPatternScan {
-        module: report.module,
-        path,
-        arch_bits,
-        status: "scanned",
-        reason: None,
-        text_file_off: Some(report.text_file_off),
-        text_vaddr: Some(report.text_vaddr),
-        text_size: Some(report.text_size),
-        ok_count,
-        miss_count,
-        failures,
-        entries,
-    }
-}
-
-fn json_failure(report: &ModuleScanReport, entry: &PatternScanEntry) -> JsonPatternFailure {
-    JsonPatternFailure {
-        module: report.module.clone(),
-        path: report.path.display().to_string(),
-        arch_bits: report.arch.bits(),
-        pattern: entry.name.to_owned(),
-        status: entry.status.label().to_owned(),
-        hits: entry.match_count,
-        error: entry.error.clone(),
+    fn fetch(&mut self, start: u64, end: u64) -> Result<Vec<u8>, String> {
+        let range = format!("bytes={start}-{}", end - 1);
+        let mut response = self
+            .agent
+            .get(self.url)
+            .header("Range", &range)
+            .call()
+            .map_err(|error| format!("GET {} ({range}) failed: {error}", self.url))?;
+        if response.status() != 206 {
+            return Err(format!(
+                "GET {} ({range}): status {}, not a partial response",
+                self.url,
+                response.status()
+            ));
+        }
+        let expected = format!("bytes {start}-{}/{}", end - 1, self.size);
+        let content_range = response
+            .headers()
+            .get("content-range")
+            .and_then(|value| value.to_str().ok());
+        if content_range != Some(expected.as_str()) {
+            return Err(format!(
+                "GET {} ({range}): content range {content_range:?}, expected {expected:?}",
+                self.url
+            ));
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(end - start + 1)
+            .read_to_vec()
+            .map_err(|error| format!("read {} ({range}) failed: {error}", self.url))?;
+        if bytes.len() as u64 != end - start {
+            return Err(format!("GET {} ({range}): {} bytes", self.url, bytes.len()));
+        }
+        self.requests += 1;
+        self.downloaded += bytes.len() as u64;
+        Ok(bytes)
     }
 }
 
-fn json_entry(entry: &PatternScanEntry) -> JsonPatternEntry {
-    JsonPatternEntry {
-        pattern: entry.name.to_owned(),
-        status: entry.status.label().to_owned(),
-        hits: entry.match_count,
-        target_offset: entry.target_offset,
-        error: entry.error.clone(),
+impl Read for RangeReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() || self.position >= self.size {
+            return Ok(0);
+        }
+        let position = self.position;
+        let (start, bytes) = self
+            .window(position, buf.len() as u64)
+            .map_err(std::io::Error::other)?;
+        let offset = (position - start) as usize;
+        let count = buf.len().min(bytes.len() - offset);
+        buf[..count].copy_from_slice(&bytes[offset..offset + count]);
+        self.position += count as u64;
+        Ok(count)
     }
 }
 
-fn collect_pattern_failures(scans: &[JsonPatternScan]) -> Vec<JsonPatternFailure> {
-    scans
-        .iter()
-        .flat_map(|scan| scan.failures.iter().cloned())
-        .collect()
+impl Seek for RangeReader<'_> {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::End(delta) => self.size.checked_add_signed(delta),
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+        };
+        self.position = position.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before the start")
+        })?;
+        Ok(self.position)
+    }
 }
 
 fn read_verified_existing_zip(
@@ -907,19 +796,27 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Extract the client libraries of `zip`. Entries are chosen by name before
+/// any is read, so a ranged reader fetches only theirs; reading an entry to
+/// its end checks its CRC-32.
 fn extract_steam_libraries(
     args: &Args,
     library_roots: &[&str],
-    zip_bytes: &[u8],
+    zip: &mut (impl Read + Seek),
     output_dir: &Path,
 ) -> Result<Vec<JsonExtractedFile>, String> {
-    let cursor = Cursor::new(zip_bytes);
-    let mut archive =
-        ZipArchive::new(cursor).map_err(|error| format!("open zip failed: {error}"))?;
+    let mut archive = ZipArchive::new(zip).map_err(|error| format!("open zip failed: {error}"))?;
     let mut extracted = 0usize;
     let mut files = Vec::new();
 
-    for index in 0..archive.len() {
+    let wanted: Vec<usize> = (0..archive.len())
+        .filter(|&index| {
+            archive
+                .name_for_index(index)
+                .is_some_and(|name| is_steam_library(library_roots, Path::new(name)))
+        })
+        .collect();
+    for index in wanted {
         let mut file = archive
             .by_index(index)
             .map_err(|error| format!("read zip entry {index} failed: {error}"))?;
@@ -964,7 +861,12 @@ fn is_steam_library(library_roots: &[&str], path: &Path) -> bool {
     let name = path.file_name().and_then(|name| name.to_str());
     if library_roots.is_empty() {
         return path.components().count() == 1
-            && name.is_some_and(|name| name == "steamclient.dylib" || name == "steamui.dylib");
+            && name.is_some_and(|name| {
+                matches!(
+                    name,
+                    "steamclient.dylib" | "steamui.dylib" | "steamclient64.dll" | "SteamUI.dll"
+                )
+            });
     }
     let Some(root) = path
         .components()
@@ -1012,21 +914,6 @@ mod tests {
         assert_eq!(package.file, "bins_steamrt_ubuntu12.zip.hash");
         assert_eq!(package.size, 42);
         assert_eq!(package.sha2, "abc");
-    }
-
-    #[test]
-    fn embedded_target_sets_cover_both_modules() {
-        for (text, architecture) in [
-            (PATTERNS_X86, Architecture::X86),
-            (PATTERNS_X86_64, Architecture::X86_64),
-            (PATTERNS_MACOS_ARM64, Architecture::MacosArm64),
-            (PATTERNS_LINUX_ARM64, Architecture::LinuxArm64),
-        ] {
-            let table = parse_toml_table(text, architecture).expect("embedded targets check");
-            for module in ["steamclient", "steamui"] {
-                assert!(table.entries().iter().any(|entry| entry.module == module));
-            }
-        }
     }
 
     #[test]
@@ -1146,6 +1033,33 @@ mod tests {
         assert!(!is_steam_library(
             ROOTS_ARCHIVE_ROOT,
             Path::new("steamclient.so")
+        ));
+    }
+
+    #[test]
+    fn win64_fetches_the_64_bit_root_level_libraries() {
+        let args = Args::parse(["--platform".to_owned(), "win64".to_owned()]).unwrap();
+        let keys = args
+            .package_requests()
+            .iter()
+            .map(|request| request.kind.manifest_key(args.platform))
+            .collect::<Vec<_>>();
+        assert_eq!(keys, ["bins_win64"]);
+        assert!(args
+            .channel
+            .manifest_url(args.platform)
+            .ends_with("/steam_client_win64"));
+        assert!(is_steam_library(
+            ROOTS_ARCHIVE_ROOT,
+            Path::new("steamclient64.dll")
+        ));
+        assert!(is_steam_library(
+            ROOTS_ARCHIVE_ROOT,
+            Path::new("SteamUI.dll")
+        ));
+        assert!(!is_steam_library(
+            ROOTS_ARCHIVE_ROOT,
+            Path::new("steamclient.dll")
         ));
     }
 
