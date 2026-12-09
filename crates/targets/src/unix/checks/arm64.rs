@@ -1867,22 +1867,37 @@ fn mark_app_change_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     ]))
 }
 
+/// Whether the register the load at `index` wrote is compared with entry
+/// argument `argument` within `distance` steps, before anything rewrites it.
+fn compares_load_with_argument(body: &Body, index: usize, distance: usize, argument: u8) -> bool {
+    let Insn::Load { rt: loaded, .. } = body.steps[index].insn else {
+        return false;
+    };
+    for step in body.steps.iter().skip(index + 1).take(distance) {
+        if let Insn::CmpReg { rn, rm } = step.insn {
+            if (rn == loaded && from_argument(step, rm, argument))
+                || (rm == loaded && from_argument(step, rn, argument))
+            {
+                return true;
+            }
+        }
+        if step.insn.written().contains(&Some(loaded)) {
+            return false;
+        }
+    }
+    false
+}
+
 /// `RepeatedField<uint32>::Reserve(field, new_size)`: reallocates a 4-byte
 /// element array behind an 8-byte header when capacity falls short.
 fn repeated_field_reserve_evidence(code: &[u8], offset: usize) -> Option<Evidence> {
     let body = Body::new(code, offset, 0x200)?;
     Some(Evidence::required([
         (
+            // The capacity just loaded, compared with the requested size.
             "capacity check",
             body.positions(|step| loads_from_argument(step, 0, 4, 4))
-                .any(|index| {
-                    body.follows(index, 4, |step| match step.insn {
-                        Insn::CmpReg { rn, rm } => {
-                            from_argument(step, rn, 1) || from_argument(step, rm, 1)
-                        }
-                        _ => false,
-                    })
-                }),
+                .any(|index| compares_load_with_argument(&body, index, 4, 1)),
         ),
         (
             // `count * 4 + 8`: 4-byte elements behind the arena header.
@@ -1935,6 +1950,39 @@ mod tests {
             0xD63F_0100,         // blr x8
             0xD65F_03C0,         // ret
         ])
+    }
+
+    #[test]
+    fn reserve_compares_the_loaded_capacity_with_the_size() {
+        let check = |words: &[u32]| {
+            repeated_field_reserve_evidence(&code(words), 0)
+                .is_some_and(|evidence| evidence.is_complete())
+        };
+        // lsl w9, w1, #2 ; add w0, w9, #8 ; ret
+        let tail = [0x531E_7429, 0x1100_2120, 0xD65F_03C0];
+        // ldr w8, [x0, #4] ; cmp w8, w1 ; b.ge +0x20
+        let reserve = [[0xB940_0408, 0x6B01_011F, 0x5400_010A].as_slice(), &tail].concat();
+        assert!(check(&reserve));
+        // A bit string resize: the capacity goes to x22, but the size is
+        // compared with the bit count at offset 0.
+        // mov x19, x1 ; ldrsw x22, [x0, #4] ; cmp w21, w22 ; ldr w8, [x0] ;
+        // cmp w19, w8
+        let bit_string = [
+            [
+                0xAA01_03F3,
+                0xB980_0416,
+                0x6B16_02BF,
+                0xB940_0008,
+                0x6B08_027F,
+            ]
+            .as_slice(),
+            &tail,
+        ]
+        .concat();
+        assert!(!check(&bit_string));
+        // ldr w8, [x0, #4] ; mov w8, w1 ; cmp w8, w1
+        let overwritten = [[0xB940_0408, 0x2A01_03E8, 0x6B01_011F].as_slice(), &tail].concat();
+        assert!(!check(&overwritten));
     }
 
     #[test]
