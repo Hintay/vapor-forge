@@ -169,6 +169,7 @@ mod table_tests {
             module: module.to_owned(),
             name: name.to_owned(),
             locate: parse_locate(locate).unwrap(),
+            check: Default::default(),
         }
     }
 

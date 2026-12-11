@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::check_params::{CheckParams, CheckSource, NO_PARAMS};
 use crate::recipe::{self, syntax, Locate, Table, Vocabulary};
 use crate::Pattern;
 
@@ -195,6 +196,15 @@ pub struct RecipeDef {
     pub locate: &'static str,
 }
 
+/// The check parameters a shipped file sets for a target; `check` is the
+/// text of its `check` value, checked by the build.
+#[derive(Clone, Copy, Debug)]
+pub struct CheckDef {
+    pub module: &'static str,
+    pub name: &'static str,
+    pub check: &'static str,
+}
+
 // Generated at compile time from res/targets
 include!(concat!(env!("OUT_DIR"), "/targets_generated.rs"));
 
@@ -220,6 +230,99 @@ pub fn embedded_recipes(architecture: Architecture) -> &'static [RecipeDef] {
         Architecture::LinuxArm64 => EMBEDDED_LINUX_ARM64_RECIPES,
         Architecture::Win64 => EMBEDDED_WIN64_RECIPES,
     }
+}
+
+/// The check parameter entries of the shipped file for one architecture.
+pub fn embedded_checks(architecture: Architecture) -> &'static [CheckDef] {
+    match architecture {
+        Architecture::X86 => EMBEDDED_X86_CHECKS,
+        Architecture::X86_64 => EMBEDDED_X86_64_CHECKS,
+        Architecture::MacosArm64 => EMBEDDED_MACOS_ARM64_CHECKS,
+        Architecture::MacosX86_64 => EMBEDDED_MACOS_X86_64_CHECKS,
+        Architecture::LinuxArm64 => EMBEDDED_LINUX_ARM64_CHECKS,
+        Architecture::Win64 => EMBEDDED_WIN64_CHECKS,
+    }
+}
+
+/// Parameters of a target's check, by module and name.
+type CheckEntry = (String, String, CheckParams);
+
+/// The shipped check parameters of `architecture`, parsed once.
+fn shipped_checks(architecture: Architecture) -> &'static [CheckEntry] {
+    use std::sync::OnceLock;
+    static PARSED: [OnceLock<Vec<CheckEntry>>; 6] = [const { OnceLock::new() }; 6];
+    let index = match architecture {
+        Architecture::X86 => 0,
+        Architecture::X86_64 => 1,
+        Architecture::MacosArm64 => 2,
+        Architecture::MacosX86_64 => 3,
+        Architecture::LinuxArm64 => 4,
+        Architecture::Win64 => 5,
+    };
+    PARSED[index].get_or_init(|| {
+        embedded_checks(architecture)
+            .iter()
+            .map(|definition| {
+                // The build parsed every shipped value with the same parser.
+                let params = CheckParams::parse(definition.check).unwrap_or_default();
+                (
+                    definition.module.to_owned(),
+                    definition.name.to_owned(),
+                    params,
+                )
+            })
+            .collect()
+    })
+}
+
+/// The parameters the shipped file of `architecture` sets for one target.
+fn shipped_check(architecture: Architecture, module: &str, name: &str) -> &'static CheckParams {
+    find_check(shipped_checks(architecture), module, name).unwrap_or(&NO_PARAMS)
+}
+
+/// The parameters `checks` sets for one target.
+fn find_check<'a>(checks: &'a [CheckEntry], module: &str, name: &str) -> Option<&'a CheckParams> {
+    checks
+        .iter()
+        .find(|(entry_module, entry_name, _)| entry_module == module && entry_name == name)
+        .map(|(.., params)| params)
+}
+
+/// Check the parameters of every entry against the check of its target on
+/// `architecture`. A target whose check reads no parameters accepts none.
+fn validate_checks<'a>(
+    architecture: Architecture,
+    checks: impl IntoIterator<Item = (&'a str, &'a str, &'a CheckParams)>,
+) -> Result<(), String> {
+    for (module, name, params) in checks {
+        let Some(specs) = check_specs(architecture, module, name) else {
+            continue;
+        };
+        crate::check_params::validate(specs, params)
+            .map_err(|error| format!("{module} {name:?}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// The parameters the check of target `name` reads on `architecture`.
+#[cfg(any(feature = "runtime-semantic", feature = "tools"))]
+fn check_specs(
+    architecture: Architecture,
+    module: &str,
+    name: &str,
+) -> Option<&'static [crate::check_params::ParamSpec]> {
+    Some(crate::checks::find(module, architecture, name).map_or(&[], |check| check.params()))
+}
+
+/// Without the checks compiled in, only the values' syntax is checked here;
+/// a build that runs the checks checks the rest.
+#[cfg(not(any(feature = "runtime-semantic", feature = "tools")))]
+fn check_specs(
+    _architecture: Architecture,
+    _module: &str,
+    _name: &str,
+) -> Option<&'static [crate::check_params::ParamSpec]> {
+    None
 }
 
 /// Runtime pattern entry (loaded from external TOML file).
@@ -258,6 +361,8 @@ pub struct TargetRegistry {
     patterns: HotfixPatterns,
     /// Hotfix recipes and decoders.
     recipes: Vec<recipe::Entry>,
+    /// Hotfix check parameters.
+    checks: Vec<CheckEntry>,
     hotfix_revision: Option<u64>,
     /// A complete target file read in place of the shipped table.
     file: Option<Vec<recipe::Entry>>,
@@ -271,6 +376,7 @@ impl TargetRegistry {
             family: Some(target.binary_family),
             patterns: HashMap::new(),
             recipes: Vec::new(),
+            checks: Vec::new(),
             hotfix_revision: None,
             file: None,
         }
@@ -284,6 +390,7 @@ impl TargetRegistry {
             family: None,
             patterns: HashMap::new(),
             recipes: Vec::new(),
+            checks: Vec::new(),
             hotfix_revision: None,
             file: None,
         }
@@ -331,6 +438,7 @@ impl TargetRegistry {
             family: None,
             patterns,
             recipes: Vec::new(),
+            checks: Vec::new(),
             hotfix_revision: None,
             file: Some(table.entries().to_vec()),
         })
@@ -348,13 +456,29 @@ impl TargetRegistry {
         family: Option<SteamBinaryFamily>,
     ) -> Result<Self, String> {
         validate_hotfix_entries(&parsed.patterns, parsed.architecture, parsed.binary_family)?;
-        let (patterns, recipes) =
-            hotfix_changes(parsed.architecture, parsed.patterns, parsed.recipes)?;
+        validate_checks(
+            parsed.architecture,
+            parsed
+                .checks
+                .iter()
+                .map(|(module, name, params)| (module.as_str(), name.as_str(), params)),
+        )?;
+        let HotfixChanges {
+            patterns,
+            recipes,
+            checks,
+        } = hotfix_changes(
+            parsed.architecture,
+            parsed.patterns,
+            parsed.recipes,
+            parsed.checks,
+        )?;
         let registry = Self {
             architecture: parsed.architecture,
             family,
             patterns,
             recipes,
+            checks,
             hotfix_revision: parsed.revision,
             file: None,
         };
@@ -436,6 +560,9 @@ impl TargetRegistry {
             {
                 entry.locate = hotfix.locate.clone();
             }
+            if let Some(params) = find_check(&self.checks, &entry.module, &entry.name) {
+                entry.check = params.clone();
+            }
         }
         Table::new(entries, Vocabulary::of(self.architecture))
     }
@@ -453,8 +580,15 @@ impl TargetRegistry {
                     .filter(|entry| entry.module == module)
                     .map(|entry| entry.name.as_str()),
             )
+            .chain(
+                self.checks
+                    .iter()
+                    .filter(|(entry_module, ..)| entry_module == module)
+                    .map(|(_, name, _)| name.as_str()),
+            )
             .collect();
         names.sort_unstable();
+        names.dedup();
         names
     }
 
@@ -486,6 +620,7 @@ fn shipped_entries(architecture: Architecture) -> Result<Vec<recipe::Entry>, Str
                 name: definition.name.to_owned(),
                 locate: syntax::parse_locate(definition.locate)
                     .map_err(|error| format!("{}: {error}", definition.name))?,
+                check: shipped_check(architecture, definition.module, definition.name).clone(),
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -498,6 +633,7 @@ fn shipped_entries(architecture: Architecture) -> Result<Vec<recipe::Entry>, Str
                 module: definition.module.to_owned(),
                 name: definition.name.to_owned(),
                 locate: Locate::Pattern,
+                check: shipped_check(architecture, definition.module, definition.name).clone(),
             });
         }
     }
@@ -507,16 +643,26 @@ fn shipped_entries(architecture: Architecture) -> Result<Vec<recipe::Entry>, Str
 /// Hotfix pattern shapes, by target name.
 type HotfixPatterns = HashMap<String, Vec<RuntimePatternEntry>>;
 
+/// What a hotfix changes in a shipped table: pattern shapes, recipes and
+/// decoders, and check parameters.
+struct HotfixChanges {
+    patterns: HotfixPatterns,
+    recipes: Vec<recipe::Entry>,
+    checks: Vec<CheckEntry>,
+}
+
 /// The hotfix entries that change the shipped table of `architecture`;
 /// entries equal to the shipped ones are dropped. Each must name a target
 /// the shipped file declares, in a form the target accepts: a pattern or a
 /// recipe where the target is a function address, the same decoder where a
-/// decoder yields the target.
+/// decoder yields the target. A target the hotfix declares takes the check
+/// parameters of its hotfix entry, none when the entry sets none.
 fn hotfix_changes(
     architecture: Architecture,
     mut patterns: HotfixPatterns,
     mut recipes: Vec<recipe::Entry>,
-) -> Result<(HotfixPatterns, Vec<recipe::Entry>), String> {
+    mut checks: Vec<CheckEntry>,
+) -> Result<HotfixChanges, String> {
     let shipped = shipped_entries(architecture)?;
     let declared = |module: &str, name: &str| {
         shipped
@@ -569,8 +715,19 @@ fn hotfix_changes(
             _ => {}
         }
     }
-    recipes.retain(|entry| shipped.iter().all(|shipped| shipped != entry));
-    Ok((patterns, recipes))
+    recipes.retain(|entry| {
+        shipped.iter().all(|shipped| {
+            shipped.module != entry.module
+                || shipped.name != entry.name
+                || shipped.locate != entry.locate
+        })
+    });
+    checks.retain(|(module, name, params)| params != shipped_check(architecture, module, name));
+    Ok(HotfixChanges {
+        patterns,
+        recipes,
+        checks,
+    })
 }
 
 fn decoder_target(name: &str, decoder: &str) -> String {
@@ -594,20 +751,48 @@ pub fn parse_toml_table(text: &str, architecture: Architecture) -> Result<Table,
     let ParsedEntries {
         patterns,
         mut recipes,
+        checks,
     } = parse_toml_entries(&body)?;
+    validate_checks(
+        architecture,
+        checks
+            .iter()
+            .map(|(module, name, params)| (module.as_str(), name.as_str(), params)),
+    )?;
     for (name, entry) in patterns {
         if !recipes
             .iter()
             .any(|target| target.module == entry.module && target.name == name)
         {
+            let check = find_check(&checks, &entry.module, &name)
+                .cloned()
+                .unwrap_or_default();
             recipes.push(recipe::Entry {
                 module: entry.module,
                 name,
                 locate: Locate::Pattern,
+                check,
             });
         }
     }
     Table::new(recipes, Vocabulary::of(architecture))
+}
+
+impl CheckSource for TargetRegistry {
+    /// The hotfix's parameters for a target it declares, otherwise those of
+    /// the file read in place of the shipped table, or the shipped ones.
+    fn check_params(&self, module: &str, name: &str) -> &CheckParams {
+        if let Some(params) = find_check(&self.checks, module, name) {
+            return params;
+        }
+        match &self.file {
+            Some(entries) => entries
+                .iter()
+                .find(|entry| entry.module == module && entry.name == name)
+                .map_or(&NO_PARAMS, |entry| &entry.check),
+            None => shipped_check(self.architecture, module, name),
+        }
+    }
 }
 
 /// A looked-up pattern group from either embedded or runtime data.
@@ -702,6 +887,7 @@ struct ParsedHotfix {
     revision: Option<u64>,
     patterns: HashMap<String, Vec<RuntimePatternEntry>>,
     recipes: Vec<recipe::Entry>,
+    checks: Vec<CheckEntry>,
 }
 
 /// The `[hotfix]` block that heads a target file served as a hotfix.
@@ -824,6 +1010,7 @@ fn parse_hotfix(text: &str) -> Result<ParsedHotfix, String> {
         revision: envelope.revision,
         patterns: group_patterns(entries.patterns),
         recipes: entries.recipes,
+        checks: entries.checks,
     })
 }
 
@@ -954,10 +1141,12 @@ pub fn select_variants<T>(
         .collect()
 }
 
-/// Pattern and recipe entries of a target file, in file order.
+/// Pattern and recipe entries of a target file, in file order, with the
+/// check parameters of every target the file declares.
 struct ParsedEntries {
     patterns: Vec<(String, RuntimePatternEntry)>,
     recipes: Vec<recipe::Entry>,
+    checks: Vec<CheckEntry>,
 }
 
 /// The keys of one section, before it is turned into an entry.
@@ -972,6 +1161,7 @@ struct Section {
     callee_pattern: Option<String>,
     family: Option<SteamBinaryFamily>,
     locate: Option<recipe::Locate>,
+    check: Option<CheckParams>,
 }
 
 fn parse_toml_entries(text: &str) -> Result<ParsedEntries, String> {
@@ -981,6 +1171,7 @@ fn parse_toml_entries(text: &str) -> Result<ParsedEntries, String> {
     let mut parsed = ParsedEntries {
         patterns: Vec::new(),
         recipes: Vec::new(),
+        checks: Vec::new(),
     };
     let mut primaries: HashMap<(String, String), RuntimePatternEntry> = HashMap::new();
     let mut section: Option<Section> = None;
@@ -1040,6 +1231,17 @@ fn parse_toml_entries(text: &str) -> Result<ParsedEntries, String> {
                             .map_err(|error| format!("line {line_no}: locate: {error}"))?,
                     );
                 }
+                "check" if current.is_variant => {
+                    return Err(format!(
+                        "line {line_no}: check applies to the target, not a variant"
+                    ));
+                }
+                "check" => {
+                    current.check = Some(
+                        CheckParams::parse(value)
+                            .map_err(|error| format!("line {line_no}: check: {error}"))?,
+                    );
+                }
                 _ => return Err(format!("line {line_no}: unknown key {key:?}")),
             }
         } else {
@@ -1069,6 +1271,7 @@ fn finish_section(
         callee_pattern,
         family,
         locate,
+        check,
     } = section;
     let key = (module.clone(), name.clone());
     let declared = primaries.contains_key(&key)
@@ -1088,10 +1291,15 @@ fn finish_section(
                 "line {start_line}: duplicate primary pattern section for {name:?}"
             ));
         }
+        let check = check.unwrap_or_default();
+        parsed
+            .checks
+            .push((module.clone(), name.clone(), check.clone()));
         parsed.recipes.push(recipe::Entry {
             module,
             name,
             locate,
+            check,
         });
         return Ok(());
     }
@@ -1137,6 +1345,11 @@ fn finish_section(
             ));
         }
         primaries.insert(key, entry.clone());
+        parsed.checks.push((
+            entry.module.clone(),
+            name.clone(),
+            check.unwrap_or_default(),
+        ));
     }
     parsed.patterns.push((name, entry));
     Ok(())
@@ -1277,6 +1490,7 @@ callee_pattern = "55 89 E5"
             family: None,
             patterns,
             recipes: Vec::new(),
+            checks: Vec::new(),
             hotfix_revision: None,
             file: None,
         };
@@ -2099,6 +2313,122 @@ optional = true
                 .unwrap()
         };
         assert!(position(INIT) < position("CNetPacket::Alloc"));
+    }
+
+    /// The shipped section of recipe target `name` with `check` added.
+    fn with_check(architecture: Architecture, module: &str, name: &str, check: &str) -> String {
+        let locate = embedded_recipes(architecture)
+            .iter()
+            .find(|definition| definition.module == module && definition.name == name)
+            .unwrap()
+            .locate;
+        format!("[{module}.\"{name}\"]\nlocate = {locate}\ncheck = {check}\n")
+    }
+
+    const FILL: &str = "CSteamUIAppController::FillInAppOverview";
+
+    #[test]
+    fn a_hotfix_may_change_only_check_parameters() {
+        let x86_64 = Architecture::X86_64;
+        let text = with_check(x86_64, "steamui", FILL, "{ has_bits = 0x18 }");
+        let registry = hotfix_for(x86_64, &text).unwrap();
+        assert_eq!(registry.hotfix_names("steamui"), [FILL]);
+        assert!(registry.hotfix_names("steamclient").is_empty());
+        let expected = CheckParams::parse("{ has_bits = 0x18 }").unwrap();
+        assert_eq!(registry.check_params("steamui", FILL), &expected);
+        let table = registry.table().unwrap();
+        assert_eq!(table.check_params("steamui", FILL), &expected);
+        // The locator stays the shipped one, and so do other targets'
+        // parameters.
+        let shipped = TargetRegistry::embedded_any_family(x86_64);
+        assert_eq!(
+            locate_of(&registry, "steamui", FILL),
+            locate_of(&shipped, "steamui", FILL)
+        );
+        assert!(registry
+            .check_params("steamclient", "CNetPacket::Init")
+            .is_empty());
+        // A table with other parameters is another table.
+        assert_ne!(table, shipped.table().unwrap());
+
+        // Restating the shipped entry changes nothing.
+        let text = with_check(x86_64, "steamui", FILL, "{}");
+        assert!(hotfix_for(x86_64, &text)
+            .unwrap()
+            .hotfix_names("steamui")
+            .is_empty());
+    }
+
+    #[test]
+    fn check_parameters_belong_to_the_target() {
+        let error = hotfix_for(
+            Architecture::X86,
+            "[steamclient.\"CNetPacket::Init\"]\npattern = \"AA\"\n\n\
+             [[steamclient.\"CNetPacket::Init\".variants]]\npattern = \"BB\"\n\
+             family = \"ordinary\"\ncheck = { fields = [0, 0x100] }\n",
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("not a variant"), "{error}");
+        let text = with_check(Architecture::X86_64, "steamui", FILL, "{ has_bits = -8 }");
+        let error = hotfix_for(Architecture::X86_64, &text).err().unwrap();
+        assert!(error.contains("negative value"), "{error}");
+    }
+
+    #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
+    #[test]
+    fn check_parameters_are_ones_the_check_reads() {
+        let x86_64 = Architecture::X86_64;
+        for (check, expected) in [
+            ("{ has_bit = 0x18 }", "unknown check parameter \"has_bit\""),
+            ("{ window = 0x8000 }", "outside"),
+            ("{ getters = [8] }", "expected an integer"),
+        ] {
+            let text = with_check(x86_64, "steamui", FILL, check);
+            let error = hotfix_for(x86_64, &text).err().unwrap();
+            assert!(error.contains(expected), "{check}: {error}");
+        }
+        // Windows checks are held to the same rule.
+        let windows = |check| {
+            let text = with_check(
+                Architecture::Win64,
+                "steamclient",
+                "CUser::RemoveSiteLicenses",
+                check,
+            );
+            hotfix_for(Architecture::Win64, &text)
+        };
+        windows("{ window = 0x100 }").unwrap();
+        let error = windows("{ windows = 0x100 }").err().unwrap();
+        assert!(error.contains("unknown check parameter"), "{error}");
+        // A target file read in place is held to the same rule.
+        let mut edited = include_str!("../../../res/targets/linux-x86_64.toml").to_owned();
+        edited = edited.replacen(
+            "[steamui.\"CSteamUIAppController::FillInAppOverview\"]\n",
+            "[steamui.\"CSteamUIAppController::FillInAppOverview\"]\ncheck = { has_bit = 1 }\n",
+            1,
+        );
+        let error = TargetRegistry::from_table_text(&edited, x86_64)
+            .err()
+            .unwrap();
+        assert!(error.contains("unknown check parameter"), "{error}");
+    }
+
+    #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
+    #[test]
+    fn shipped_check_parameters_are_valid() {
+        for architecture in Architecture::ALL {
+            for definition in embedded_checks(architecture) {
+                CheckParams::parse(definition.check).unwrap();
+            }
+            validate_checks(
+                architecture,
+                shipped_checks(architecture)
+                    .iter()
+                    .map(|(module, name, params)| (module.as_str(), name.as_str(), params)),
+            )
+            .unwrap();
+        }
     }
 
     #[test]

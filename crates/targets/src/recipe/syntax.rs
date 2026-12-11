@@ -415,6 +415,44 @@ pub enum Pick {
     Lowest,
 }
 
+/// A value a body check reads from its target's entry in place of a built-in
+/// one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CheckValue {
+    Integer(u64),
+    List(Vec<u64>),
+}
+
+/// Parse the value of a `check` key: an inline table whose values are
+/// non-negative integers or arrays of them, as
+/// `check = { has_bits = 0x10, sizes = [0xC8, 0x68] }`.
+pub fn parse_check(text: &str) -> Result<Vec<(String, CheckValue)>, String> {
+    let Value::Table(entries) = parse_value(text)? else {
+        return Err("expected an inline table".to_owned());
+    };
+    let integer = |key: &str, value: &Value| match value {
+        Value::Integer(value) => {
+            u64::try_from(*value).map_err(|_| format!("{key}: negative value {value}"))
+        }
+        _ => Err(format!("{key}: expected an integer")),
+    };
+    entries
+        .iter()
+        .map(|(key, value)| {
+            let value = match value {
+                Value::Array(items) => CheckValue::List(
+                    items
+                        .iter()
+                        .map(|item| integer(key, item))
+                        .collect::<Result<_, _>>()?,
+                ),
+                value => CheckValue::Integer(integer(key, value)?),
+            };
+            Ok((key.clone(), value))
+        })
+        .collect()
+}
+
 /// Parse the value of a `locate` key.
 pub fn parse_locate(text: &str) -> Result<Locate, String> {
     let value = parse_value(text)?;

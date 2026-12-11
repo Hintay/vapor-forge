@@ -46,7 +46,7 @@ fn main() {
             .join("targets")
             .join(format!("{platform}-{arch}.toml"));
         println!("cargo:rerun-if-changed={}", toml_path.display());
-        let (entries, recipes) = load_entries(&toml_path, platform, arch);
+        let (entries, recipes, checks) = load_entries(&toml_path, platform, arch);
         code.push_str(&format!(
             "pub const {table}: &[crate::registry::PatternDef; {}] = &[\n",
             entries.len()
@@ -62,7 +62,18 @@ fn main() {
         for recipe in &recipes {
             code.push_str(&format!(
                 "    crate::registry::RecipeDef {{ module: {:?}, name: {:?}, locate: {:?} }},\n",
-                recipe.module, recipe.name, recipe.locate
+                recipe.module, recipe.name, recipe.text
+            ));
+        }
+        code.push_str("];\n\n");
+        code.push_str(&format!(
+            "pub const {table}_CHECKS: &[crate::registry::CheckDef; {}] = &[\n",
+            checks.len()
+        ));
+        for check in &checks {
+            code.push_str(&format!(
+                "    crate::registry::CheckDef {{ module: {:?}, name: {:?}, check: {:?} }},\n",
+                check.module, check.name, check.text
             ));
         }
         code.push_str("];\n\n");
@@ -95,7 +106,7 @@ fn load_entries(
     toml_path: &Path,
     platform: &str,
     arch: &str,
-) -> (Vec<GeneratedEntry>, Vec<GeneratedRecipe>) {
+) -> (Vec<GeneratedEntry>, Vec<GeneratedKey>, Vec<GeneratedKey>) {
     let toml_str = fs::read_to_string(toml_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {}", toml_path.display(), e));
     let root: TomlRoot = toml::from_str(&toml_str)
@@ -122,11 +133,15 @@ fn load_entries(
 
     let mut entries: Vec<GeneratedEntry> = Vec::new();
     let mut located: Vec<(String, String)> = Vec::new();
+    let mut checked: Vec<(String, String)> = Vec::new();
     for (module, table) in [
         ("steamclient", &root.steamclient),
         ("steamui", &root.steamui),
     ] {
         for (name, entry) in table.iter().flatten() {
+            if entry.check.is_some() {
+                checked.push((module.to_owned(), name.clone()));
+            }
             match (&entry.pattern, &entry.locate) {
                 (Some(_), None) => push_generated_entries(&mut entries, name, module, entry),
                 (None, Some(_)) => {
@@ -153,7 +168,24 @@ fn load_entries(
             .then_with(|| a.ordinal.cmp(&b.ordinal))
     });
 
-    let recipes = locate_lines(toml_path, &toml_str);
+    let recipes = key_lines(toml_path, &toml_str, "locate", |value| {
+        syntax::parse_locate(value).map(drop)
+    });
+    let checks = key_lines(toml_path, &toml_str, "check", |value| {
+        syntax::parse_check(value).map(drop)
+    });
+    let mut listed_checks: Vec<(String, String)> = checks
+        .iter()
+        .map(|check| (check.module.clone(), check.name.clone()))
+        .collect();
+    listed_checks.sort();
+    checked.sort();
+    assert_eq!(
+        listed_checks,
+        checked,
+        "{}: check keys must sit in their target's section",
+        toml_path.display()
+    );
     let mut listed: Vec<(String, String)> = recipes
         .iter()
         .map(|recipe| (recipe.module.clone(), recipe.name.clone()))
@@ -166,12 +198,17 @@ fn load_entries(
         "{}: locate keys must sit in their target's section",
         toml_path.display()
     );
-    (entries, recipes)
+    (entries, recipes, checks)
 }
 
-/// The text of every `locate` value, in file order, checked with the
-/// runtime's parser.
-fn locate_lines(toml_path: &Path, text: &str) -> Vec<GeneratedRecipe> {
+/// The text of every `key` value, in file order, checked with the runtime's
+/// parser.
+fn key_lines(
+    toml_path: &Path,
+    text: &str,
+    key: &str,
+    parse: impl Fn(&str) -> Result<(), String>,
+) -> Vec<GeneratedKey> {
     let mut recipes = Vec::new();
     let mut section: Option<(String, String)> = None;
     for (index, line) in text.lines().enumerate() {
@@ -188,23 +225,23 @@ fn locate_lines(toml_path: &Path, text: &str) -> Vec<GeneratedRecipe> {
                 });
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
+        let Some((written, value)) = line.split_once('=') else {
             continue;
         };
-        if key.trim() != "locate" {
+        if written.trim() != key {
             continue;
         }
         let (module, name) = section
             .clone()
-            .unwrap_or_else(|| panic!("{}: locate outside a target section", at()));
+            .unwrap_or_else(|| panic!("{}: {key} outside a target section", at()));
         let value = value.trim();
-        if let Err(error) = syntax::parse_locate(value) {
-            panic!("{}: {name:?}: {error}", at());
+        if let Err(error) = parse(value) {
+            panic!("{}: {name:?}: {key}: {error}", at());
         }
-        recipes.push(GeneratedRecipe {
+        recipes.push(GeneratedKey {
             module,
             name,
-            locate: value.to_owned(),
+            text: value.to_owned(),
         });
     }
     recipes
@@ -309,8 +346,10 @@ struct TomlHotfix {
 #[serde(deny_unknown_fields)]
 struct TomlEntry {
     pattern: Option<String>,
-    /// A recipe; its text is read and checked by [`locate_lines`].
+    /// A recipe; its text is read and checked by [`key_lines`].
     locate: Option<toml::Value>,
+    /// Check parameters; their text is read and checked by [`key_lines`].
+    check: Option<toml::Value>,
     follow: Option<String>,
     callee_pattern: Option<String>,
     variants: Option<Vec<TomlVariant>>,
@@ -327,10 +366,11 @@ struct TomlVariant {
     family: Option<String>,
 }
 
-struct GeneratedRecipe {
+/// The text of one key of a target's section.
+struct GeneratedKey {
     module: String,
     name: String,
-    locate: String,
+    text: String,
 }
 
 struct GeneratedEntry {

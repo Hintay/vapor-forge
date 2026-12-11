@@ -10,6 +10,7 @@ pub mod appinfo_cache;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod arg_flow;
 pub mod arm64;
+pub mod check_params;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod cnet_packet;
 mod code_search;

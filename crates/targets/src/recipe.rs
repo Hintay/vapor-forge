@@ -12,16 +12,18 @@ mod eval;
 #[cfg(test)]
 mod tests;
 
+use crate::check_params::{CheckParams, CheckSource, NO_PARAMS};
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub use eval::{candidates, check_copies, evaluate, receiver, Host};
 pub use syntax::{Filter, Implementation, Locate, Map, Operand, Pick, Recipe, Source, StringRef};
 
-/// One target and how it is located.
+/// One target, how it is located and the parameters of its check.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub module: String,
     pub name: String,
     pub locate: Locate,
+    pub check: CheckParams,
 }
 
 /// The code a platform registers for recipes to name: shape predicates,
@@ -107,6 +109,13 @@ impl Table {
         self.entries
             .iter()
             .find(|entry| entry.module == module && entry.name == name)
+    }
+}
+
+impl CheckSource for Table {
+    fn check_params(&self, module: &str, name: &str) -> &CheckParams {
+        self.get(module, name)
+            .map_or(&NO_PARAMS, |entry| &entry.check)
     }
 }
 
