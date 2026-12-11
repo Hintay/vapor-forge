@@ -356,7 +356,6 @@ impl SteamPackageAccess {
                     // SAFETY: as above.
                     && unsafe { self.depot_ids().contains(&raw_id) });
             if present {
-                debug!(app_id = raw_id, "package: already in pkg0, skipping");
                 continue;
             }
             if self.append(raw_id) {
@@ -867,6 +866,10 @@ pub(crate) fn reset_account_state() {
     CPKG_INFO_PTR.store(0, Ordering::Release);
     PKG0_PTR.store(0, Ordering::Release);
     RECLASSIFY_POSTED.store(false, Ordering::Release);
+    LAST_RESTORE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
     let mut dispatch = UPDATE_DISPATCH
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1070,6 +1073,89 @@ pub(crate) fn run_pending_ownership_refresh(config: &vapor_forge_config::Runtime
     }
 }
 
+// Apps the last pkg0 restore was queued for, so an app Steam keeps leaving
+// out of its listing does not queue the same restore on every enumeration.
+static LAST_RESTORE: Mutex<Vec<AppId>> = Mutex::new(Vec::new());
+
+/// Compare the apps Steam enumerated from its licenses with what pkg0 should
+/// carry. Steam rebuilds pkg0 when it downloads a newer pkg0, which removes the
+/// appended apps; queue a restore when that happened.
+pub(crate) fn check_subscribed_listing(listed: &[u32]) {
+    if !crate::client::install::PKG0_INJECTED.load(Ordering::Acquire) {
+        return;
+    }
+    let package_state = crate::client::install::package_state();
+    if !package_state.is_active() {
+        return;
+    }
+    let runtime = crate::client::install::runtime_snapshot();
+    let controlled = vapor_forge_features::package::controlled_app_ids(
+        &runtime.config,
+        &runtime.script_state.apps,
+    );
+    let in_depots: std::collections::HashSet<u32> =
+        moved_to_depots().keys().map(|&(_, id)| id).collect();
+    let missing = package_state.missing_from_listing(&controlled, listed, |app_id| {
+        in_depots.contains(&app_id.0) || vapor_forge_features::apps::is_family_shared(app_id)
+    });
+    {
+        let mut last = LAST_RESTORE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *last == missing {
+            return;
+        }
+        last.clone_from(&missing);
+    }
+    if missing.is_empty() {
+        return;
+    }
+    warn!(
+        missing = missing.len(),
+        sample = ?missing.iter().take(16).collect::<Vec<_>>(),
+        "package: pkg0 no longer carries injected apps, restoring"
+    );
+    if !refresh_pkg0_ptr() {
+        // Retry the lookup on the next enumeration.
+        LAST_RESTORE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+    queue_reload(controlled);
+}
+
+/// Look pkg0 up again and publish it if Steam replaced the object. Returns
+/// whether a valid pkg0 is published afterward.
+fn refresh_pkg0_ptr() -> bool {
+    let this = CPKG_INFO_PTR.load(Ordering::Acquire) as *mut c_void;
+    if this.is_null() {
+        return pkg0_captured();
+    }
+    // SAFETY: resolved once before hook installation and read-only afterward.
+    let Some(get_pkg) = (unsafe { *std::ptr::addr_of!(FN_GET_PKG_INFO) }) else {
+        return pkg0_captured();
+    };
+    // SAFETY: the receiver was captured from Steam's own GetPackageInfo call
+    // and the callable was validated against this ABI.
+    let current = unsafe { get_pkg(this, 0, PKG0_ACCESS_TOKEN) };
+    let previous = PKG0_PTR.load(Ordering::Acquire);
+    if current as usize == previous {
+        return previous != 0;
+    }
+    warn!(
+        previous = format_args!("0x{previous:x}"),
+        current = format_args!("0x{:x}", current as usize),
+        "package: Steam replaced pkg0"
+    );
+    PKG0_PTR.store(0, Ordering::Release);
+    if !current.is_null() {
+        // SAFETY: current was returned by Steam's typed package lookup.
+        unsafe { capture_validated_pkg0(current) };
+    }
+    pkg0_captured()
+}
+
 fn queue_initial_injection() {
     if crate::client::install::PKG0_INJECTED.load(Ordering::Acquire) {
         try_post_update();
@@ -1193,7 +1279,12 @@ fn run_update_work_item(generation: u64) {
             return false;
         }
         // The snapshot may have found family licenses for new additions.
-        let diff = package_state.compute_hot_reload_diff(&without_family_shared(&controlled));
+        let eligible = without_family_shared(&controlled);
+        let mut diff = package_state.compute_hot_reload_diff(&eligible);
+        // Steam rebuilds pkg0 when it refetches package info, which drops the
+        // apps appended earlier; append whichever of them pkg0 lost.
+        diff.additions
+            .extend(package_state.recorded_injections(&eligible));
         let applied = access.apply_reload_diff(&diff);
         package_state.apply_diff(&applied);
         info!(

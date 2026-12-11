@@ -169,5 +169,8 @@ unsafe { original(this, app_list, size, a3) };
 
     // SAFETY: app_list buffer has `size` u32 slots, provided by Steam's caller.
     let slice = unsafe { std::slice::from_raw_parts_mut(app_list, size as usize) };
+    if pkg0_injected {
+        super::package::check_subscribed_listing(&slice[..count as usize]);
+    }
     vapor_forge_features::apps::on_get_subscribed_apps(&cfg, slice, count)
 }

@@ -96,6 +96,36 @@ impl PackageState {
         }
     }
 
+    /// Recorded pkg0 apps that are still controlled. Steam can rebuild pkg0
+    /// from fresh package info, so these may need to be appended again.
+    pub fn recorded_injections(&self, controlled_ids: &[AppId]) -> Vec<AppId> {
+        let guard = self.injected_apps.lock().unwrap();
+        controlled_ids
+            .iter()
+            .copied()
+            .filter(|id| guard.contains(id))
+            .collect()
+    }
+
+    /// Recorded pkg0 apps that are still controlled but absent from the apps
+    /// Steam just enumerated from its licenses. `kept_elsewhere` names the ones
+    /// pkg0 carries outside its app list on purpose.
+    pub fn missing_from_listing(
+        &self,
+        controlled_ids: &[AppId],
+        listed: &[u32],
+        kept_elsewhere: impl Fn(AppId) -> bool,
+    ) -> Vec<AppId> {
+        let listed: HashSet<u32> = listed.iter().copied().collect();
+        let mut missing: Vec<AppId> = self
+            .recorded_injections(controlled_ids)
+            .into_iter()
+            .filter(|id| !listed.contains(&id.0) && !kept_elsewhere(*id))
+            .collect();
+        missing.sort_unstable_by_key(|id| id.0);
+        missing
+    }
+
     /// Update the injected set after a hot-reload diff is applied.
     pub fn apply_diff(&self, diff: &ReloadDiff) {
         let mut guard = self.injected_apps.lock().unwrap();
@@ -186,6 +216,21 @@ mod tests {
 
         assert!(!state.is_active());
         assert_eq!(state.injected_count(), 0);
+    }
+
+    #[test]
+    fn missing_from_listing_reports_recorded_apps_steam_no_longer_lists() {
+        let state = PackageState::new();
+        state.record_injected(&[AppId(100), AppId(200), AppId(300), AppId(400)]);
+        let controlled = [AppId(100), AppId(200), AppId(300), AppId(500)];
+        // 400 is no longer controlled, 500 was never injected, 300 is kept
+        // in the depot list.
+        let missing = state.missing_from_listing(&controlled, &[100, 7], |id| id == AppId(300));
+        assert_eq!(missing, vec![AppId(200)]);
+        assert_eq!(
+            state.recorded_injections(&controlled),
+            vec![AppId(100), AppId(200), AppId(300)]
+        );
     }
 
     #[test]
