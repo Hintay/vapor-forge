@@ -106,8 +106,10 @@ impl References {
                 image.function_loads(&mut loads);
             }
         }
-        loads.sort_unstable();
-        calls.sort_unstable();
+        // One 64-bit key compares faster than the pair, in the same order.
+        let key = |&(target, site): &(u32, u32)| u64::from(target) << 32 | u64::from(site);
+        loads.sort_unstable_by_key(key);
+        calls.sort_unstable_by_key(key);
         loads.shrink_to_fit();
         calls.shrink_to_fit();
         Self {
@@ -161,21 +163,36 @@ impl References {
 /// `(is_call, target, site)`.
 fn x86_sites(code: &[u8], base: u32, rip_loads: bool, mut visit: impl FnMut(bool, u32, u32)) {
     // A five-byte call can start at the last five bytes.
-    for at in 0..code.len().saturating_sub(4) {
-        let site = base + at as u32;
-        if rip_loads {
-            if let Some(target) = rip_lea_target(code, at, u64::from(base))
-                .and_then(|target| u32::try_from(target).ok())
-            {
-                visit(false, target, site);
-            }
-        }
-        if code[at] == 0xe8 {
+    let end = code.len().saturating_sub(4);
+    let call = |at: usize| {
+        (at < end).then(|| {
+            let site = base + at as u32;
             let displacement =
                 i32::from_le_bytes([code[at + 1], code[at + 2], code[at + 3], code[at + 4]]);
-            if let Ok(target) = u32::try_from(i64::from(site) + 5 + i64::from(displacement)) {
+            u32::try_from(i64::from(site) + 5 + i64::from(displacement))
+                .ok()
+                .map(|target| (target, site))
+        })?
+    };
+    if !rip_loads {
+        for (target, site) in memchr::memchr_iter(0xe8, code).filter_map(call) {
+            visit(true, target, site);
+        }
+        return;
+    }
+    // Only offsets holding a call opcode, or followed by the `lea` opcode,
+    // can start a site.
+    for at in memchr::memchr2_iter(0xe8, 0x8d, code) {
+        if code[at] == 0xe8 {
+            if let Some((target, site)) = call(at) {
                 visit(true, target, site);
             }
+        } else if let Some(target) = at
+            .checked_sub(1)
+            .and_then(|start| rip_lea_target(code, start, u64::from(base)))
+            .and_then(|target| u32::try_from(target).ok())
+        {
+            visit(false, target, base + at as u32 - 1);
         }
     }
 }
@@ -223,6 +240,59 @@ impl Join for PicState {
                 }
                 Some(_) => {}
                 None => self.frame.push((slot, incoming)),
+            }
+        }
+    }
+}
+
+/// Values of the 31 AArch64 general registers and the zero register: a
+/// known mask and the values, half the size of `[Option<T>; 32]`, which
+/// matters for the states saved at branch targets.
+#[derive(Clone, Copy)]
+struct Lanes<T> {
+    known: u32,
+    values: [T; 32],
+}
+
+impl<T: Copy + Default + PartialEq> Lanes<T> {
+    fn new() -> Self {
+        Self {
+            known: 0,
+            values: [T::default(); 32],
+        }
+    }
+
+    fn get(&self, register: u8) -> Option<T> {
+        (self.known >> register & 1 != 0).then(|| self.values[usize::from(register)])
+    }
+
+    fn set(&mut self, register: u8, value: Option<T>) {
+        match value {
+            Some(value) => {
+                self.known |= 1 << register;
+                self.values[usize::from(register)] = value;
+            }
+            None => self.known &= !(1 << register),
+        }
+    }
+
+    /// Forget the registers in `mask`.
+    fn clear(&mut self, mask: u32) {
+        self.known &= !mask;
+    }
+}
+
+impl<T: Copy + PartialEq> Join for Lanes<T> {
+    fn join(&mut self, other: &Self) {
+        let mut incoming = other.known;
+        while incoming != 0 {
+            let register = incoming.trailing_zeros() as usize;
+            incoming &= incoming - 1;
+            if self.known >> register & 1 == 0 {
+                self.known |= 1 << register;
+                self.values[register] = other.values[register];
+            } else if self.values[register] != other.values[register] {
+                self.known &= !(1 << register);
             }
         }
     }
@@ -743,14 +813,78 @@ fn track_pic(
         }
         return;
     }
-    if state.values.iter().all(Option::is_none) {
+    let live = state
+        .values
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| value.is_some())
+        .fold(0u8, |mask, (index, _)| mask | 1 << index);
+    if live == 0 {
         return;
+    }
+    if let Some(bound) = write_bound(instruction) {
+        debug_assert!(
+            writes(factory, instruction)
+                .filter_map(gpr32_index)
+                .all(|index| bound >> index & 1 != 0),
+            "{:?} writes outside its bound",
+            instruction.code()
+        );
+        if bound & live == 0 {
+            return;
+        }
     }
     for register in writes(factory, instruction) {
         if let Some(index) = gpr32_index(register) {
             state.values[index] = None;
         }
     }
+}
+
+/// The general registers a common instruction may write, as a mask in
+/// [`gpr32_index`] order, without asking the instruction info factory: its
+/// register operands, and the stack pointer (and frame pointer for `leave`)
+/// it moves. `None` when the instruction may write registers it does not
+/// name.
+fn write_bound(instruction: &Instruction) -> Option<u8> {
+    const ESP: u8 = 1 << 4;
+    const EBP: u8 = 1 << 5;
+    let implicit = match instruction.mnemonic() {
+        Mnemonic::Mov
+        | Mnemonic::Movzx
+        | Mnemonic::Movsx
+        | Mnemonic::Lea
+        | Mnemonic::Add
+        | Mnemonic::Sub
+        | Mnemonic::Adc
+        | Mnemonic::Sbb
+        | Mnemonic::And
+        | Mnemonic::Or
+        | Mnemonic::Xor
+        | Mnemonic::Cmp
+        | Mnemonic::Test
+        | Mnemonic::Inc
+        | Mnemonic::Dec
+        | Mnemonic::Neg
+        | Mnemonic::Not
+        | Mnemonic::Shl
+        | Mnemonic::Shr
+        | Mnemonic::Sar
+        | Mnemonic::Jmp
+        | Mnemonic::Nop => 0,
+        // One-operand IMUL writes EDX:EAX.
+        Mnemonic::Imul if instruction.op_count() >= 2 => 0,
+        Mnemonic::Push | Mnemonic::Pop | Mnemonic::Ret => ESP,
+        Mnemonic::Leave => ESP | EBP,
+        _ if instruction.is_jcc_short_or_near() => 0,
+        _ => return None,
+    };
+    Some((0..instruction.op_count()).fold(implicit, |mask, operand| {
+        if instruction.op_kind(operand) != OpKind::Register {
+            return mask;
+        }
+        gpr32_index(instruction.op_register(operand)).map_or(mask, |index| mask | 1 << index)
+    }))
 }
 
 fn walk_arm64(
@@ -760,13 +894,24 @@ fn walk_arm64(
     visit: &mut dyn FnMut(Event) -> bool,
 ) {
     // Addresses formed from `adrp`, and low halves of 32-bit `movz`.
-    let mut state = ([None::<u64>; 32], [None::<u32>; 32]);
+    let mut state = (Lanes::<u64>::new(), Lanes::<u32>::new());
     let mut flow = Flow::new();
     for (index, chunk) in bytes.chunks_exact(4).take(max_instructions).enumerate() {
         let word = u32::from_le_bytes(chunk.try_into().unwrap());
         let site = start + 4 * index as u64;
         flow.arrive(site, &mut state);
         let (values, halves) = &mut state;
+        // A load or store gives no value, event or branch, and writes only
+        // registers named by its Rt, Rn, Rt2 or Rs field: when none of them
+        // holds a value, it changes nothing.
+        if word & 0x0A00_0000 == 0x0800_0000 {
+            let fields = [0, 5, 10, 16]
+                .into_iter()
+                .fold(0u32, |mask, shift| mask | 1 << (word >> shift & 0x1F));
+            if (values.known | halves.known) & fields == 0 {
+                continue;
+            }
+        }
         let insn = arm64::decode(word, site as i64);
         let wide = word >> 31 != 0;
         let mut event = None;
@@ -775,12 +920,12 @@ fn walk_arm64(
         match insn {
             Insn::Adrp { page, .. } => value = Some(page as u64),
             Insn::AddImm { rn, imm, .. } if wide => {
-                value = values[usize::from(rn)].map(|base| base.wrapping_add(imm));
+                value = values.get(rn).map(|base| base.wrapping_add(imm));
             }
             Insn::SubImm { rn, imm, .. } if wide => {
-                value = values[usize::from(rn)].map(|base| base.wrapping_sub(imm));
+                value = values.get(rn).map(|base| base.wrapping_sub(imm));
             }
-            Insn::MovReg { rm, .. } => value = values[usize::from(rm)],
+            Insn::MovReg { rm, .. } => value = values.get(rm),
             Insn::Bl { target } => {
                 event = Some(Event::Call {
                     site,
@@ -793,7 +938,7 @@ fn walk_arm64(
                 half = Some(low as u32);
             }
             Insn::Movk { rd, imm, shift: 16 } if word & 0xFFE0_0000 == 0x72A0_0000 => {
-                if let Some(low) = halves[usize::from(rd)] {
+                if let Some(low) = halves.get(rd) {
                     event = Some(Event::Immediate32 {
                         site,
                         value: low | u32::from(imm) << 16,
@@ -816,9 +961,9 @@ fn walk_arm64(
             event = Some(Event::Load { site, target });
         }
         if insn.is_call() {
-            values[..19].fill(None);
-            values[30] = None;
-            halves[..19].fill(None);
+            // x0-x18 and the link register.
+            values.clear(0x7_FFFF | 1 << 30);
+            halves.clear(0x7_FFFF);
         }
         let written = match insn {
             Insn::Other(word) if word & 0x9F00_0000 == 0x1000_0000 => {
@@ -827,12 +972,12 @@ fn walk_arm64(
             _ => insn.written(),
         };
         for register in written.into_iter().flatten() {
-            values[usize::from(register)] = None;
-            halves[usize::from(register)] = None;
+            values.set(register, None);
+            halves.set(register, None);
         }
         if let Some(destination) = written[0] {
-            values[usize::from(destination)] = value;
-            halves[usize::from(destination)] = half;
+            values.set(destination, value);
+            halves.set(destination, half);
         }
         match insn {
             Insn::BCond { target } | Insn::Cbz { target, .. } | Insn::Tbz { target, .. } => {

@@ -91,16 +91,19 @@ impl<'i, 'a, 'c> Analysis<'i, 'a, 'c> {
     /// other function does.
     fn companion_callees(&self, function: u64) -> Vec<u64> {
         let callers = self.image.callers(function);
+        let mut seen = std::collections::HashSet::new();
         let mut companions: Vec<u64> = Vec::new();
         for &caller in &callers {
             for callee in self.image.callees(caller) {
+                // Shared helpers have many call sites: stop at the first one
+                // outside `callers` instead of resolving them all.
                 if callee != function
-                    && !companions.contains(&callee)
-                    && self
-                        .image
-                        .callers(callee)
-                        .iter()
-                        .all(|other| callers.binary_search(other).is_ok())
+                    && seen.insert(callee)
+                    && self.image.call_sites(callee).all(|site| {
+                        self.image
+                            .function_containing(site)
+                            .is_none_or(|other| callers.binary_search(&other).is_ok())
+                    })
                 {
                     companions.push(callee);
                 }

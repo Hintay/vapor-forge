@@ -809,7 +809,13 @@ fn takes_mode_and_separator(body: &Body) -> bool {
 /// records, 0x30 in 32-bit builds) keyed by the API call and queues the
 /// completion callback 703.
 fn set_api_call_result_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x800)?;
+    const WINDOW: usize = 0x800;
+    // Every caller of the result map is a candidate; few of them queue the
+    // callback, so it is looked for before tracing.
+    if !I::mentions_constant(code, offset, WINDOW, 703) {
+        return Some(Evidence::required([("completion callback", false)]));
+    }
+    let body = Body::new::<I>(code, offset, WINDOW)?;
     Some(Evidence::required([
         ("API call key kept", body.keeps(2)),
         ("result records", body.scales_by(body.sized(0x38, 0x30))),

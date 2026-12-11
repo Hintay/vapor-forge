@@ -488,6 +488,12 @@ pub trait Isa: 'static {
 
     /// Whether a direct call or jump in `code` targets `offset`.
     fn has_direct_caller(code: &[u8], offset: usize) -> bool;
+
+    /// Whether an instruction decoded straight from `entry` within `len`
+    /// bytes may give a fact the constant `value`: what
+    /// [`Body::has_constant`] needs, without tracing, so a check can turn
+    /// down most candidates cheaply.
+    fn mentions_constant(code: &[u8], entry: usize, len: usize, value: u64) -> bool;
 }
 
 /// The facts a function entry reaches within a window.

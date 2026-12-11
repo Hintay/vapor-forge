@@ -258,7 +258,7 @@ fn index(register: Register) -> Option<usize> {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct State {
     registers: [Option<Origin>; 16],
-    /// Known stack slots: offset, size and value.
+    /// Known stack slots: offset, size and value, by ascending offset.
     slots: Vec<(i64, i64, Origin)>,
 }
 
@@ -309,7 +309,13 @@ impl State {
                 *slot = None;
             }
         }
-        self.slots.retain(|entry| other.slots.contains(entry));
+        // Both lists ascend by offset and slots do not overlap, so one pass
+        // keeps the entries both hold.
+        let mut theirs = other.slots.iter().peekable();
+        self.slots.retain(|entry| {
+            while theirs.next_if(|theirs| theirs.0 < entry.0).is_some() {}
+            theirs.peek() == Some(&entry)
+        });
     }
 
     fn forget(&mut self, offset: i64, size: i64) {
@@ -321,15 +327,16 @@ impl State {
     fn spill(&mut self, offset: i64, size: i64, origin: Option<Origin>) {
         self.forget(offset, size);
         if let (Some(origin), 4 | 8) = (origin, size) {
-            self.slots.push((offset, size, origin));
+            let at = self.slots.partition_point(|&(slot, _, _)| slot < offset);
+            self.slots.insert(at, (offset, size, origin));
         }
     }
 
     fn slot(&self, offset: i64) -> Option<Origin> {
         self.slots
-            .iter()
-            .find(|&&(slot, _, _)| slot == offset)
-            .map(|&(_, _, origin)| origin)
+            .binary_search_by_key(&offset, |&(slot, _, _)| slot)
+            .ok()
+            .map(|index| self.slots[index].2)
     }
 
     /// The stack offset a `[base + disp]` operand addresses.

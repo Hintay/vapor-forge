@@ -4,8 +4,8 @@
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
 use super::{
-    Access, AccessKind, Against, Arith, Call, Compare, Fact, Float, Index, Isa, Op, Origin, Reg,
-    Value,
+    same_constant, Access, AccessKind, Against, Arith, Call, Compare, Fact, Float, Index, Isa, Op,
+    Origin, Reg, Value,
 };
 use crate::x86::trace::{self, Step};
 
@@ -46,6 +46,10 @@ impl Isa for X86_64 {
     fn has_direct_caller(code: &[u8], offset: usize) -> bool {
         has_direct_caller(64, code, offset)
     }
+
+    fn mentions_constant(code: &[u8], entry: usize, len: usize, value: u64) -> bool {
+        mentions_constant(64, code, entry, len, value)
+    }
 }
 
 impl Isa for X86 {
@@ -66,6 +70,27 @@ impl Isa for X86 {
     fn has_direct_caller(code: &[u8], offset: usize) -> bool {
         has_direct_caller(32, code, offset)
     }
+
+    fn mentions_constant(code: &[u8], entry: usize, len: usize, value: u64) -> bool {
+        mentions_constant(32, code, entry, len, value)
+    }
+}
+
+/// Lowering gives a fact a constant only from an immediate operand.
+fn mentions_constant(bits: u32, code: &[u8], entry: usize, len: usize, value: u64) -> bool {
+    let Some(window) = code.get(entry..) else {
+        return false;
+    };
+    let window = &window[..window.len().min(len)];
+    let mut decoder = Decoder::with_ip(bits, window, entry as u64, DecoderOptions::NONE);
+    let mut instruction = Instruction::default();
+    while decoder.can_decode() {
+        decoder.decode_out(&mut instruction);
+        if immediate(&instruction).is_some_and(|constant| same_constant(constant, value)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a `call rel32` or `jmp rel32` at any byte position targets

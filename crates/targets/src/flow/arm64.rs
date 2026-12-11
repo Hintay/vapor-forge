@@ -1,8 +1,8 @@
 //! Lowering of traced AArch64 code.
 
 use super::{
-    Access, AccessKind, Against, Arith, Call, Compare, Fact, Float, Index, Isa, Op, Origin, Reg,
-    Value,
+    same_constant, Access, AccessKind, Against, Arith, Call, Compare, Fact, Float, Index, Isa, Op,
+    Origin, Reg, Value,
 };
 use crate::arm64::{self, Insn, Step, ZR_OR_SP};
 
@@ -41,6 +41,26 @@ impl Isa for Arm64 {
             let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
             arm64::branch_imm26_target(word, index as i64 * 4) == Some(offset as i64)
         })
+    }
+
+    fn mentions_constant(code: &[u8], entry: usize, len: usize, value: u64) -> bool {
+        let end = code.len().min(entry.saturating_add(len));
+        (entry..end)
+            .step_by(4)
+            .any(|offset| match arm64::decode_at(code, offset) {
+                Some(
+                    Insn::MovImm { value: imm, .. }
+                    | Insn::AddImm { imm, .. }
+                    | Insn::SubImm { imm, .. }
+                    | Insn::AndImm { imm, .. }
+                    | Insn::OrrImm { imm, .. }
+                    | Insn::TstImm { imm, .. },
+                ) => same_constant(imm, value),
+                Some(Insn::CmpImm { imm, .. }) => same_constant(imm as u64, value),
+                // A constant built in pieces holds each `movk` chunk.
+                Some(Insn::Movk { imm, shift, .. }) => (value >> shift) & 0xFFFF == u64::from(imm),
+                _ => false,
+            })
     }
 }
 

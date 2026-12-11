@@ -22,8 +22,11 @@ pub struct RequestLayout64 {
 pub fn decode_request64(code: &[u8]) -> Result<RequestLayout64, &'static str> {
     let mut headers = Vec::new();
     let mut bodies = Vec::new();
-    for (start, bytes) in code.windows(4).enumerate() {
-        if bytes[0] == 0x48 && bytes[1] == 0x8b && bytes[2] & 0xc7 == 0x46 && bytes[3] == 0x68 {
+    for start in memchr::memmem::find_iter(code, &[0x48, 0x8b]) {
+        let Some(&[_, _, modrm, displacement]) = code.get(start..start + 4) else {
+            continue;
+        };
+        if modrm & 0xc7 == 0x46 && displacement == 0x68 {
             if let Some((handler, body)) = consumer(code, start) {
                 let offsets = if body { &mut bodies } else { &mut headers };
                 if !offsets.contains(&handler) {
@@ -86,13 +89,12 @@ impl RequestLayout32 {
 pub fn decode_request32(code: &[u8]) -> Result<RequestLayout32, &'static str> {
     let mut headers = Vec::new();
     let mut bodies = Vec::new();
-    for (start, bytes) in code.windows(3).enumerate() {
+    for start in memchr::memchr_iter(0x8b, code) {
+        let Some(&[_, modrm, displacement]) = code.get(start..start + 3) else {
+            continue;
+        };
         // mov r32, [r32 + 0x50]: the handle's request pointer.
-        if bytes[0] == 0x8b
-            && bytes[1] & 0xc0 == 0x40
-            && bytes[1] & 0x07 != 0x04
-            && bytes[2] == 0x50
-        {
+        if modrm & 0xc0 == 0x40 && modrm & 0x07 != 0x04 && displacement == 0x50 {
             if let Some((handler, body)) = consumer32(code, start) {
                 let offsets = if body { &mut bodies } else { &mut headers };
                 if !offsets.contains(&handler) {
@@ -342,17 +344,15 @@ fn consumer(code: &[u8], start: usize) -> Option<(usize, bool)> {
 
 fn constructor(code: &[u8], layout: RequestLayout64) -> bool {
     // The constructor clears the host/path pair with one zeroed vector store.
-    code.windows(2).enumerate().any(|(offset, bytes)| {
-        if bytes != [0x0f, 0x11] {
-            return false;
-        }
+    memchr::memmem::find_iter(code, &[0x0f, 0x11]).any(|offset| {
         let start = if offset > 0 && code[offset - 1] & 0xf0 == 0x40 {
             offset - 1
         } else {
             offset
         };
-        let tail = instructions(code, start, 0x90);
-        let Some(store) = tail.first() else {
+        // Most vector stores are not this one: check the store alone before
+        // decoding what follows it.
+        let Some(store) = instructions(code, start, 0x10).into_iter().next() else {
             return false;
         };
         if store.mnemonic() != Mnemonic::Movups
@@ -367,6 +367,7 @@ fn constructor(code: &[u8], layout: RequestLayout64) -> bool {
         if matches!(base, Register::None | Register::RSP | Register::RIP) {
             return false;
         }
+        let tail = instructions(code, start, 0x90);
         // The buffer and path addresses may be formed before or after the
         // store, and either directly in RDI or in a register copied there, so
         // try every decode that lands exactly on the store. Older builds zero
@@ -553,6 +554,9 @@ pub mod arm64 {
     /// handle field `request`) is at `start`.
     fn consumer(code: &[u8], start: usize, request: usize) -> Option<(usize, bool)> {
         use Value::*;
+        if !reaches_blr(code, start) {
+            return None;
+        }
         let mut registers: HashMap<u8, Value> = HashMap::from([(1, Handle), (2, Buffer)]);
         // GCC prepares the stack buffer copy before loading the request, so
         // the walk starts a little earlier; calls there only clobber.
@@ -642,25 +646,77 @@ pub mod arm64 {
         None
     }
 
+    /// Whether the walk from `start` meets a `blr` before any other branch
+    /// within [`CONSUMER_WINDOW`], read from the raw words as
+    /// [`crate::arm64::decode`] classifies branches first.
+    fn reaches_blr(code: &[u8], start: usize) -> bool {
+        for offset in (start..start.saturating_add(CONSUMER_WINDOW)).step_by(4) {
+            let Some(word) = code.get(offset..offset + 4) else {
+                return false;
+            };
+            let word = u32::from_le_bytes(word.try_into().unwrap());
+            // B and BL.
+            if word & 0x7C00_0000 == 0x1400_0000 {
+                return false;
+            }
+            match word & 0xFFFF_FC1F {
+                0xD63F_0000 => return true,
+                0xD61F_0000 | 0xD65F_0000 => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Minimum `ldp` reads of the host/path pair.
     const MIN_PAIR_READS: usize = 4;
 
-    /// The tail as the request code reads it: the host/path pair is loaded
-    /// with one `ldp x, x, [base, #host]`, and the body pointer and size are
-    /// read together from one base.
-    fn field_reads(code: &[u8], layout: RequestLayout64) -> bool {
-        let count = code.len() / 4;
+    /// The layouts the request code reads as their tail: the host/path pair
+    /// is loaded with one `ldp x, x, [base, #host]`, and the body pointer and
+    /// size are read together from one base. All layouts share one pass.
+    fn read_tails(code: &[u8], layouts: &[RequestLayout64]) -> Vec<bool> {
+        let words = || {
+            code.chunks_exact(4)
+                .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        };
         // LDP (64-bit, signed offset): imm7 scaled by 8.
-        let pair_reads = code
-            .chunks_exact(4)
-            .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
-            .filter(|&word| {
-                word & 0xFFC0_0000 == 0xA940_0000
-                    && ((word >> 15) & 0x7F) as usize * 8 == layout.host
-                    && (word >> 5) & 0x1F != u32::from(ZR_OR_SP)
+        let mut read: Vec<bool> = layouts
+            .iter()
+            .map(|layout| {
+                words()
+                    .filter(|&word| {
+                        word & 0xFFC0_0000 == 0xA940_0000
+                            && ((word >> 15) & 0x7F) as usize * 8 == layout.host
+                            && (word >> 5) & 0x1F != u32::from(ZR_OR_SP)
+                    })
+                    .count()
+                    >= MIN_PAIR_READS
             })
-            .count();
-        let body_reads = (0..count).any(|index| {
+            .collect();
+        let mut body = vec![false; layouts.len()];
+        let count = code.len() / 4;
+        for (index, word) in words().enumerate() {
+            if !(0..layouts.len()).any(|which| read[which] && !body[which]) {
+                break;
+            }
+            // A 64-bit integer load has size bits 11 and the SIMD bit clear;
+            // its offset is a scaled 12-bit or an unscaled 9-bit immediate.
+            if word >> 30 != 3 || word & 0x0400_0000 != 0 {
+                continue;
+            }
+            let offset = if word & 0x3B00_0000 == 0x3900_0000 {
+                i64::from((word >> 10) & 0xFFF) * 8
+            } else if word & 0x3B20_0C00 == 0x3800_0000 {
+                i64::from(((((word >> 12) & 0x1FF) as i16) << 7) >> 7)
+            } else {
+                continue;
+            };
+            if !layouts
+                .iter()
+                .any(|layout| offset == layout.body_data as i64)
+            {
+                continue;
+            }
             let Some(Insn::Load {
                 rn,
                 offset,
@@ -669,16 +725,28 @@ pub mod arm64 {
                 ..
             }) = decode_at(code, index * 4)
             else {
-                return false;
+                continue;
             };
-            offset as usize == layout.body_data
-                && rn != ZR_OR_SP
-                && (index.saturating_sub(4)..(index + 5).min(count)).any(|other| {
-                    matches!(decode_at(code, other * 4), Some(Insn::Load { rn: base, offset, size: 4, simd: false, .. })
-                        if base == rn && offset as usize == layout.body_size)
-                })
-        });
-        pair_reads >= MIN_PAIR_READS && body_reads
+            if rn == ZR_OR_SP {
+                continue;
+            }
+            for (which, layout) in layouts.iter().enumerate() {
+                if read[which]
+                    && !body[which]
+                    && offset as usize == layout.body_data
+                    && (index.saturating_sub(4)..(index + 5).min(count)).any(|other| {
+                        matches!(decode_at(code, other * 4), Some(Insn::Load { rn: base, offset, size: 4, simd: false, .. })
+                            if base == rn && offset as usize == layout.body_size)
+                    })
+                {
+                    body[which] = true;
+                }
+            }
+        }
+        for (read, body) in read.iter_mut().zip(body) {
+            *read &= body;
+        }
+        read
     }
 
     pub fn decode_request64(code: &[u8]) -> Result<(RequestLayout64, JobFields), &'static str> {
@@ -697,7 +765,7 @@ pub mod arm64 {
             }
         }
         headers.retain(|found| bodies.contains(found));
-        let layouts = headers
+        let candidates: Vec<(RequestLayout64, JobFields)> = headers
             .into_iter()
             .filter_map(|(handler, request)| {
                 let host = handler.checked_sub(0x60)?;
@@ -708,14 +776,18 @@ pub mod arm64 {
                     body_size: host + 0x2c,
                     download_handler: handler,
                 };
-                field_reads(code, layout).then_some((
-                    layout,
-                    JobFields {
-                        request,
-                        response: request + 8,
-                    },
-                ))
+                let job = JobFields {
+                    request,
+                    response: request + 8,
+                };
+                Some((layout, job))
             })
+            .collect();
+        let tails: Vec<RequestLayout64> = candidates.iter().map(|&(layout, _)| layout).collect();
+        let layouts = candidates
+            .into_iter()
+            .zip(read_tails(code, &tails))
+            .filter_map(|(candidate, read)| read.then_some(candidate))
             .collect::<Vec<_>>();
         match layouts.as_slice() {
             [layout] => Ok(*layout),
