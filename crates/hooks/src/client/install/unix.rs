@@ -45,7 +45,6 @@ fn load_target_registry(module: &str, code: &CodeRegion) -> Option<TargetRegistr
 /// and pass its check.
 fn check_hotfix(registry: &TargetRegistry, module: &str, code: &CodeRegion) -> Result<(), String> {
     for name in registry.hotfix_names(module) {
-        crate::client::network::check_hotfix_shape(registry, name)?;
         let address = match registry.get(name) {
             Some(entry) => resolve_pattern_entry(code, name, &entry)
                 .ok_or_else(|| format!("hotfix pattern {name:?} did not resolve uniquely"))?,

@@ -8,8 +8,6 @@ use tracing::{info, warn};
 use vapor_forge_hook_engine::detour::Detour;
 use vapor_forge_steam_native_abi::cnet_packet;
 use vapor_forge_targets::names;
-#[cfg(not(windows))]
-use vapor_forge_targets::registry::TargetRegistry;
 use vapor_forge_targets::work_item_site::WorkItemSite;
 
 #[cfg(not(windows))]
@@ -301,70 +299,10 @@ fn resolve_work_item_site(targets: &RegistryTargets<'_>, add_work_item: Option<u
     let _ = WORK_ITEM_SITE.set(decoded);
 }
 
-/// macOS and arm64 locate the site's function entry through the shared
-/// resolver, which picks it with the check.
-#[cfg(all(not(windows), any(target_os = "macos", target_arch = "aarch64")))]
+/// The site's function entry, as the shared resolver picks it with the check.
+#[cfg(not(windows))]
 fn work_item_site_candidates(targets: &RegistryTargets<'_>) -> Vec<usize> {
     targets.address(names::WORK_ITEM_SITE).into_iter().collect()
-}
-
-/// A hotfix may replace a target only in a form its installer reads. On x86
-/// Linux the work item post site is decoded where its pattern matches, so it
-/// has to stay a pattern that matches the site directly.
-#[cfg(not(windows))]
-pub(crate) fn check_hotfix_shape(registry: &TargetRegistry, name: &str) -> Result<(), String> {
-    if cfg!(any(target_os = "macos", target_arch = "aarch64")) || name != names::WORK_ITEM_SITE {
-        return Ok(());
-    }
-    let direct = registry.get(name).is_some_and(|entry| {
-        entry
-            .variants()
-            .all(|variant| variant.follow() == vapor_forge_targets::registry::FollowMode::None)
-    });
-    direct
-        .then_some(())
-        .ok_or_else(|| format!("hotfix target {name:?} must be a pattern with follow = \"none\""))
-}
-
-/// Every address the site's pattern shapes for this build match, before any
-/// semantic or decode check.
-#[cfg(not(any(target_os = "macos", target_arch = "aarch64", windows)))]
-fn work_item_site_candidates(targets: &RegistryTargets<'_>) -> Vec<usize> {
-    use vapor_forge_targets::registry::FollowMode;
-
-    let (registry, code) = (targets.registry, targets.code);
-
-    let Some(entry) = registry.get(names::WORK_ITEM_SITE) else {
-        warn!(
-            hook = names::WORK_ITEM_SITE,
-            "pattern not found in registry"
-        );
-        return Vec::new();
-    };
-    for variant in entry.variants() {
-        if variant.follow() != FollowMode::None {
-            warn!(
-                hook = names::WORK_ITEM_SITE,
-                "work item post site patterns must match the site directly"
-            );
-            continue;
-        }
-        let pattern = match vapor_forge_targets::Pattern::parse(variant.pattern()) {
-            Ok(pattern) => pattern,
-            Err(error) => {
-                warn!(hook = names::WORK_ITEM_SITE, %error, "pattern parse failed");
-                continue;
-            }
-        };
-        let matches = pattern.find_all(code.bytes);
-        if !matches.is_empty() {
-            return matches
-                .into_iter()
-                .map(|offset| code.base + offset)
-                .collect();
-        }
-    }
-    Vec::new()
 }
 
 #[cfg(not(windows))]
