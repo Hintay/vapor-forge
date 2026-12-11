@@ -12,10 +12,11 @@ mod syntax;
 
 /// Every shipped target file, named `{platform}-{arch}.toml`: platform, arch,
 /// generated table.
-const TARGET_FILES: [(&str, &str, &str); 5] = [
+const TARGET_FILES: [(&str, &str, &str); 6] = [
     ("linux", "x86", "EMBEDDED_X86"),
     ("linux", "x86_64", "EMBEDDED_X86_64"),
     ("macos", "arm64", "EMBEDDED_MACOS_ARM64"),
+    ("macos", "x86_64", "EMBEDDED_MACOS_X86_64"),
     ("linux", "arm64", "EMBEDDED_LINUX_ARM64"),
     ("windows", "x86_64", "EMBEDDED_WIN64"),
 ];
@@ -27,6 +28,7 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let compiled_target = match (target_os.as_str(), target_arch.as_str()) {
         ("macos", "aarch64") => ("macos", "arm64"),
+        ("macos", "x86_64") => ("macos", "x86_64"),
         ("linux", "aarch64") => ("linux", "arm64"),
         ("linux", "x86_64") => ("linux", "x86_64"),
         ("windows", _) => ("windows", "x86_64"),

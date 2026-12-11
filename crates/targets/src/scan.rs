@@ -80,12 +80,13 @@ impl<'a> CodeView<'a> {
         }
     }
 
-    /// The executable code of an ELF file, or the arm64 `__TEXT` segment of
-    /// a Mach-O or universal file. ELF function starts come from
+    /// The executable code of an ELF file, the `__TEXT` segment of a thin
+    /// Mach-O file, or that of a universal file's arm64 slice. ELF function
+    /// starts come from
     /// `.eh_frame_hdr`, read in place; an image without one has none.
     pub fn from_file(data: &'a [u8]) -> Result<Self, String> {
         if is_macho(data) {
-            return Self::from_macho(&MachOImage::parse(data, MachCpu::Arm64)?);
+            return Self::from_macho(&MachOImage::parse_default(data)?);
         }
         let image = ElfImage::parse(data)?;
         let segment = image.largest_executable_segment()?;

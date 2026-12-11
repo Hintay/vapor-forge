@@ -110,7 +110,9 @@ fn decode_site(
     // Per resolved address: the item offsets it was stored at, and the last
     // store's address. Keyed by value so a reused register stays separated.
     let mut stores: HashMap<usize, (Vec<usize>, usize)> = HashMap::new();
-    let mut calls: Vec<(usize, usize)> = Vec::new();
+    // Direct calls: address, target and whether the item is the System V
+    // second argument, as `AddWorkItem(pool, item)` takes it.
+    let mut calls: Vec<(usize, usize, bool)> = Vec::new();
     // Registers holding the freshly allocated item, seeded with the allocator's
     // return register and extended through plain register copies.
     let mut item_registers: HashSet<Register> = HashSet::new();
@@ -121,6 +123,7 @@ fn decode_site(
     let mut direct_loads: Vec<(usize, usize)> = Vec::new();
     let mut last_immediate = None;
     let mut item_size = None;
+    let mut followed_constructor = false;
 
     while decoder.can_decode() {
         decoder.decode_out(&mut instruction);
@@ -133,7 +136,29 @@ fn decode_site(
             if instruction.op0_kind() == OpKind::NearBranch64
                 || instruction.op0_kind() == OpKind::NearBranch32
             {
-                calls.push((ip, instruction.near_branch_target() as usize));
+                let target = instruction.near_branch_target() as usize;
+                calls.push((ip, target, item_registers.contains(&Register::RSI)));
+                // A base constructor the compiler kept out of line fills the
+                // item it receives as `this`.
+                if bitness == 64
+                    && item_size.is_some()
+                    && !followed_constructor
+                    && item_registers.contains(&Register::RDI)
+                {
+                    followed_constructor = true;
+                    if let Some(inner) = target.checked_sub(code_base).and_then(|at| code.get(at..))
+                    {
+                        let inner = &inner[..inner.len().min(WINDOW)];
+                        let constructor = constructor_stores(inner, target);
+                        for (address, fields) in constructor.pointers {
+                            let entry = stores.entry(address).or_insert_with(|| (Vec::new(), ip));
+                            entry.0.extend(fields);
+                            entry.1 = ip;
+                        }
+                        ones.extend(constructor.ones);
+                        sentinels.extend(constructor.sentinels);
+                    }
+                }
             }
             // The allocator call is the first one whose in-flight argument is a
             // plausible item size. Some builds load the pool global only after
@@ -145,6 +170,15 @@ fn decode_site(
                 item_size = last_immediate;
                 item_registers.clear();
                 item_registers.insert(return_register(bitness));
+            } else if bitness == 64 {
+                // The item survives a later call only in a callee-saved
+                // register.
+                let caller_saved = if direct_globals {
+                    &CALLER_SAVED_MSVC64[..]
+                } else {
+                    &CALLER_SAVED_64[..]
+                };
+                item_registers.retain(|register| !caller_saved.contains(register));
             }
             // Caller-saved registers do not survive; used_registers does not
             // model the ABI clobbers, so drop everything.
@@ -236,9 +270,14 @@ fn decode_site(
     {
         return Err("an initialised field is outside the work item");
     }
-    let (enqueue_ip, add_work_item) = calls
+    // System V x86_64 builds may call other functions between the last store
+    // and the enqueue, so there the enqueue is the call that passes the item.
+    // MSVC enqueues right after the stores, and its allocation-failure path
+    // writes the item register in this linear decode.
+    let system_v_64 = bitness == 64 && !direct_globals;
+    let (enqueue_ip, add_work_item, _) = calls
         .into_iter()
-        .find(|(ip, _)| *ip > last_store)
+        .find(|&(ip, _, passes_item)| ip > last_store && (!system_v_64 || passes_item))
         .ok_or("no enqueue call after the work item is filled in")?;
     if direct_globals {
         // The pool is the enqueue call's `this`.
@@ -260,6 +299,92 @@ fn decode_site(
         add_work_item,
     })
 }
+
+/// What an out-of-line x86_64 base constructor stores into the item it
+/// receives in `rdi`.
+#[derive(Default)]
+struct ConstructorStores {
+    /// Resolved addresses and the item offsets each was stored at.
+    pointers: HashMap<usize, Vec<usize>>,
+    ones: Vec<usize>,
+    sentinels: Vec<(usize, usize)>,
+}
+
+/// Decode the straight-line start of the constructor at `entry` until it
+/// returns, jumps or calls out.
+fn constructor_stores(window: &[u8], entry: usize) -> ConstructorStores {
+    let mut decoder = Decoder::with_ip(64, window, entry as u64, DecoderOptions::NONE);
+    let mut factory = InstructionInfoFactory::new();
+    let mut tracked: HashMap<Register, usize> = HashMap::new();
+    let mut item_registers = HashSet::from([Register::RDI]);
+    let mut found = ConstructorStores::default();
+    while decoder.can_decode() {
+        let instruction = decoder.decode();
+        if instruction.is_invalid()
+            || matches!(
+                instruction.mnemonic(),
+                Mnemonic::Ret | Mnemonic::Jmp | Mnemonic::Call
+            )
+        {
+            break;
+        }
+        if instruction.mnemonic() == Mnemonic::Lea && instruction.is_ip_rel_memory_operand() {
+            tracked.insert(
+                instruction.op0_register().full_register(),
+                instruction.ip_rel_memory_address() as usize,
+            );
+            continue;
+        }
+        if let Some((address, field)) = stored_pointer(&instruction, &tracked, 8) {
+            if item_registers.contains(&instruction.memory_base().full_register()) {
+                found.pointers.entry(address).or_default().push(field);
+            }
+        }
+        if let Some((field, width, value)) = stored_immediate(&instruction, &item_registers) {
+            if value == 1 && width == 4 {
+                found.ones.push(field);
+            } else if value == -1 && width <= 8 {
+                found.sentinels.push((field, width));
+            }
+        }
+        let copies_item = instruction.mnemonic() == Mnemonic::Mov
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Register
+            && item_registers.contains(&instruction.op1_register().full_register());
+        for register in written_registers(&mut factory, &instruction) {
+            tracked.remove(&register);
+            item_registers.remove(&register);
+        }
+        if copies_item {
+            item_registers.insert(instruction.op0_register().full_register());
+        }
+    }
+    found
+}
+
+/// Registers a call may change in the x86_64 System V convention.
+const CALLER_SAVED_64: [Register; 9] = [
+    Register::RAX,
+    Register::RCX,
+    Register::RDX,
+    Register::RSI,
+    Register::RDI,
+    Register::R8,
+    Register::R9,
+    Register::R10,
+    Register::R11,
+];
+
+/// Registers a call may change in the Microsoft x64 convention.
+const CALLER_SAVED_MSVC64: [Register; 7] = [
+    Register::RAX,
+    Register::RCX,
+    Register::RDX,
+    Register::R8,
+    Register::R9,
+    Register::R10,
+    Register::R11,
+];
 
 /// Where the allocator returns the new item.
 fn return_register(bitness: u32) -> Register {
@@ -1188,6 +1313,73 @@ mod tests {
 
     /// The inlined constructor: the item moves from rax to rsi, and rax is then
     /// reused for both vtables.
+    /// Apple clang: the item stays in RBX, an out-of-line base constructor
+    /// fills the timer part, and an unrelated call separates the last store
+    /// from the enqueue.
+    fn x64_site_outlined_constructor() -> Site {
+        let item = &X64_LARGER_ITEM;
+        let (code, [site, enqueue]) = assemble(64, |a, [site, enqueue]| {
+            let mut exit = a.create_label();
+            let mut constructor = a.create_label();
+            let mut helper = a.create_label();
+            a.set_label(&mut constructor)?;
+            a.push(rbp)?;
+            a.mov(rbp, rsp)?;
+            a.mov(dword_ptr(rdi + item.refcount), 1)?;
+            lea_rip(a, rax, TIMER_VTABLE)?;
+            for offset in item.timer_vptrs {
+                a.mov(qword_ptr(rdi + offset), rax)?;
+            }
+            for &(offset, width) in item.sentinels {
+                match width {
+                    8 => a.mov(qword_ptr(rdi + offset), -1)?,
+                    _ => a.mov(dword_ptr(rdi + offset), -1)?,
+                }
+            }
+            a.pop(rbp)?;
+            a.ret()?;
+            a.set_label(&mut helper)?;
+            a.ret()?;
+            a.set_label(site)?;
+            a.push(rbp)?;
+            a.mov(rbp, rsp)?;
+            a.push(rbx)?;
+            a.push(r14)?;
+            a.mov(r14, rdi)?;
+            a.cmp(dword_ptr(rdi + 0x18), 2)?;
+            a.jne(exit)?;
+            a.mov(edi, item.size)?;
+            a.call(ALLOCATOR)?;
+            a.mov(rbx, rax)?;
+            a.mov(rdi, rax)?;
+            a.call(constructor)?;
+            lea_rip(a, rax, ITEM_VTABLE)?;
+            a.mov(qword_ptr(rbx), rax)?;
+            let [copied, constant] = item.tail();
+            a.mov(edx, dword_ptr(r14 + 0x14))?;
+            a.mov(dword_ptr(rbx + copied), edx)?;
+            a.mov(dword_ptr(rbx + constant), 1000)?;
+            a.lea(rdi, ptr(rbp - 0x20))?;
+            a.call(helper)?;
+            lea_rip(a, rax, POOL_SLOT)?;
+            a.mov(rdi, qword_ptr(rax))?;
+            a.mov(rsi, rbx)?;
+            a.set_label(enqueue)?;
+            a.call(ADD_WORK_ITEM)?;
+            a.mov(eax, 1)?;
+            a.set_label(&mut exit)?;
+            a.pop(r14)?;
+            a.pop(rbx)?;
+            a.pop(rbp)?;
+            a.ret()
+        });
+        Site {
+            code,
+            site,
+            enqueue,
+        }
+    }
+
     fn x64_constructor(a: &mut CodeAssembler, item: &Item) -> Result<(), IcedError> {
         a.mov(edx, dword_ptr(rbx + 0x14))?;
         a.mov(rsi, rax)?;
@@ -1243,6 +1435,13 @@ mod tests {
             decode(64, BASE, &site.code, site.site),
             Ok(X64_LARGER_ITEM.decoded())
         );
+    }
+
+    #[test]
+    fn decodes_the_x86_64_site_with_an_outlined_constructor() {
+        let site = x64_site_outlined_constructor();
+        let decoded = decode(64, BASE, &site.code, site.site);
+        assert_eq!(decoded, Ok(X64_LARGER_ITEM.decoded()));
     }
 
     #[test]

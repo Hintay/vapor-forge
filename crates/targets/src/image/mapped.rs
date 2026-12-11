@@ -11,7 +11,7 @@
 use super::{Arch, Format, Functions, Image, Pointers, Segment};
 use crate::elf::{self, ElfClass, ElfImage};
 use crate::function_starts::FunctionStarts;
-use crate::macho::{decode_function_starts, MachCpu, MachOImage, MACH_HEADER_64_SIZE};
+use crate::macho::{decode_function_starts, MachOImage, MACH_HEADER_64_SIZE};
 
 /// The memory of the running process: the `len` bytes at an absolute
 /// address, or `None` unless all of them are mapped readable and stay
@@ -101,7 +101,7 @@ impl<'a> Image<'a> {
         ))
     }
 
-    /// The arm64 Mach-O image whose header dyld mapped at `header`, moved by
+    /// The Mach-O image whose header dyld mapped at `header`, moved by
     /// `slide` from its file addresses.
     pub fn mapped_macho(header: u64, slide: u64, memory: Memory<'_, 'a>) -> Result<Self, String> {
         let fixed = memory(header, MACH_HEADER_64_SIZE).ok_or("the Mach-O header is not mapped")?;
@@ -109,9 +109,6 @@ impl<'a> Image<'a> {
         let data = memory(header, MACH_HEADER_64_SIZE + commands)
             .ok_or("the Mach-O load commands are not mapped")?;
         let macho = MachOImage::parse_thin(data)?;
-        if macho.cpu != MachCpu::Arm64 {
-            return Err("only arm64 Mach-O images are analyzed".to_owned());
-        }
         let read = |address: u64, len: u64| {
             memory(address.checked_add(slide)?, usize::try_from(len).ok()?)
         };
@@ -160,7 +157,7 @@ impl<'a> Image<'a> {
         };
         Ok(Self::new(
             Format::MachO,
-            Arch::Arm64,
+            super::macho_arch(macho.cpu),
             segments,
             code,
             Functions::Starts(FunctionStarts::from(starts)),

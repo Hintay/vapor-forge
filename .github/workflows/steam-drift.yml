@@ -31,14 +31,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # platform, manifest, scan arch, client directory, steamclient, steamui
+      # platform, manifest, scan arches (comma-separated), client directory,
+      # steamclient, steamui
       - name: Read client versions
         id: versions
         run: |
           cat > "$RUNNER_TEMP/clients.txt" <<'EOF'
           steamrt64 steam_client_steamrt64 linux-x86_64 public-steamrt/steamrt64 steamclient.so steamui.so
           ubuntu12 steam_client_ubuntu12 linux-x86 public-ubuntu12/ubuntu12_32 steamclient.so steamui.so
-          osx steam_client_osx macos-arm64 public-osx steamclient.dylib steamui.dylib
+          osx steam_client_osx macos-arm64,macos-x86_64 public-osx steamclient.dylib steamui.dylib
           linuxarm64 steam_client_linuxarm64 linux-arm64 public-linuxarm64/steamrtarm64 steamclient.so steamui.so
           win64 steam_client_win64 windows-x86_64 public-win64 steamclient64.dll SteamUI.dll
           EOF
@@ -114,10 +115,9 @@ jobs:
             echo "| Platform | Version | Result |"
             echo "|---|---|---|"
           } >> "$GITHUB_STEP_SUMMARY"
-          while read -r platform _ arch dir client ui; do
+          while read -r platform _ arches dir client ui; do
             version=$(awk -v platform="$platform" '$1 == platform { print $2 }' "$RUNNER_TEMP/versions.txt")
             fetch_log="$LOGS/$platform-fetch.txt"
-            scan_log="$LOGS/$platform-scan.txt"
             if ! "$bin/vapor-forge-steam-cdn-fetch" --channel public --platform "$platform" \
                 --version "$version" --out "$CLIENTS" --libraries-only > "$fetch_log" 2>&1; then
               echo "| $platform | $version | fetch failed |" >> "$GITHUB_STEP_SUMMARY"
@@ -126,17 +126,20 @@ jobs:
               failed=1
               continue
             fi
-            if "$bin/vapor-forge-target-scan" --arch "$arch" \
-                --steamclient "$CLIENTS/$dir/$client" \
-                --steamui "$CLIENTS/$dir/$ui" > "$scan_log" 2>&1; then
-              echo "| $platform | $version | ok |" >> "$GITHUB_STEP_SUMMARY"
-            else
-              failures=$(grep -c '^  \(FAIL\|MISS\|AMB\)' "$scan_log" || true)
-              echo "| $platform | $version | $failures failed |" >> "$GITHUB_STEP_SUMMARY"
-              echo "::error title=$platform $version::$failures targets failed"
-              grep -E '^  (FAIL|MISS|AMB)|^vapor-forge-target-scan:' "$scan_log" || true
-              failed=1
-            fi
+            for arch in ${arches//,/ }; do
+              scan_log="$LOGS/$platform-$arch-scan.txt"
+              if "$bin/vapor-forge-target-scan" --arch "$arch" \
+                  --steamclient "$CLIENTS/$dir/$client" \
+                  --steamui "$CLIENTS/$dir/$ui" > "$scan_log" 2>&1; then
+                echo "| $platform ($arch) | $version | ok |" >> "$GITHUB_STEP_SUMMARY"
+              else
+                failures=$(grep -c '^  \(FAIL\|MISS\|AMB\)' "$scan_log" || true)
+                echo "| $platform ($arch) | $version | $failures failed |" >> "$GITHUB_STEP_SUMMARY"
+                echo "::error title=$platform $arch $version::$failures targets failed"
+                grep -E '^  (FAIL|MISS|AMB)|^vapor-forge-target-scan:' "$scan_log" || true
+                failed=1
+              fi
+            done
           done < "$RUNNER_TEMP/clients.txt"
           if [ "$failed" = 0 ]; then
             cp "$RUNNER_TEMP/versions.txt" "$RUNNER_TEMP/drift-passed"

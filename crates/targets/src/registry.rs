@@ -19,6 +19,8 @@ pub enum Architecture {
     X86_64,
     /// The arm64 slice of the macOS client (Apple clang).
     MacosArm64,
+    /// The x86_64 slice of the macOS client (Apple clang).
+    MacosX86_64,
     /// The Linux steamrtarm64 client (GCC).
     LinuxArm64,
     /// 64-bit Windows `steamclient64.dll` and `SteamUI.dll`.
@@ -33,6 +35,8 @@ impl Architecture {
             None
         } else if cfg!(target_arch = "x86") {
             Some(Self::X86)
+        } else if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
+            Some(Self::MacosX86_64)
         } else if cfg!(target_arch = "x86_64") {
             Some(Self::X86_64)
         } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
@@ -48,7 +52,7 @@ impl Architecture {
     pub const fn platform(self) -> &'static str {
         match self {
             Self::X86 | Self::X86_64 | Self::LinuxArm64 => "linux",
-            Self::MacosArm64 => "macos",
+            Self::MacosArm64 | Self::MacosX86_64 => "macos",
             Self::Win64 => "windows",
         }
     }
@@ -57,7 +61,7 @@ impl Architecture {
     pub const fn arch(self) -> &'static str {
         match self {
             Self::X86 => "x86",
-            Self::X86_64 | Self::Win64 => "x86_64",
+            Self::X86_64 | Self::MacosX86_64 | Self::Win64 => "x86_64",
             Self::MacosArm64 | Self::LinuxArm64 => "arm64",
         }
     }
@@ -68,16 +72,18 @@ impl Architecture {
             Self::X86 => "linux-x86",
             Self::X86_64 => "linux-x86_64",
             Self::MacosArm64 => "macos-arm64",
+            Self::MacosX86_64 => "macos-x86_64",
             Self::LinuxArm64 => "linux-arm64",
             Self::Win64 => "windows-x86_64",
         }
     }
 
     /// Every supported platform and architecture.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::X86,
         Self::X86_64,
         Self::MacosArm64,
+        Self::MacosX86_64,
         Self::LinuxArm64,
         Self::Win64,
     ];
@@ -198,6 +204,7 @@ pub fn embedded_patterns(architecture: Architecture) -> &'static [PatternDef] {
         Architecture::X86 => EMBEDDED_X86,
         Architecture::X86_64 => EMBEDDED_X86_64,
         Architecture::MacosArm64 => EMBEDDED_MACOS_ARM64,
+        Architecture::MacosX86_64 => EMBEDDED_MACOS_X86_64,
         Architecture::LinuxArm64 => EMBEDDED_LINUX_ARM64,
         Architecture::Win64 => EMBEDDED_WIN64,
     }
@@ -209,6 +216,7 @@ pub fn embedded_recipes(architecture: Architecture) -> &'static [RecipeDef] {
         Architecture::X86 => EMBEDDED_X86_RECIPES,
         Architecture::X86_64 => EMBEDDED_X86_64_RECIPES,
         Architecture::MacosArm64 => EMBEDDED_MACOS_ARM64_RECIPES,
+        Architecture::MacosX86_64 => EMBEDDED_MACOS_X86_64_RECIPES,
         Architecture::LinuxArm64 => EMBEDDED_LINUX_ARM64_RECIPES,
         Architecture::Win64 => EMBEDDED_WIN64_RECIPES,
     }

@@ -659,9 +659,9 @@ fn resolve_appinfo_lookup(code: &CodeRegion) {
     let _ = APPINFO_LOOKUP.set(lookup);
 }
 
-/// x86-64 Linux builds: through `MarkUnknownEntries`, found by its profiling
-/// scope name in the mapped module.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// x86-64 builds: through `MarkUnknownEntries`, found by its profiling scope
+/// name in the mapped module.
+#[cfg(target_arch = "x86_64")]
 fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
     let (image, slide) = crate::module_targets::unix::mapped_image(code)?;
     let lookup = vapor_forge_targets::appinfo_cache::locate_by_scopes(&image)?;
@@ -1406,8 +1406,7 @@ unsafe fn post_engine_work_item_unchecked(
     generation: u64,
     invoker: WorkItemInvoker,
 ) -> bool {
-    let pointer_size = std::mem::size_of::<usize>();
-    if site.item_size != pointer_size * 5 {
+    if site.item_size != std::mem::size_of::<QueuedItem>() {
         return false;
     }
     // SAFETY: the slot is aligned, mapped steamclient data admitted at install.
@@ -1494,8 +1493,13 @@ unsafe fn append_engine_work_item(
     // SAFETY: the native allocator returned item_size writable bytes.
     unsafe {
         item.write_bytes(0, site.item_size);
-        item.cast::<usize>().write(WORK_ITEM_NAME.as_ptr() as usize);
-        write_queued_callable(item.add(pointer_size), generation, invoker);
+        let item = item.cast::<QueuedItem>();
+        core::ptr::addr_of_mut!((*item).name).write(WORK_ITEM_NAME.as_ptr());
+        write_queued_callable(
+            core::ptr::addr_of_mut!((*item).callable),
+            generation,
+            invoker,
+        );
     }
     // SAFETY: capacity exceeds count and caller holds the native queue mutex.
     unsafe {
@@ -1505,47 +1509,80 @@ unsafe fn append_engine_work_item(
     true
 }
 
-/// The item's callable: a libstdc++ `std::function<void()>` whose two-word
-/// storage holds the generation, followed by its manager and invoker.
-///
-/// # Safety
-/// `callable` must address the item's four writable callable words.
+/// A `CSteamEngine` next-frame work item: its name, then the queued
+/// `std::function<void()>`.
+#[cfg(unix)]
+#[repr(C)]
+struct QueuedItem {
+    name: *const u8,
+    callable: QueuedCallable,
+}
+
+/// libstdc++ `std::function<void()>`: two words of storage holding the
+/// generation, then its manager and invoker.
 #[cfg(target_os = "linux")]
-unsafe fn write_queued_callable(callable: *mut u8, generation: u64, invoker: WorkItemInvoker) {
-    let pointer_size = std::mem::size_of::<usize>();
-    // SAFETY: the caller provides the item's callable words.
+#[repr(C)]
+struct QueuedCallable {
+    storage: [usize; 2],
+    manager: unsafe extern "C" fn(*mut c_void, *const c_void, i32) -> bool,
+    invoker: WorkItemInvoker,
+}
+
+/// libc++ `std::function<void()>`: in-place storage for three words, aligned
+/// like `max_align_t`, then the pointer to the stored functor.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct QueuedCallable {
+    storage: FunctorStorage,
+    functor: *mut QueuedFunctor,
+}
+
+#[cfg(target_os = "macos")]
+#[cfg_attr(target_arch = "x86_64", repr(C, align(16)))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+struct FunctorStorage([usize; 3]);
+
+/// # Safety
+/// `callable` must address the item's writable callable.
+#[cfg(target_os = "linux")]
+unsafe fn write_queued_callable(
+    callable: *mut QueuedCallable,
+    generation: u64,
+    invoker: WorkItemInvoker,
+) {
+    // SAFETY: the caller provides the item's callable.
     unsafe {
-        callable.cast::<u64>().write_unaligned(generation);
-        callable
-            .add(pointer_size * 2)
-            .cast::<usize>()
-            .write(package_update_manager as *const () as usize);
-        callable
-            .add(pointer_size * 3)
-            .cast::<usize>()
-            .write(invoker as *const () as usize);
+        core::ptr::addr_of_mut!((*callable).storage)
+            .cast::<u64>()
+            .write_unaligned(generation);
+        core::ptr::addr_of_mut!((*callable).manager).write(package_update_manager);
+        core::ptr::addr_of_mut!((*callable).invoker).write(invoker);
     }
 }
 
-/// The item's callable: a libc++ `std::function<void()>`, three words of
-/// in-place storage followed by the pointer to the stored functor. The
-/// functor is `{vptr, generation, invoker}` and lives in that storage.
+/// Stores the functor `{vptr, generation, invoker}` in the callable's
+/// in-place storage and points the callable at it.
 ///
 /// # Safety
-/// `callable` must address the item's four writable callable words.
+/// `callable` must address the item's writable callable.
 #[cfg(target_os = "macos")]
-unsafe fn write_queued_callable(callable: *mut u8, generation: u64, invoker: WorkItemInvoker) {
-    // SAFETY: the caller provides the item's callable words.
+unsafe fn write_queued_callable(
+    callable: *mut QueuedCallable,
+    generation: u64,
+    invoker: WorkItemInvoker,
+) {
+    const _: () =
+        assert!(std::mem::size_of::<QueuedFunctor>() <= std::mem::size_of::<FunctorStorage>());
+    // SAFETY: the caller provides the item's callable; the storage holds a
+    // functor and is at least as aligned.
     unsafe {
-        callable.cast::<QueuedFunctor>().write(QueuedFunctor {
+        let functor = core::ptr::addr_of_mut!((*callable).storage).cast::<QueuedFunctor>();
+        functor.write(QueuedFunctor {
             vtable: QUEUED_FUNCTOR_VTABLE.address_point(),
             generation,
             invoker,
         });
-        callable
-            .add(std::mem::size_of::<QueuedFunctor>())
-            .cast::<*mut u8>()
-            .write(callable);
+        core::ptr::addr_of_mut!((*callable).functor).write(functor);
     }
 }
 
@@ -1795,7 +1832,7 @@ mod tests {
             queue_offset: 0,
             grow: no_queue_growth as *const () as usize,
             allocate: allocate as *const () as usize,
-            item_size: std::mem::size_of::<usize>() * 5,
+            item_size: std::mem::size_of::<QueuedItem>(),
         }
     }
 
@@ -1831,37 +1868,34 @@ mod tests {
         assert_eq!(REQUESTED_SIZE.load(Ordering::Relaxed), site.item_size);
         assert_eq!(queue.m_size, 1);
         assert!(!slots[0].is_null());
-        let item = slots[0].cast::<u8>();
-        let pointer_size = std::mem::size_of::<usize>();
-        // SAFETY: append published a fully initialized five-word native item.
+        let item = slots[0].cast::<QueuedItem>();
+        // SAFETY: append published a fully initialized native item.
         unsafe {
-            assert_eq!(
-                item.cast::<usize>().read(),
-                WORK_ITEM_NAME.as_ptr() as usize
-            );
+            assert_eq!((*item).name, WORK_ITEM_NAME.as_ptr());
+            let callable = &(*item).callable;
             #[cfg(target_os = "linux")]
             {
                 assert_eq!(
-                    item.add(pointer_size).cast::<u64>().read_unaligned(),
+                    core::ptr::addr_of!(callable.storage)
+                        .cast::<u64>()
+                        .read_unaligned(),
                     generation
                 );
                 assert_eq!(
-                    item.add(pointer_size * 3).cast::<usize>().read(),
+                    callable.manager as usize,
                     package_update_manager as *const () as usize
                 );
                 assert_eq!(
-                    item.add(pointer_size * 4).cast::<usize>().read(),
+                    callable.invoker as usize,
                     package_update_invoker as *const () as usize
                 );
             }
             #[cfg(target_os = "macos")]
             {
-                let functor = item.add(pointer_size).cast::<QueuedFunctor>();
+                let functor = callable.functor;
                 assert_eq!(
-                    item.add(pointer_size * 4)
-                        .cast::<*mut QueuedFunctor>()
-                        .read(),
-                    functor
+                    functor.cast_const(),
+                    core::ptr::addr_of!(callable.storage).cast::<QueuedFunctor>()
                 );
                 assert_eq!((*functor).vtable, QUEUED_FUNCTOR_VTABLE.address_point());
                 assert_eq!((*functor).generation, generation);

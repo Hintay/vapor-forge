@@ -61,6 +61,7 @@ impl Vocabulary {
             Architecture::X86
             | Architecture::X86_64
             | Architecture::MacosArm64
+            | Architecture::MacosX86_64
             | Architecture::LinuxArm64 => &ITANIUM,
         }
     }

@@ -72,7 +72,7 @@ pub(crate) fn append_removed_appids(
     if removed.is_empty() {
         return;
     }
-    let add_fn = if cfg!(target_arch = "aarch64") {
+    let add_fn = if cfg!(any(target_os = "macos", target_arch = "aarch64")) {
         None
     } else {
         let Some(add_fn) = add_fn else {

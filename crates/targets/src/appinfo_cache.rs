@@ -233,10 +233,38 @@ fn tree_search(
     if !scaled || stride < key + 4 {
         return None;
     }
+    // A child is read at its offset, or through a pointer to it: `lea child,
+    // [nodes + offset]`, or the node address summed with the nodes and then
+    // `add child, offset`.
+    let nodes_register = instructions[nodes_load].op0_register().full_register();
+    let adds_nodes = |instruction: &Instruction, register: Register| {
+        instruction.mnemonic() == Mnemonic::Add
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op0_register().full_register() == register
+            && instruction.op1_kind() == OpKind::Register
+            && instruction.op1_register().full_register() == nodes_register
+    };
     let has_child = |offset| {
-        instructions
-            .iter()
-            .any(|instruction| node_field(instruction, 4, frame) == Some(offset))
+        instructions.iter().enumerate().any(|(index, instruction)| {
+            node_field(instruction, 4, frame) == Some(offset)
+                || (instruction.mnemonic() == Mnemonic::Lea
+                    && instruction.memory_base().full_register() == nodes_register
+                    && instruction.memory_index() == Register::None
+                    && instruction.memory_displacement64() == offset as u64)
+                || (instruction.mnemonic() == Mnemonic::Add
+                    && instruction.op0_kind() == OpKind::Register
+                    && matches!(
+                        instruction.op1_kind(),
+                        OpKind::Immediate8to64 | OpKind::Immediate32to64
+                    )
+                    && instruction.immediate(1) == offset as u64
+                    && index.checked_sub(1).is_some_and(|previous| {
+                        adds_nodes(
+                            &instructions[previous],
+                            instruction.op0_register().full_register(),
+                        )
+                    }))
+        })
     };
     if !has_child(TreeLayout::LEFT) || !has_child(TreeLayout::RIGHT) {
         return None;
@@ -443,6 +471,8 @@ enum Held {
     Engine(u64),
     /// The engine pointer plus the cache offset.
     Cache(u64, u64),
+    /// A constant, such as a cache offset hoisted out of a loop.
+    Constant(u64),
 }
 
 /// Locate the app-info cache in an x86-64 ELF module through
@@ -538,7 +568,7 @@ pub fn locate_by_scopes(image: &Image<'_>) -> Result<AppInfoLookup, String> {
         lookup as usize,
         (lookup_end - lookup) as usize,
     )
-    .ok_or("GetOrAddAppData has no tree search")?;
+    .ok_or_else(|| format!("GetOrAddAppData at 0x{lookup:x} has no tree search"))?;
     Ok(AppInfoLookup {
         rebuild: mark as usize,
         get_app_info: lookup as usize,
@@ -557,8 +587,19 @@ fn held_after(
     if instruction.op_count() != 2 || instruction.op0_kind() != OpKind::Register {
         return None;
     }
-    let destination = instruction.op0_register();
-    if destination.size() != 8 {
+    let destination = instruction.op0_register().full_register();
+    let constant = match instruction.op1_kind() {
+        OpKind::Immediate32 | OpKind::Immediate32to64 | OpKind::Immediate8to32 => {
+            Some(instruction.immediate(1))
+        }
+        _ => None,
+    };
+    if instruction.mnemonic() == Mnemonic::Mov && instruction.op0_register().size() >= 4 {
+        if let Some(value) = constant {
+            return Some((destination, Held::Constant(value)));
+        }
+    }
+    if instruction.op0_register().size() != 8 {
         return None;
     }
     let memory = instruction.op1_kind() == OpKind::Memory;
@@ -587,6 +628,20 @@ fn held_after(
         Mnemonic::Mov if instruction.op1_kind() == OpKind::Register => held
             .get(&instruction.op1_register())
             .map(|&value| (destination, value)),
+        // `add engine, offset`, the offset an immediate or a constant register.
+        Mnemonic::Add => {
+            let offset = match instruction.op1_kind() {
+                OpKind::Register => match held.get(&instruction.op1_register().full_register()) {
+                    Some(&Held::Constant(value)) => value,
+                    _ => return None,
+                },
+                _ => constant?,
+            };
+            match held.get(&destination) {
+                Some(&Held::Engine(slot)) => Some((destination, Held::Cache(slot, offset))),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -996,8 +1051,12 @@ pub mod arm64 {
             [] => return Err("MarkUnknownEntries flags no looked-up record".to_owned()),
             _ => return Err("MarkUnknownEntries flags records of different lookups".to_owned()),
         };
-        let tree = decode_tree(code, lookup, lookup_end - lookup)
-            .ok_or("GetOrAddAppData has no tree search")?;
+        let tree = decode_tree(code, lookup, lookup_end - lookup).ok_or_else(|| {
+            format!(
+                "GetOrAddAppData at 0x{:x} has no tree search",
+                code_base + lookup
+            )
+        })?;
         Ok(AppInfoLookup {
             rebuild: code_base + mark,
             get_app_info: code_base + lookup,
@@ -1258,7 +1317,10 @@ mod tests {
 
     /// `MarkUnknownEntries`, the `GetOrAddAppData` it flags the result of, a
     /// second function opening that scope, and the scope names and engine slot.
-    fn scope_module(flags_result: bool) -> ScopeModule {
+    /// `apple` gives the Apple clang shapes: the cache offset hoisted into a
+    /// register and added to the engine, and a lookup that selects the right
+    /// child through `lea child, [nodes + 4]` and indexed loads.
+    fn scope_module(flags_result: bool, apple: bool) -> ScopeModule {
         let mut a = CodeAssembler::new(64).unwrap();
         let mut labels: Vec<CodeLabel> = (0..14).map(|_| a.create_label()).collect();
         let [mark, mark_end, lookup, lookup_end, other, other_end, profile, lock, mark_scope, get_scope, slot, data, none, done] =
@@ -1275,9 +1337,16 @@ mod tests {
         a.push(rbx).unwrap();
         a.push(r12).unwrap();
         a.push(r13).unwrap();
-        a.lea(r12, ptr(*slot)).unwrap();
-        a.mov(rax, qword_ptr(r12)).unwrap();
-        a.lea(r13, qword_ptr(rax + 0x13d8)).unwrap();
+        if apple {
+            a.mov(r14d, 0x13d8).unwrap();
+            a.lea(rax, ptr(*slot)).unwrap();
+            a.mov(r13, qword_ptr(rax)).unwrap();
+            a.add(r13, r14).unwrap();
+        } else {
+            a.lea(r12, ptr(*slot)).unwrap();
+            a.mov(rax, qword_ptr(r12)).unwrap();
+            a.lea(r13, qword_ptr(rax + 0x13d8)).unwrap();
+        }
         a.mov(rdi, r13).unwrap();
         a.call(*lock).unwrap();
         a.mov(esi, ebx).unwrap();
@@ -1303,33 +1372,63 @@ mod tests {
         a.set_label(lookup).unwrap();
         a.push(rbp).unwrap();
         a.mov(rbp, rdi).unwrap();
-        a.movsxd(rax, dword_ptr(rdi + 0x28)).unwrap();
-        a.cmp(eax, -1).unwrap();
-        a.je(*none).unwrap();
-        a.mov(r8, qword_ptr(rbp + 0x40)).unwrap();
-        a.jmp(node).unwrap();
-        a.set_label(&mut walk_left).unwrap();
-        a.movsxd(rax, dword_ptr(rdx)).unwrap();
-        a.cmp(eax, -1).unwrap();
-        a.je(*none).unwrap();
-        a.set_label(&mut node).unwrap();
-        a.shl(rax, 5).unwrap();
-        a.lea(rdx, qword_ptr(r8 + rax)).unwrap();
-        a.mov(ecx, dword_ptr(rdx + 0x10)).unwrap();
-        a.cmp(esi, ecx).unwrap();
-        a.jb(walk_left).unwrap();
-        a.jae(found).unwrap();
-        a.movsxd(rax, dword_ptr(rdx + 4)).unwrap();
-        a.cmp(eax, -1).unwrap();
-        a.jne(node).unwrap();
-        a.set_label(none).unwrap();
-        a.xor(eax, eax).unwrap();
-        a.pop(rbp).unwrap();
-        a.ret().unwrap();
-        a.set_label(&mut found).unwrap();
-        a.mov(rax, qword_ptr(r8 + rax + 0x18)).unwrap();
-        a.pop(rbp).unwrap();
-        a.ret().unwrap();
+        if apple {
+            let mut right = a.create_label();
+            a.mov(edx, dword_ptr(rdi + 0x28)).unwrap();
+            a.cmp(edx, -1).unwrap();
+            a.je(*none).unwrap();
+            a.mov(rax, qword_ptr(rdi + 0x40)).unwrap();
+            a.lea(rcx, ptr(rax + 4)).unwrap();
+            a.set_label(&mut node).unwrap();
+            a.movsxd(rdx, edx).unwrap();
+            a.shl(rdx, 5).unwrap();
+            a.mov(rsi, rax).unwrap();
+            a.cmp(dword_ptr(rax + rdx + 0x10), r14d).unwrap();
+            a.ja(right).unwrap();
+            a.mov(rsi, rcx).unwrap();
+            a.jae(found).unwrap();
+            a.set_label(&mut right).unwrap();
+            a.mov(edx, dword_ptr(rsi + rdx)).unwrap();
+            a.cmp(edx, -1).unwrap();
+            a.jne(node).unwrap();
+            a.jmp(*none).unwrap();
+            a.set_label(&mut found).unwrap();
+            a.mov(rax, qword_ptr(rax + rdx + 0x18)).unwrap();
+            a.pop(rbp).unwrap();
+            a.ret().unwrap();
+            a.set_label(none).unwrap();
+            a.xor(eax, eax).unwrap();
+            a.pop(rbp).unwrap();
+            a.ret().unwrap();
+        } else {
+            a.movsxd(rax, dword_ptr(rdi + 0x28)).unwrap();
+            a.cmp(eax, -1).unwrap();
+            a.je(*none).unwrap();
+            a.mov(r8, qword_ptr(rbp + 0x40)).unwrap();
+            a.jmp(node).unwrap();
+            a.set_label(&mut walk_left).unwrap();
+            a.movsxd(rax, dword_ptr(rdx)).unwrap();
+            a.cmp(eax, -1).unwrap();
+            a.je(*none).unwrap();
+            a.set_label(&mut node).unwrap();
+            a.shl(rax, 5).unwrap();
+            a.lea(rdx, qword_ptr(r8 + rax)).unwrap();
+            a.mov(ecx, dword_ptr(rdx + 0x10)).unwrap();
+            a.cmp(esi, ecx).unwrap();
+            a.jb(walk_left).unwrap();
+            a.jae(found).unwrap();
+            a.movsxd(rax, dword_ptr(rdx + 4)).unwrap();
+            a.cmp(eax, -1).unwrap();
+            a.jne(node).unwrap();
+            a.set_label(none).unwrap();
+            a.xor(eax, eax).unwrap();
+            a.pop(rbp).unwrap();
+            a.ret().unwrap();
+            a.set_label(&mut found).unwrap();
+            a.mov(rax, qword_ptr(r8 + rax + 0x18)).unwrap();
+            a.pop(rbp).unwrap();
+            a.ret().unwrap();
+        }
         a.set_label(&mut lookup_profile).unwrap();
         a.lea(rdi, ptr(*get_scope)).unwrap();
         a.call(*profile).unwrap();
@@ -1396,28 +1495,30 @@ mod tests {
 
     #[test]
     fn scopes_locate_the_flagged_lookup_and_its_cache() {
-        let assembled = scope_module(true);
-        let lookup = locate_by_scopes(&image(&assembled)).unwrap();
-        assert_eq!(lookup.rebuild, assembled.mark as usize);
-        assert_eq!(lookup.get_app_info, assembled.lookup as usize);
-        assert_eq!(lookup.engine_slot, Some(assembled.slot as usize));
-        assert_eq!(lookup.cache_offset, 0x13d8);
-        assert_eq!(lookup.unknown_flag, 0x14);
-        assert_eq!(
-            lookup.tree,
-            TreeLayout {
-                root: 0x28,
-                nodes: 0x40,
-                stride: 0x20,
-                key: 0x10,
-                value: 0x18,
-            }
-        );
+        for apple in [false, true] {
+            let assembled = scope_module(true, apple);
+            let lookup = locate_by_scopes(&image(&assembled)).unwrap();
+            assert_eq!(lookup.rebuild, assembled.mark as usize);
+            assert_eq!(lookup.get_app_info, assembled.lookup as usize);
+            assert_eq!(lookup.engine_slot, Some(assembled.slot as usize));
+            assert_eq!(lookup.cache_offset, 0x13d8);
+            assert_eq!(lookup.unknown_flag, 0x14);
+            assert_eq!(
+                lookup.tree,
+                TreeLayout {
+                    root: 0x28,
+                    nodes: 0x40,
+                    stride: 0x20,
+                    key: 0x10,
+                    value: 0x18,
+                }
+            );
+        }
     }
 
     #[test]
     fn scopes_require_a_flagged_lookup() {
-        let assembled = scope_module(false);
+        let assembled = scope_module(false, false);
         let error = locate_by_scopes(&image(&assembled)).unwrap_err();
         assert!(error.contains("flags no looked-up record"), "{error}");
     }
@@ -1579,6 +1680,59 @@ mod tests {
             }
         );
         assert_eq!(lookup.unknown_flag, 0x10);
+    }
+
+    /// Older Apple clang builds form the child pointer from the node offset
+    /// with `add node, nodes` and `add node, 4`.
+    #[test]
+    fn decodes_a_tree_whose_right_child_is_added() {
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut walk = a.create_label();
+        let mut right = a.create_label();
+        let mut load = a.create_label();
+        let mut found = a.create_label();
+        let mut missing = a.create_label();
+        a.mov(ecx, dword_ptr(rbx + 0x68)).unwrap();
+        a.cmp(ecx, -1).unwrap();
+        a.je(missing).unwrap();
+        a.mov(rax, qword_ptr(rbx + 0x80)).unwrap();
+        a.xor(r12d, r12d).unwrap();
+        a.set_label(&mut walk).unwrap();
+        a.movsxd(rcx, ecx).unwrap();
+        a.shl(rcx, 5).unwrap();
+        a.cmp(dword_ptr(rax + rcx + 0x10), r14d).unwrap();
+        a.jbe(right).unwrap();
+        a.add(rcx, rax).unwrap();
+        a.jmp(load).unwrap();
+        a.set_label(&mut right).unwrap();
+        a.jae(found).unwrap();
+        a.add(rcx, rax).unwrap();
+        a.add(rcx, 4).unwrap();
+        a.set_label(&mut load).unwrap();
+        a.mov(ecx, dword_ptr(rcx)).unwrap();
+        a.cmp(ecx, -1).unwrap();
+        a.jne(walk).unwrap();
+        let mut done = a.create_label();
+        a.jmp(done).unwrap();
+        a.set_label(&mut missing).unwrap();
+        a.xor(r12d, r12d).unwrap();
+        a.jmp(done).unwrap();
+        a.set_label(&mut found).unwrap();
+        a.mov(r12, qword_ptr(rax + rcx + 0x18)).unwrap();
+        a.set_label(&mut done).unwrap();
+        a.mov(rax, r12).unwrap();
+        a.ret().unwrap();
+        let code = a.assemble(BASE).unwrap();
+        assert_eq!(
+            decode_tree(64, BASE as usize, &code, BASE as usize, code.len()),
+            Some(TreeLayout {
+                root: 0x68,
+                nodes: 0x80,
+                stride: 0x20,
+                key: 0x10,
+                value: 0x18,
+            })
+        );
     }
 
     #[test]

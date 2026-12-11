@@ -7,11 +7,14 @@ pub(crate) type MachPort = u32;
 pub(crate) type VmProt = i32;
 
 const KERN_SUCCESS: KernReturn = 0;
+#[cfg(target_arch = "aarch64")]
 const VM_FLAGS_FIXED: i32 = 0;
+#[cfg(target_arch = "aarch64")]
 const VM_FLAGS_ANYWHERE: i32 = 1;
 const VM_PROT_READ: VmProt = 1;
 const VM_PROT_WRITE: VmProt = 2;
 const VM_PROT_EXECUTE: VmProt = 4;
+#[cfg(target_arch = "aarch64")]
 const VM_INHERIT_NONE: u32 = 2;
 const VM_REGION_BASIC_INFO_64: i32 = 9;
 
@@ -30,8 +33,11 @@ struct VmRegionBasicInfo64 {
 
 extern "C" {
     static mach_task_self_: MachPort;
+    #[cfg(target_arch = "aarch64")]
     fn mach_vm_allocate(task: MachPort, address: *mut u64, size: u64, flags: i32) -> KernReturn;
+    #[cfg(target_arch = "aarch64")]
     fn mach_vm_deallocate(task: MachPort, address: u64, size: u64) -> KernReturn;
+    #[cfg(target_arch = "aarch64")]
     fn mach_vm_protect(
         task: MachPort,
         address: u64,
@@ -39,6 +45,7 @@ extern "C" {
         set_maximum: i32,
         protection: VmProt,
     ) -> KernReturn;
+    #[cfg(target_arch = "aarch64")]
     #[allow(clippy::too_many_arguments)]
     fn mach_vm_remap(
         target_task: MachPort,
@@ -62,6 +69,7 @@ extern "C" {
         info_count: *mut u32,
         object_name: *mut MachPort,
     ) -> KernReturn;
+    #[cfg(target_arch = "aarch64")]
     fn sys_icache_invalidate(start: *mut c_void, len: usize);
 }
 
@@ -72,6 +80,7 @@ fn task() -> MachPort {
 }
 
 /// Mapped regions overlapping `[from, to)`, ascending, as `(start, end)`.
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn mapped_regions(from: u64, to: u64) -> Vec<(u64, u64)> {
     let mut regions = Vec::new();
     let mut address = from;
@@ -143,16 +152,19 @@ pub(crate) fn region_protection(address: usize, len: usize) -> Option<i32> {
 
 /// Anonymous memory backing a trampoline region; its RX alias is mapped
 /// with `mach_vm_remap`.
+#[cfg(target_arch = "aarch64")]
 pub(crate) struct Backing {
     rw: u64,
 }
 
+#[cfg(target_arch = "aarch64")]
 impl Backing {
     pub(crate) fn rw(&self) -> u64 {
         self.rw
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn allocate_backing(size: u64) -> Option<Backing> {
     let mut rw = 0u64;
     // SAFETY: the kernel writes the chosen address into `rw`.
@@ -160,6 +172,7 @@ pub(crate) fn allocate_backing(size: u64) -> Option<Backing> {
         .then_some(Backing { rw })
 }
 
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn release_backing(backing: Backing, size: u64) {
     // SAFETY: the backing was allocated by `allocate_backing` and has no
     // other users.
@@ -167,6 +180,7 @@ pub(crate) fn release_backing(backing: Backing, size: u64) {
 }
 
 /// Map `backing` a second time at exactly `address` and make that view RX.
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn alias_rx_at(backing: &Backing, address: u64, size: u64) -> Option<u64> {
     let mut target = address;
     let mut current = 0;
@@ -203,6 +217,7 @@ pub(crate) fn alias_rx_at(backing: &Backing, address: u64, size: u64) -> Option<
 
 /// # Safety
 /// `[address, address + len)` must be mapped.
+#[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn invalidate_icache(address: u64, len: u64) {
     // SAFETY: forwarded caller contract.
     unsafe { sys_icache_invalidate(address as *mut c_void, len as usize) };
@@ -215,6 +230,7 @@ pub(crate) unsafe fn invalidate_icache(address: u64, len: u64) {
 ///
 /// # Safety
 /// `address` must be a 4-byte aligned instruction inside a mapped image.
+#[cfg(target_arch = "aarch64")]
 pub(crate) unsafe fn write_instruction(address: u64, insn: u32) -> bool {
     let page = crate::a64::vm::page_size();
     let page_start = address & !(page - 1);

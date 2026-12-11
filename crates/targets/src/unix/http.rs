@@ -289,6 +289,19 @@ fn consumer(code: &[u8], start: usize) -> Option<(usize, bool)> {
         if i.op0_kind() == OpKind::Register {
             if i.mnemonic() == Mnemonic::Mov && i.op1_kind() == OpKind::Register {
                 value = registers.get(&i.op1_register()).copied();
+            } else if i.mnemonic() == Mnemonic::Add
+                && registers.get(&i.op0_register().full_register()) == Some(&Response)
+                && i.op1_kind() == OpKind::Immediate8to64
+                && i.immediate(1) == 0x50
+            {
+                value = Some(Headers);
+            } else if i.mnemonic() == Mnemonic::Lea
+                && i.memory_index() == Register::None
+                && matches!(i.memory_base(), Register::RSP | Register::RBP)
+                && (i.memory_displacement64() as i64) < 0
+            {
+                // A body buffer copied into the frame.
+                value = Some(Buffer);
             } else if matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Lea)
                 && i.op1_kind() == OpKind::Memory
                 && i.memory_index() == Register::None
@@ -397,12 +410,14 @@ fn constructor_sequence(
     let mut fields: std::collections::HashMap<Register, Field> = std::collections::HashMap::new();
     let mut zero = false;
     let mut buffer_call = false;
+    // The request base may be reused once the field addresses are formed.
+    let mut base_live = true;
     for (index, i) in before.iter().chain(&tail[1..]).enumerate() {
         let after_store = index >= before.len();
         if i.flow_control() == FlowControl::Return {
             return false;
         }
-        if i.mnemonic() == Mnemonic::Pxor
+        if matches!(i.mnemonic(), Mnemonic::Pxor | Mnemonic::Xorps)
             && i.op0_register() == Register::XMM0
             && i.op1_register() == Register::XMM0
         {
@@ -438,7 +453,8 @@ fn constructor_sequence(
             continue;
         }
         let destination = i.op0_register().full_register();
-        let value = if i.mnemonic() == Mnemonic::Lea
+        let value = if base_live
+            && i.mnemonic() == Mnemonic::Lea
             && i.memory_base() == base
             && i.memory_index() == Register::None
         {
@@ -456,7 +472,7 @@ fn constructor_sequence(
             continue;
         }
         if destination == base {
-            return false;
+            base_live = false;
         }
         fields.remove(&destination);
         if let Some(value) = value {
@@ -468,19 +484,23 @@ fn constructor_sequence(
 
 fn buffer_constructor(code: &[u8], target: usize) -> bool {
     let body = instructions(code, target, 0x40);
-    let clears = |offset, mnemonic| {
-        body.iter().any(|i| {
-            i.mnemonic() == mnemonic
-                && i.op0_kind() == OpKind::Memory
-                && i.memory_base() == Register::RDI
-                && i.memory_index() == Register::None
-                && i.memory_displacement64() == offset
-        })
-    };
-    // CUtlBuffer's data pointer is at zero; its zeroed [8,24) contains Put at20.
-    clears(0, Mnemonic::Mov)
-        && clears(8, Mnemonic::Movups)
-        && body.iter().any(|i| i.mnemonic() == Mnemonic::Ret)
+    // CUtlBuffer's data pointer is at zero and its Put at 20; the
+    // constructor stores over all of [0, 24).
+    let mut stored = [false; 24];
+    for i in &body {
+        if matches!(i.mnemonic(), Mnemonic::Mov | Mnemonic::Movups)
+            && i.op0_kind() == OpKind::Memory
+            && i.memory_base() == Register::RDI
+            && i.memory_index() == Register::None
+        {
+            let start = i.memory_displacement64() as usize;
+            let end = start.saturating_add(i.memory_size().size());
+            for byte in stored.iter_mut().take(end).skip(start) {
+                *byte = true;
+            }
+        }
+    }
+    stored.iter().all(|byte| *byte) && body.iter().any(|i| i.mnemonic() == Mnemonic::Ret)
 }
 
 /// arm64 form of [`decode_request64`]. A streaming consumer loads the request
@@ -857,6 +877,64 @@ mod tests {
         a.set_label(&mut unrelated).unwrap();
         a.ret().unwrap();
         a.assemble(0).unwrap()
+    }
+
+    /// Apple clang: headers as `response + 0x50` through `add`, the body
+    /// buffer copied into the frame, XMM0 zeroed with `xorps`, the request
+    /// base reused for the buffer constructor's argument, and a buffer
+    /// constructor that clears [0, 0x20) with two vector stores.
+    fn apple_fixture(host: i32) -> Vec<u8> {
+        let handler = host + 0x60;
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut buffer_ctor = a.create_label();
+        let mut string_ctor = a.create_label();
+        a.mov(rax, qword_ptr(rsi + 0x68)).unwrap();
+        a.mov(rdi, qword_ptr(rax + handler)).unwrap();
+        a.test(rdi, rdi).unwrap();
+        a.mov(rdx, qword_ptr(rsi + 0x70)).unwrap();
+        a.add(rdx, 0x50).unwrap();
+        a.mov(rax, qword_ptr(rdi)).unwrap();
+        a.call(qword_ptr(rax + 0x30)).unwrap();
+        a.ret().unwrap();
+        a.mov(rax, qword_ptr(rsi + 0x68)).unwrap();
+        a.mov(rdi, qword_ptr(rax + handler)).unwrap();
+        a.test(rdi, rdi).unwrap();
+        a.mov(rax, qword_ptr(rdi)).unwrap();
+        a.lea(rdx, ptr(rbp - 0x60)).unwrap();
+        a.call(qword_ptr(rax + 0x38)).unwrap();
+        a.ret().unwrap();
+        a.xorps(xmm0, xmm0).unwrap();
+        a.lea(r14, ptr(rdi + host + 8)).unwrap();
+        a.lea(r12, ptr(rdi + host + 0x18)).unwrap();
+        a.movups(xmmword_ptr(rdi + host), xmm0).unwrap();
+        a.mov(qword_ptr(rdi + host + 0x10), rax).unwrap();
+        a.mov(rdi, r12).unwrap();
+        a.call(buffer_ctor).unwrap();
+        a.mov(rdi, r14).unwrap();
+        a.call(string_ctor).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut buffer_ctor).unwrap();
+        a.xorps(xmm0, xmm0).unwrap();
+        a.movups(xmmword_ptr(rdi + 0x10), xmm0).unwrap();
+        a.movups(xmmword_ptr(rdi), xmm0).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut string_ctor).unwrap();
+        a.ret().unwrap();
+        a.assemble(0).unwrap()
+    }
+
+    #[test]
+    fn recovers_apple_clang_request_layout() {
+        assert_eq!(
+            decode_request64(&apple_fixture(0x90)),
+            Ok(RequestLayout64 {
+                host: 0x90,
+                path: 0x98,
+                body_data: 0xa8,
+                body_size: 0xbc,
+                download_handler: 0xf0,
+            })
+        );
     }
 
     #[test]

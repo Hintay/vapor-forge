@@ -328,7 +328,7 @@ pub(crate) fn mapped_module(name: &str) -> Result<(Image<'static>, u64), String>
 
 /// The module whose code is `code`, as dyld mapped it, and its slide.
 #[cfg(target_os = "macos")]
-fn mapped_image(code: &CodeRegion) -> Result<(Image<'static>, u64), String> {
+pub(crate) fn mapped_image(code: &CodeRegion) -> Result<(Image<'static>, u64), String> {
     let name = [
         vapor_forge_memory::STEAMCLIENT_MODULE,
         vapor_forge_memory::STEAMUI_MODULE,

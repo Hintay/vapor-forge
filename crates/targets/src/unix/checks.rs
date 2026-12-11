@@ -140,6 +140,7 @@ pub fn table(module: &str, platform: Architecture) -> &'static [BodyCheck] {
         Architecture::X86 => flow::table::<X86>(module, Platform::Linux),
         Architecture::X86_64 => flow::table::<X86_64>(module, Platform::Linux),
         Architecture::MacosArm64 => flow::table::<Arm64>(module, Platform::Macos),
+        Architecture::MacosX86_64 => flow::table::<X86_64>(module, Platform::Macos),
         Architecture::LinuxArm64 => flow::table::<Arm64>(module, Platform::Linux),
         Architecture::Win64 => &[],
     }

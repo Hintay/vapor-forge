@@ -151,7 +151,8 @@ fn getter_offset_arm64(image: &Image, address: u64) -> Option<i64> {
 }
 
 /// `mov eax, [this + field]; ret`, with `this` in `rdi` (System V) or `rcx`
-/// (Microsoft x64), or first loaded from the stack on i686.
+/// (Microsoft x64), or first loaded from the stack on i686. A frame-pointer
+/// setup and teardown around the load, as Apple clang emits, is skipped.
 fn getter_offset_x86(image: &Image, bits: u32, bytes: &[u8], address: u64) -> Option<i64> {
     let mut decoder = Decoder::with_ip(bits, bytes, address, DecoderOptions::NONE);
     let mut this = match (bits, image.abi()) {
@@ -160,13 +161,16 @@ fn getter_offset_x86(image: &Image, bits: u32, bytes: &[u8], address: u64) -> Op
         _ => None,
     };
     let mut field = None;
-    for _ in 0..3 {
+    for _ in 0..6 {
         let instruction = decoder.decode();
         if instruction.is_invalid() {
             return None;
         }
         if instruction.flow_control() == FlowControl::Return {
             return field;
+        }
+        if bits == 64 && crate::x86::trace::is_frame_step(&instruction) {
+            continue;
         }
         if instruction.mnemonic() != Mnemonic::Mov
             || instruction.op0_kind() != OpKind::Register
@@ -224,6 +228,14 @@ mod tests {
             a.ret()
         });
         assert_eq!(offset(Arch::X86_64, &x64), Some(0x2c));
+        let framed = assemble(64, |a| {
+            a.push(rbp)?;
+            a.mov(rbp, rsp)?;
+            a.mov(eax, dword_ptr(rdi + 0x2c))?;
+            a.pop(rbp)?;
+            a.ret()
+        });
+        assert_eq!(offset(Arch::X86_64, &framed), Some(0x2c));
         let i686 = assemble(32, |a| {
             a.mov(edx, dword_ptr(esp + 4))?;
             a.mov(eax, dword_ptr(edx + 0x28))?;

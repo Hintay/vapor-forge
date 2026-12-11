@@ -19,6 +19,10 @@ const BACKWARD_WINDOW: usize = 0x90;
 const MIN_ENGINE_FIELD: usize = 0x100;
 const MAX_ENGINE_FIELD: usize = 0x10000;
 const MIN_AGREEING_PRODUCERS: usize = 2;
+/// The libc++ x86_64 item: a name, then a `std::function` aligned to 16 whose
+/// pointer to the stored functor follows its 0x20-byte buffer.
+const LIBCXX_ITEM_SIZE_64: usize = 0x40;
+const LIBCXX_FUNCTOR_SLOT_64: usize = 0x30;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct EngineWorkItemSite {
@@ -44,19 +48,21 @@ pub fn discover(
     code_base: usize,
     code: &[u8],
 ) -> Result<DiscoveredEngineWorkItemSite, &'static str> {
-    let anchor = match bitness {
-        32 => &b"\xc7\x04\x24\x14\x00\x00\x00"[..],
-        64 => &b"\xbf\x28\x00\x00\x00"[..],
+    let anchors = match bitness {
+        32 => &[&b"\xc7\x04\x24\x14\x00\x00\x00"[..]][..],
+        64 => &[&b"\xbf\x28\x00\x00\x00"[..], &b"\xbf\x40\x00\x00\x00"[..]][..],
         _ => return Err("unsupported pointer width"),
     };
     let mut layouts: HashMap<EngineWorkItemSite, usize> = HashMap::new();
-    let mut cursor = 0usize;
-    while let Some(relative) = memchr::memmem::find(&code[cursor..], anchor) {
-        let offset = cursor + relative;
-        if let Some(site) = decode_producer(bitness, code_base, code, offset) {
-            *layouts.entry(site).or_default() += 1;
+    for anchor in anchors {
+        let mut cursor = 0usize;
+        while let Some(relative) = memchr::memmem::find(&code[cursor..], anchor) {
+            let offset = cursor + relative;
+            if let Some(site) = decode_producer(bitness, code_base, code, offset) {
+                *layouts.entry(site).or_default() += 1;
+            }
+            cursor = offset.saturating_add(1);
         }
-        cursor = offset.saturating_add(1);
     }
 
     let mut admitted = layouts
@@ -88,7 +94,8 @@ fn decode_producer(
     let mut instruction = Instruction::default();
 
     decoder.decode_out(&mut instruction);
-    if !allocation_size_instruction(&instruction, bitness, pointer_size * 5) {
+    let item_size = allocation_size(&instruction, bitness)?;
+    if item_size != pointer_size * 5 && !(bitness == 64 && item_size == LIBCXX_ITEM_SIZE_64) {
         return None;
     }
     decoder.decode_out(&mut instruction);
@@ -101,6 +108,7 @@ fn decode_producer(
     };
     let mut item_registers = HashSet::from([item_register]);
     let mut has_name = false;
+    let mut has_functor_slot = false;
     let mut callable_bytes = HashSet::new();
     let mut field_accesses: HashMap<(Register, usize), HashSet<usize>> = HashMap::new();
     let mut expressions: HashMap<Register, (Register, usize)> = HashMap::new();
@@ -120,6 +128,9 @@ fn decode_producer(
             let width = instruction.memory_size().size();
             if offset == 0 && width == pointer_size {
                 has_name = true;
+            }
+            if offset == LIBCXX_FUNCTOR_SLOT_64 && width == pointer_size {
+                has_functor_slot = true;
             }
             let callable_start = pointer_size * 3;
             let callable_end = pointer_size * 5;
@@ -176,17 +187,21 @@ fn decode_producer(
             }
         }
 
-        let copies_item = instruction.mnemonic() == Mnemonic::Mov
+        let register_copy = (instruction.mnemonic() == Mnemonic::Mov
             && instruction.op0_kind() == OpKind::Register
-            && instruction.op1_kind() == OpKind::Register
-            && item_registers.contains(&instruction.op1_register().full_register());
+            && instruction.op1_kind() == OpKind::Register)
+            .then(|| instruction.op1_register().full_register());
+        let copies_item = register_copy.is_some_and(|source| item_registers.contains(&source));
         if instruction.op0_kind() == OpKind::Register {
             let destination = instruction.op0_register().full_register();
             if !copies_item {
                 item_registers.remove(&destination);
             }
             if instruction.mnemonic() != Mnemonic::Lea {
-                expressions.remove(&destination);
+                match register_copy.and_then(|source| expressions.get(&source).copied()) {
+                    Some(expression) => expressions.insert(destination, expression),
+                    None => expressions.remove(&destination),
+                };
             }
             if copies_item {
                 item_registers.insert(destination);
@@ -194,7 +209,12 @@ fn decode_producer(
         }
     }
 
-    if !has_name || callable_bytes.len() != pointer_size * 2 {
+    let item_stored = if item_size == LIBCXX_ITEM_SIZE_64 {
+        has_functor_slot
+    } else {
+        callable_bytes.len() == pointer_size * 2
+    };
+    if !has_name || !item_stored {
         return None;
     }
 
@@ -243,7 +263,7 @@ fn decode_producer(
         queue_offset,
         grow,
         allocate,
-        item_size: pointer_size * 5,
+        item_size,
     })
 }
 
@@ -271,6 +291,7 @@ fn decode_producer_prefix(
             Decoder::with_ip(bitness, bytes, candidate_ip as u64, DecoderOptions::NONE);
         let mut instruction = Instruction::default();
         let mut engine_slot = None;
+        let mut slot_addresses: HashMap<Register, usize> = HashMap::new();
         let mut recent_leas: Vec<(usize, usize)> = Vec::new();
         let mut mutexes = HashSet::new();
         let mut decoded = 0usize;
@@ -287,7 +308,25 @@ fn decode_producer_prefix(
                 && instruction.op1_kind() == OpKind::Memory
                 && instruction.memory_index() == Register::None
             {
-                engine_slot = resolve_global_memory(&instruction, pic);
+                engine_slot = resolve_global_memory(&instruction, pic).or_else(|| {
+                    (instruction.memory_displacement64() == 0)
+                        .then(|| {
+                            slot_addresses
+                                .get(&instruction.memory_base().full_register())
+                                .copied()
+                        })
+                        .flatten()
+                });
+            }
+            if instruction.op0_kind() == OpKind::Register {
+                let destination = instruction.op0_register().full_register();
+                if instruction.mnemonic() == Mnemonic::Lea && instruction.is_ip_rel_memory_operand()
+                {
+                    slot_addresses
+                        .insert(destination, instruction.ip_rel_memory_address() as usize);
+                } else {
+                    slot_addresses.remove(&destination);
+                }
             }
             if instruction.mnemonic() == Mnemonic::Lea
                 && instruction.memory_base().full_register() == engine_register
@@ -325,20 +364,18 @@ fn decode_producer_prefix(
     results.into_iter().next()
 }
 
-fn allocation_size_instruction(instruction: &Instruction, bitness: u32, expected: usize) -> bool {
+/// The size `instruction` passes as the allocation's first argument.
+fn allocation_size(instruction: &Instruction, bitness: u32) -> Option<usize> {
     if instruction.mnemonic() != Mnemonic::Mov {
-        return false;
+        return None;
     }
-    let value = match instruction.op1_kind() {
+    let size = match instruction.op1_kind() {
         OpKind::Immediate8 | OpKind::Immediate16 | OpKind::Immediate32 | OpKind::Immediate64 => {
-            usize::try_from(instruction.immediate(1)).ok()
+            usize::try_from(instruction.immediate(1)).ok()?
         }
-        _ => None,
+        _ => return None,
     };
-    if value != Some(expected) {
-        return false;
-    }
-    if bitness == 64 {
+    let first_argument = if bitness == 64 {
         instruction.op0_kind() == OpKind::Register
             && instruction.op0_register().full_register() == Register::RDI
     } else {
@@ -346,7 +383,8 @@ fn allocation_size_instruction(instruction: &Instruction, bitness: u32, expected
             && instruction.memory_base().full_register() == Register::RSP
             && instruction.memory_index() == Register::None
             && instruction.memory_displacement64() == 0
-    }
+    };
+    first_argument.then_some(size)
 }
 
 fn resolve_global_memory(
@@ -785,6 +823,73 @@ mod tests {
                 if bitness == 64 { 0x2200 } else { 0x1af4 }
             );
         }
+    }
+
+    /// Apple clang x86_64 producers: the engine is read through the address
+    /// of its global, the item is the 0x40-byte libc++ one whose functor
+    /// pointer sits at 0x30, and the grow argument is copied into RDI.
+    #[test]
+    fn identifies_the_libcxx_x86_64_producer() {
+        use iced_x86::code_asm::*;
+        use iced_x86::BlockEncoderOptions;
+
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut slot = a.create_label();
+        let mut name = a.create_label();
+        let mut lock = a.create_label();
+        let mut allocate = a.create_label();
+        let mut grow = a.create_label();
+        for _ in 0..2 {
+            a.lea(rax, ptr(slot)).unwrap();
+            a.mov(r15, qword_ptr(rax)).unwrap();
+            a.lea(rbx, ptr(r15 + 0x2410)).unwrap();
+            a.mov(rdi, rbx).unwrap();
+            a.call(lock).unwrap();
+            a.mov(edi, 0x40).unwrap();
+            a.call(allocate).unwrap();
+            a.lea(rcx, ptr(name)).unwrap();
+            a.mov(qword_ptr(rax), rcx).unwrap();
+            a.lea(rcx, ptr(rax + 0x10)).unwrap();
+            a.mov(qword_ptr(rax + 0x10), rdx).unwrap();
+            a.mov(qword_ptr(rax + 0x30), rcx).unwrap();
+            a.movsxd(r14, dword_ptr(r15 + 0x2470)).unwrap();
+            a.mov(eax, dword_ptr(r15 + 0x2468)).unwrap();
+            a.lea(r12, ptr(r15 + 0x2460)).unwrap();
+            a.mov(rdi, r12).unwrap();
+            a.call(grow).unwrap();
+            a.mov(rax, qword_ptr(r15 + 0x2460)).unwrap();
+            a.ret().unwrap();
+            for _ in 0..0x80 {
+                a.int3().unwrap();
+            }
+        }
+        for label in [&mut lock, &mut allocate, &mut grow] {
+            a.set_label(label).unwrap();
+            a.ret().unwrap();
+        }
+        a.set_label(&mut name).unwrap();
+        a.db(b"item\0").unwrap();
+        a.set_label(&mut slot).unwrap();
+        a.dq(&[0]).unwrap();
+        let result = a
+            .assemble_options(
+                BASE as u64,
+                BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS,
+            )
+            .unwrap();
+        let found = discover(64, BASE, &result.inner.code_buffer).unwrap();
+        assert_eq!(found.agreeing_producers, 2);
+        assert_eq!(
+            found.site,
+            EngineWorkItemSite {
+                engine_slot: result.label_ip(&slot).unwrap() as usize,
+                mutex_offset: 0x2410,
+                queue_offset: 0x2460,
+                grow: result.label_ip(&grow).unwrap() as usize,
+                allocate: result.label_ip(&allocate).unwrap() as usize,
+                item_size: 0x40,
+            }
+        );
     }
 
     #[test]

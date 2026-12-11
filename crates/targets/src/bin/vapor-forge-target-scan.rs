@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use vapor_forge_targets::elf::ElfImage;
 use vapor_forge_targets::image::Image;
-use vapor_forge_targets::macho::is_macho;
+use vapor_forge_targets::macho::{is_macho, MachCpu};
 use vapor_forge_targets::recipe::{Locate, Table};
 use vapor_forge_targets::registry::{
     parse_toml_patterns, parse_toml_table, Architecture, FollowMode, PatternVariantLookup,
@@ -117,7 +117,7 @@ fn next_path(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Path
 /// `--patterns` scans a hotfix over the shipped table of the platform it
 /// names; neither scans the shipped table of this host.
 fn usage() -> String {
-    "usage: vapor-forge-target-scan [--arch linux-x86|linux-x86_64|linux-arm64|macos-arm64|windows-x86_64] [--patterns HOTFIX] [--steamclient PATH] [--steamui PATH]".to_owned()
+    "usage: vapor-forge-target-scan [--arch linux-x86|linux-x86_64|linux-arm64|macos-arm64|macos-x86_64|windows-x86_64] [--patterns HOTFIX] [--steamclient PATH] [--steamui PATH]".to_owned()
 }
 
 /// The target file `--arch` names.
@@ -338,7 +338,12 @@ impl From<(String, RuntimePatternEntry)> for ScanEntry {
 }
 
 fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool, String> {
-    let data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if patterns.architecture == Some(Architecture::MacosX86_64) && is_macho(&data) {
+        data = vapor_forge_targets::macho::select_slice(&data, MachCpu::X86_64)
+            .map_err(|error| format!("{}: {error}", path.display()))?
+            .to_vec();
+    }
     if data.starts_with(b"MZ") {
         return scan_pe_module(module, path, &data, patterns);
     }
@@ -654,6 +659,7 @@ fn scan_recipe_module(
 ) -> Result<bool, String> {
     let code = CodeView::from_file(data)?;
     let platform = match (is_macho(data), code.arch) {
+        (true, CodeArch::X86_64) => Architecture::MacosX86_64,
         (true, _) => Architecture::MacosArm64,
         (false, CodeArch::X86_64) => Architecture::X86_64,
         (false, CodeArch::X86) => Architecture::X86,

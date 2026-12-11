@@ -451,19 +451,27 @@ impl Image<'_> {
                 let Some(bytes) = self.bytes_from(address, 16 * (adjusts + 1)) else {
                     return (address, false);
                 };
+                // Apple clang keeps the frame pointer even in thunks:
+                // `push rbp; mov rbp, rsp`, the adjustments, `pop rbp`.
+                let frame = if bits == 64 && adjusts > 0 { 3 } else { 0 };
                 let decoder = Decoder::with_ip(bits, bytes, address, DecoderOptions::NONE);
-                for (index, instruction) in decoder.into_iter().take(adjusts + 1).enumerate() {
+                let mut adjustments = 0;
+                for instruction in decoder.into_iter().take(adjusts + frame + 1) {
                     if instruction.mnemonic() == Mnemonic::Jmp
                         && matches!(
                             instruction.op0_kind(),
                             OpKind::NearBranch32 | OpKind::NearBranch64
                         )
                     {
-                        return (instruction.near_branch_target(), index > 0);
+                        return (instruction.near_branch_target(), adjustments > 0);
                     }
-                    if index >= adjusts || !adjusts_this(&instruction, bits) {
+                    if frame > 0 && crate::x86::trace::is_frame_step(&instruction) {
+                        continue;
+                    }
+                    if adjustments >= adjusts || !adjusts_this(&instruction, bits) {
                         break;
                     }
+                    adjustments += 1;
                 }
                 (address, false)
             }

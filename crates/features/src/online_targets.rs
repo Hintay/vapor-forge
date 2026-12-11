@@ -798,6 +798,7 @@ pattern = "{pattern}"
             (Architecture::X86_64, "res/targets/linux-x86_64.toml"),
             (Architecture::LinuxArm64, "res/targets/linux-arm64.toml"),
             (Architecture::MacosArm64, "res/targets/macos-arm64.toml"),
+            (Architecture::MacosX86_64, "res/targets/macos-x86_64.toml"),
             (Architecture::Win64, "res/targets/windows-x86_64.toml"),
         ] {
             let target = TableTarget {

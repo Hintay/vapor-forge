@@ -301,20 +301,19 @@ fn resolve_work_item_site(targets: &RegistryTargets<'_>, add_work_item: Option<u
     let _ = WORK_ITEM_SITE.set(decoded);
 }
 
-/// arm64 site patterns match inside the function and follow to its entry,
-/// which the shared resolver picks with the check.
-#[cfg(target_arch = "aarch64")]
-#[cfg(not(windows))]
+/// macOS and arm64 locate the site's function entry through the shared
+/// resolver, which picks it with the check.
+#[cfg(all(not(windows), any(target_os = "macos", target_arch = "aarch64")))]
 fn work_item_site_candidates(targets: &RegistryTargets<'_>) -> Vec<usize> {
     targets.address(names::WORK_ITEM_SITE).into_iter().collect()
 }
 
 /// A hotfix may replace a target only in a form its installer reads. On x86
-/// the work item post site is decoded where its pattern matches, so it has to
-/// stay a pattern that matches the site directly.
+/// Linux the work item post site is decoded where its pattern matches, so it
+/// has to stay a pattern that matches the site directly.
 #[cfg(not(windows))]
 pub(crate) fn check_hotfix_shape(registry: &TargetRegistry, name: &str) -> Result<(), String> {
-    if cfg!(target_arch = "aarch64") || name != names::WORK_ITEM_SITE {
+    if cfg!(any(target_os = "macos", target_arch = "aarch64")) || name != names::WORK_ITEM_SITE {
         return Ok(());
     }
     let direct = registry.get(name).is_some_and(|entry| {
@@ -329,8 +328,7 @@ pub(crate) fn check_hotfix_shape(registry: &TargetRegistry, name: &str) -> Resul
 
 /// Every address the site's pattern shapes for this build match, before any
 /// semantic or decode check.
-#[cfg(not(target_arch = "aarch64"))]
-#[cfg(not(windows))]
+#[cfg(not(any(target_os = "macos", target_arch = "aarch64", windows)))]
 fn work_item_site_candidates(targets: &RegistryTargets<'_>) -> Vec<usize> {
     use vapor_forge_targets::registry::FollowMode;
 

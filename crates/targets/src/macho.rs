@@ -90,6 +90,16 @@ impl<'a> MachOImage<'a> {
         Ok(image)
     }
 
+    /// Parse a thin image of any supported CPU, or the arm64 slice of a
+    /// universal file.
+    pub fn parse_default(data: &'a [u8]) -> Result<Self, String> {
+        if read_u32_be(data, 0)? == FAT_MAGIC {
+            Self::parse(data, MachCpu::Arm64)
+        } else {
+            Self::parse_thin(data)
+        }
+    }
+
     /// Parse a thin image from `data`, which must hold its header and load
     /// commands; segment contents are read from `data` by file offset.
     pub(crate) fn parse_thin(data: &'a [u8]) -> Result<Self, String> {
@@ -248,7 +258,8 @@ pub fn decode_function_starts(table: &[u8], text_vmaddr: u64) -> Vec<u64> {
     starts
 }
 
-fn select_slice(data: &[u8], cpu: MachCpu) -> Result<&[u8], String> {
+/// The `cpu` slice of a universal file, or `data` itself when it is thin.
+pub fn select_slice(data: &[u8], cpu: MachCpu) -> Result<&[u8], String> {
     if read_u32_be(data, 0)? != FAT_MAGIC {
         return Ok(data);
     }

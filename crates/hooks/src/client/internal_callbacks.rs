@@ -24,16 +24,16 @@ const APP_EVENT_CAPACITY: usize = 64 * 1024;
 
 /// Linux reaches registration through a one-argument wrapper that uses the
 /// global engine.
-#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 pub(crate) type RegisterInternalCallbackFn = unsafe extern "C" fn(*mut InternalCallback);
 /// The macOS wrapper only tail-calls the engine method, so the hook sits on
 /// the method itself.
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub(crate) type RegisterInternalCallbackFn =
     unsafe extern "C" fn(*mut c_void, *mut InternalCallback);
 
 /// The engine Steam registers its own handlers with, reused for ours.
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 static ENGINE: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) static mut REGISTER_INTERNAL_CALLBACK_DETOUR: Option<
@@ -313,7 +313,7 @@ fn event_hash(event: &CallbackEvent, app_id: u32) -> usize {
 }
 
 /// Observe concrete Steam users while Steam registers its own handlers.
-#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 pub(crate) unsafe extern "C" fn hk_register_internal_callback(handler: *mut InternalCallback) {
     let observed = observed_user(handler);
     if let Some(original) = original_register() {
@@ -324,7 +324,7 @@ pub(crate) unsafe extern "C" fn hk_register_internal_callback(handler: *mut Inte
 }
 
 /// Observe concrete Steam users while Steam registers its own handlers.
-#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 pub(crate) unsafe extern "C" fn hk_register_internal_callback(
     engine: *mut c_void,
     handler: *mut InternalCallback,
@@ -354,7 +354,7 @@ fn observed_user(handler: *mut InternalCallback) -> i32 {
 /// # Safety
 /// `handler` must stay pinned for the process lifetime.
 unsafe fn register(original: RegisterInternalCallbackFn, handler: *mut InternalCallback) -> bool {
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     {
         let engine = ENGINE.load(Ordering::Acquire);
         if engine == 0 {
@@ -363,7 +363,7 @@ unsafe fn register(original: RegisterInternalCallbackFn, handler: *mut InternalC
         // SAFETY: the engine was observed in Steam's own registration call.
         unsafe { original(engine as *mut c_void, handler) };
     }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     // SAFETY: forwarded under the caller's pinning contract.
     unsafe {
         original(handler)

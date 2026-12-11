@@ -2155,6 +2155,7 @@ mod tests {
         match architecture {
             Architecture::MacosArm64 => table::<Arm64>(module, Platform::Macos),
             Architecture::LinuxArm64 => table::<Arm64>(module, Platform::Linux),
+            Architecture::MacosX86_64 => table::<X86_64>(module, Platform::Macos),
             Architecture::X86_64 => table::<X86_64>(module, Platform::Linux),
             Architecture::X86 => table::<X86>(module, Platform::Linux),
             _ => unreachable!(),
@@ -2166,6 +2167,7 @@ mod tests {
         for architecture in [
             Architecture::MacosArm64,
             Architecture::LinuxArm64,
+            Architecture::MacosX86_64,
             Architecture::X86_64,
             Architecture::X86,
         ] {
@@ -2199,6 +2201,7 @@ mod tests {
             }
         };
         assert_eq!(detail(Architecture::MacosArm64), "two-argument");
+        assert_eq!(detail(Architecture::MacosX86_64), "two-argument");
         assert_eq!(detail(Architecture::LinuxArm64), "one-argument");
         assert_eq!(detail(Architecture::X86_64), "one-argument");
         assert_eq!(detail(Architecture::X86), "one-argument");

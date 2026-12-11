@@ -147,10 +147,10 @@ pub struct Image<'a> {
 }
 
 impl<'a> Image<'a> {
-    /// An ELF or Mach-O file, or the arm64 slice of a universal file.
+    /// An ELF or thin Mach-O file, or the arm64 slice of a universal file.
     pub fn parse(data: &'a [u8]) -> Result<Self, String> {
         if is_macho(data) {
-            Self::macho(&MachOImage::parse(data, MachCpu::Arm64)?)
+            Self::macho(&MachOImage::parse_default(data)?)
         } else if data.starts_with(b"MZ") {
             Self::pe(PeImage::from_file(data)?)
         } else {
@@ -207,9 +207,6 @@ impl<'a> Image<'a> {
     }
 
     pub fn macho(macho: &MachOImage<'a>) -> Result<Self, String> {
-        if macho.cpu != MachCpu::Arm64 {
-            return Err("only arm64 Mach-O images are analyzed".to_owned());
-        }
         let mut segments = Vec::new();
         for segment in &macho.segments {
             if segment.filesize == 0 || segment.name == "__LINKEDIT" {
@@ -242,7 +239,7 @@ impl<'a> Image<'a> {
             .collect();
         Ok(Self::new(
             Format::MachO,
-            Arch::Arm64,
+            macho_arch(macho.cpu),
             segments,
             code,
             Functions::Starts(starts.into()),
@@ -656,3 +653,11 @@ pub(crate) fn single<T>(items: impl IntoIterator<Item = T>, what: &str) -> Resul
 
 #[cfg(test)]
 mod tests;
+
+/// The architecture a Mach-O image's CPU type runs.
+pub(crate) const fn macho_arch(cpu: MachCpu) -> Arch {
+    match cpu {
+        MachCpu::Arm64 => Arch::Arm64,
+        MachCpu::X86_64 => Arch::X86_64,
+    }
+}

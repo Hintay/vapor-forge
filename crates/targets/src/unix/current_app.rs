@@ -440,7 +440,13 @@ pub fn validate_helper(code: &[u8], text_vaddr: u64, offset: usize, bitness: u32
 
     let mut member_loads = 0usize;
     let mut dword_members = Vec::new();
+    // Registers holding `node->key`; Apple clang compares the key from a
+    // register rather than from memory.
+    let mut node_keys = Vec::new();
     let mut compares_key = false;
+    // A shrink-wrapped frame is set up after the empty-tree check and popped
+    // right before the return.
+    let mut frame_pushed = false;
     while let Some(instruction) = body.next() {
         if instruction.is_invalid() {
             return false;
@@ -476,12 +482,37 @@ pub fn validate_helper(code: &[u8], text_vaddr: u64, offset: usize, bitness: u32
         {
             compares_key = true;
         }
+        if instruction.mnemonic() == Mnemonic::Cmp
+            && instruction.op0_kind() == OpKind::Register
+            && instruction.op1_kind() == OpKind::Register
+        {
+            let (left, right) = (
+                instruction.op0_register().full_register(),
+                instruction.op1_register().full_register(),
+            );
+            if (dword_members.contains(&left) && node_keys.contains(&right))
+                || (dword_members.contains(&right) && node_keys.contains(&left))
+            {
+                compares_key = true;
+            }
+        }
+        if bitness == 64
+            && instruction.mnemonic() == Mnemonic::Push
+            && instruction.op0_register() == Register::RBP
+        {
+            frame_pushed = true;
+        }
         let mut tail = body.clone();
         let restores_registers = saved.iter().rev().all(|&register| {
             tail.next().is_some_and(|instruction| {
                 instruction.mnemonic() == Mnemonic::Pop && instruction.op0_register() == register
             })
         });
+        let restores_frame = !frame_pushed
+            || tail.next().is_some_and(|instruction| {
+                instruction.mnemonic() == Mnemonic::Pop
+                    && instruction.op0_register() == Register::RBP
+            });
         let returns_value = instruction.mnemonic() == Mnemonic::Mov
             && instruction.op0_kind() == OpKind::Register
             && instruction.op0_register() == Register::EAX
@@ -489,11 +520,23 @@ pub fn validate_helper(code: &[u8], text_vaddr: u64, offset: usize, bitness: u32
             && instruction.memory_size() == MemorySize::UInt32
             && instruction.memory_displacement64() == NODE_VALUE
             && restores_registers
+            && restores_frame
             && tail
                 .next()
                 .is_some_and(|next| next.mnemonic() == Mnemonic::Ret && next.op_count() == 0);
         if returns_value {
             return member_loads >= 3 && compares_key;
+        }
+        if instruction.op0_kind() == OpKind::Register {
+            let written = instruction.op0_register().full_register();
+            node_keys.retain(|&register| register != written);
+            let loads_key = instruction.mnemonic() == Mnemonic::Mov
+                && instruction.op1_kind() == OpKind::Memory
+                && instruction.memory_size() == MemorySize::UInt32
+                && instruction.memory_displacement64() == NODE_KEY;
+            if loads_key {
+                node_keys.push(written);
+            }
         }
         // The engine pointer is gone once its register is overwritten.
         if instruction.op0_kind() == OpKind::Register
@@ -817,6 +860,46 @@ mod tests {
         a.ret()
     }
 
+    /// Apple clang x86_64 helper: the frame is set up after the empty-tree
+    /// check, the node key is compared from a register and the frame is
+    /// popped right before the return.
+    fn helper64_apple(a: &mut CodeAssembler) -> Result<(), IcedError> {
+        let mut walk = a.create_label();
+        let mut right = a.create_label();
+        let mut found = a.create_label();
+        let mut done = a.create_label();
+        let mut missing = a.create_label();
+        a.mov(r8d, dword_ptr(rdi + 0x1478))?;
+        a.xor(eax, eax)?;
+        a.cmp(r8d, -1)?;
+        a.je(missing)?;
+        a.push(rbp)?;
+        a.mov(rbp, rsp)?;
+        a.mov(edx, dword_ptr(rdi + 0x130))?;
+        a.mov(rcx, qword_ptr(rdi + 0x1490))?;
+        a.lea(rsi, qword_ptr(rcx + 4))?;
+        a.set_label(&mut walk)?;
+        a.movsxd(rdi, r8d)?;
+        a.lea(rdi, qword_ptr(rdi + rdi * 2))?;
+        a.mov(r9d, dword_ptr(rcx + rdi * 8 + 0x10))?;
+        a.mov(r8, rcx)?;
+        a.cmp(edx, r9d)?;
+        a.jl(right)?;
+        a.mov(r8, rsi)?;
+        a.jle(found)?;
+        a.set_label(&mut right)?;
+        a.mov(r8d, dword_ptr(r8 + rdi * 8))?;
+        a.cmp(r8d, -1)?;
+        a.jne(walk)?;
+        a.jmp(done)?;
+        a.set_label(&mut found)?;
+        a.mov(eax, dword_ptr(rcx + rdi * 8 + 0x14))?;
+        a.set_label(&mut done)?;
+        a.pop(rbp)?;
+        a.set_label(&mut missing)?;
+        a.ret()
+    }
+
     /// i686 helper: engine taken from the stack, pipe loaded into `edx`.
     fn helper32(a: &mut CodeAssembler) -> Result<(), IcedError> {
         let mut walk = a.create_label();
@@ -925,6 +1008,18 @@ mod tests {
     #[test]
     fn resolves_x64_site_on_a_cold_branch() {
         let image = image(64, adapter64, helper64);
+        assert_eq!(
+            resolve(&image.code, TEXT_VADDR, 0, 64),
+            Some(CurrentAppSite {
+                engine_slot: ENGINE_SLOT64,
+                helper: image.helper,
+            })
+        );
+    }
+
+    #[test]
+    fn resolves_x64_site_with_an_apple_clang_helper() {
+        let image = image(64, adapter64, helper64_apple);
         assert_eq!(
             resolve(&image.code, TEXT_VADDR, 0, 64),
             Some(CurrentAppSite {
