@@ -659,9 +659,9 @@ fn resolve_appinfo_lookup(code: &CodeRegion) {
     let _ = APPINFO_LOOKUP.set(lookup);
 }
 
-/// x86-64 builds: through `MarkUnknownEntries`, found by its profiling scope
-/// name in the mapped module.
-#[cfg(target_arch = "x86_64")]
+/// x86-64 Linux and macOS builds: through `MarkUnknownEntries`, found by its
+/// profiling scope name in the mapped module.
+#[cfg(all(not(windows), target_arch = "x86_64"))]
 fn decode_appinfo_lookup(code: &CodeRegion) -> Result<AppInfoLookup, String> {
     let (image, slide) = crate::module_targets::unix::mapped_image(code)?;
     let lookup = vapor_forge_targets::appinfo_cache::locate_by_scopes(&image)?;
