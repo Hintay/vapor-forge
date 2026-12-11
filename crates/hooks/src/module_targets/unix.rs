@@ -2,6 +2,7 @@
 //! located through the target tables of [`vapor_forge_targets::unix`].
 
 use tracing::{debug, error, info, warn};
+use vapor_forge_targets::check_params::CheckSource;
 use vapor_forge_targets::function_starts::FunctionStarts;
 use vapor_forge_targets::image::Image;
 use vapor_forge_targets::registry::{Architecture, PatternLookup, TargetRegistry};
@@ -57,8 +58,9 @@ pub(crate) fn check_resolved_target(
     code: &CodeRegion,
     name: &str,
     address: usize,
+    source: &dyn CheckSource,
 ) -> bool {
-    match check_target(module, code, name, address) {
+    match check_target(module, code, name, address, source) {
         Ok(()) => {
             debug!(hook = name, "pattern check passed");
             true
@@ -70,18 +72,25 @@ pub(crate) fn check_resolved_target(
     }
 }
 
-/// Check that `address` is target `name` of `module`: its body check, and
-/// its identity check where it has one.
+/// Check that `address` is target `name` of `module`: its body check, with
+/// the parameters `source` gives it, and its identity check where it has
+/// one.
 pub(crate) fn check_target(
     module: &str,
     code: &CodeRegion,
     name: &str,
     address: usize,
+    source: &dyn CheckSource,
 ) -> Result<(), String> {
     let offset = address
         .checked_sub(code.base)
         .ok_or("resolved outside the module")?;
-    vapor_forge_targets::unix::checks::check(module, PLATFORM, name, code.bytes, offset)?;
+    vapor_forge_targets::checks::check(
+        vapor_forge_targets::checks::Site::new(module, PLATFORM, source),
+        name,
+        code.bytes,
+        offset,
+    )?;
     identity_verdict(module, code, name, address)
 }
 
@@ -99,7 +108,7 @@ fn identity_verdict(
     name: &str,
     address: usize,
 ) -> Result<(), String> {
-    if !vapor_forge_targets::unix::identity::applies(module, name) {
+    if !vapor_forge_targets::identity::applies(module, name) {
         return Ok(());
     }
     let recorded = IDENTITY
@@ -112,7 +121,7 @@ fn identity_verdict(
         return verdict;
     }
     let verdict = mapped_image(code).and_then(|(image, slide)| {
-        vapor_forge_targets::unix::identity::check(
+        vapor_forge_targets::identity::check(
             &image,
             module,
             name,
@@ -373,7 +382,7 @@ pub(crate) fn resolve_target(
     name: &str,
 ) -> Option<usize> {
     match registry.get(name) {
-        Some(entry) => resolve_pattern_entry(code, name, &entry),
+        Some(entry) => resolve_pattern_entry(code, name, &entry, registry),
         None => match located_target(registry, module, code, name) {
             Ok(address) => {
                 debug!(
@@ -499,18 +508,16 @@ fn locate_module(
     };
     let check = |name: &str, address: u64| {
         let running = absolute(address).ok_or("outside the module's code")?;
-        vapor_forge_targets::unix::checks::check(
-            module,
-            PLATFORM,
+        vapor_forge_targets::checks::check(
+            vapor_forge_targets::checks::Site::new(module, PLATFORM, table),
             name,
             code.bytes,
             running - code.base,
         )?;
-        if !vapor_forge_targets::unix::identity::applies(module, name) {
+        if !vapor_forge_targets::identity::applies(module, name) {
             return Ok(());
         }
-        let verdict =
-            vapor_forge_targets::unix::identity::check(&image, module, name, address).map(drop);
+        let verdict = vapor_forge_targets::identity::check(&image, module, name, address).map(drop);
         record_identity(code.base, name, running, verdict.clone());
         verdict
     };
@@ -518,7 +525,7 @@ fn locate_module(
         let entry = registry
             .get(name)
             .ok_or_else(|| format!("{name} has no pattern"))?;
-        resolve_pattern_entry(code, name, &entry)
+        resolve_pattern_entry(code, name, &entry, table)
             .map(|address| (address as u64).wrapping_sub(slide))
             .ok_or_else(|| format!("the patterns of {name} did not resolve"))
     };
@@ -556,6 +563,7 @@ pub(crate) fn resolve_pattern_entry(
     code: &CodeRegion,
     name: &str,
     entry: &PatternLookup<'_>,
+    source: &dyn CheckSource,
 ) -> Option<usize> {
     use vapor_forge_targets::scan::{resolve_entry_group_with, CodeArch, CodeView, PatternRef};
 
@@ -580,8 +588,13 @@ pub(crate) fn resolve_pattern_entry(
         vaddr: code.base as u64,
     };
     let accept = |bytes: &[u8], name: &str, offset: usize| {
-        vapor_forge_targets::unix::checks::find(module, PLATFORM, name)
-            .is_some_and(|check| check.accept(bytes, offset).is_some())
+        vapor_forge_targets::checks::accept(
+            vapor_forge_targets::checks::Site::new(module, PLATFORM, source),
+            name,
+            bytes,
+            offset,
+        )
+        .is_some()
     };
     match resolve_entry_group_with(&view, &variants, Some(&accept)) {
         Ok(result) => {
@@ -606,10 +619,11 @@ pub(crate) fn resolve_pattern_entry(
     code: &CodeRegion,
     name: &str,
     entry: &PatternLookup<'_>,
+    source: &dyn CheckSource,
 ) -> Option<usize> {
     entry
         .variants()
-        .find_map(|variant| resolve_pattern_variant(code, name, variant))
+        .find_map(|variant| resolve_pattern_variant(code, name, variant, source))
 }
 
 #[cfg(not(target_arch = "aarch64"))]
@@ -617,15 +631,23 @@ fn resolve_pattern_variant(
     code: &CodeRegion,
     name: &str,
     entry: PatternVariantLookup<'_>,
+    source: &dyn CheckSource,
 ) -> Option<usize> {
     match entry.follow() {
-        FollowMode::None => resolve_matches(code, name, entry.module(), entry.pattern(), Ok),
+        FollowMode::None => {
+            resolve_matches(code, name, entry.module(), entry.pattern(), source, Ok)
+        }
         FollowMode::Branch => resolve_callee(code, name, entry.pattern()),
         FollowMode::Function => {
             let starts = function_starts_of(code);
-            resolve_matches(code, name, entry.module(), entry.pattern(), |offset| {
-                starts.function_containing(offset)
-            })
+            resolve_matches(
+                code,
+                name,
+                entry.module(),
+                entry.pattern(),
+                source,
+                |offset| starts.function_containing(offset),
+            )
         }
         FollowMode::Call => resolve_follow_call(code, name, entry),
     }
@@ -642,6 +664,7 @@ fn resolve_matches(
     name: &str,
     module: &str,
     pattern_str: &str,
+    source: &dyn CheckSource,
     follow: impl Fn(usize) -> Result<usize, String>,
 ) -> Option<usize> {
     let pattern = match Pattern::parse(pattern_str) {
@@ -678,14 +701,19 @@ fn resolve_matches(
             return None;
         }
         [offset] => vec![*offset],
-        _ => {
-            let check = vapor_forge_targets::unix::checks::find(module, PLATFORM, name)?;
-            functions
-                .iter()
-                .copied()
-                .filter(|&offset| check.accept(code.bytes, offset).is_some())
-                .collect()
-        }
+        _ => functions
+            .iter()
+            .copied()
+            .filter(|&offset| {
+                vapor_forge_targets::checks::accept(
+                    vapor_forge_targets::checks::Site::new(module, PLATFORM, source),
+                    name,
+                    code.bytes,
+                    offset,
+                )
+                .is_some()
+            })
+            .collect(),
     };
     let [offset] = accepted[..] else {
         warn!(
@@ -832,7 +860,8 @@ impl ModuleTargets for RegistryTargets<'_> {
 
     fn address(&self, name: &str) -> Option<usize> {
         let address = resolve_target(self.registry, self.code, self.module, name)?;
-        check_resolved_target(self.module, self.code, name, address).then_some(address)
+        check_resolved_target(self.module, self.code, name, address, self.registry)
+            .then_some(address)
     }
 
     fn receiver(&self, name: &str) -> Option<usize> {

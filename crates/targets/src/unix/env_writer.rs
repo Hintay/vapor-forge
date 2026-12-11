@@ -10,7 +10,8 @@
 //! caller's frame or a stale register, so a body that reads the fourth and fifth
 //! is one that is passed them.
 
-use crate::arg_flow;
+use crate::flow::{Arm64, Body, Isa, X86, X86_64};
+use crate::scan::CodeArch;
 
 /// Bytes decoded from the entry. The argument reads all sit in the opening
 /// checks, well inside this.
@@ -28,105 +29,27 @@ pub enum EnvWriterAbi {
 }
 
 /// Classify the writer at `offset`, or `None` if its shape is neither form.
-pub fn decode_abi(bitness: u32, code: &[u8], offset: usize) -> Option<EnvWriterAbi> {
-    let trace = arg_flow::trace(bitness, code, offset, WINDOW);
+pub fn decode_abi<I: Isa>(code: &[u8], offset: usize) -> Option<EnvWriterAbi> {
+    let body = Body::new::<I>(code, offset, WINDOW)?;
     // The key is the one argument both forms must reach for.
-    if !trace.arguments_read.contains(&1) {
+    if !body.reads(1) {
         return None;
     }
-    let extras = [3u8, 4]
-        .iter()
-        .filter(|position| trace.arguments_read.contains(position))
-        .count();
-    match extras {
-        0 => Some(EnvWriterAbi::KeyValue),
-        2 => Some(EnvWriterAbi::KeyValueSeparator),
-        // One of the two alone means the walk lost track rather than a third
-        // convention; refuse instead of guessing.
+    match (body.reads(3), body.reads(4)) {
+        (false, false) => Some(EnvWriterAbi::KeyValue),
+        (true, true) => Some(EnvWriterAbi::KeyValueSeparator),
+        // One of the two alone means the body is neither form; refuse
+        // instead of guessing.
         _ => None,
     }
 }
 
-/// arm64 form of [`decode_abi`]: an argument is read when the body copies,
-/// stores, tests or addresses through the register that still holds it.
-pub mod arm64 {
-    use super::{EnvWriterAbi, WINDOW};
-    use crate::arm64::{trace, Insn, Origin, Step};
-
-    fn reads(step: &Step, argument: u8) -> bool {
-        let from = |register: u8| step.origin(register) == Some(Origin::Argument(argument));
-        match step.insn {
-            Insn::MovReg { rm, .. } => from(rm),
-            Insn::Store { rt, rn, .. } => from(rt) || from(rn),
-            Insn::StorePair { rt, rt2, .. } => from(rt) || from(rt2),
-            Insn::Cbz { rt, .. } | Insn::Tbz { rt, .. } => from(rt),
-            Insn::CmpImm { rn, .. } | Insn::TstImm { rn, .. } => from(rn),
-            Insn::CmpReg { rn, rm } => from(rn) || from(rm),
-            // GCC narrows the separator byte with an AND before keeping it.
-            Insn::Load { rn, .. } | Insn::AddImm { rn, .. } | Insn::AndImm { rn, .. } => from(rn),
-            _ => false,
-        }
-    }
-
-    pub fn decode_abi(code: &[u8], offset: usize) -> Option<EnvWriterAbi> {
-        let steps = trace(code, offset, WINDOW);
-        let read = |argument: u8| {
-            steps
-                .iter()
-                .filter(|step| step.reachable)
-                .any(|step| reads(step, argument))
-        };
-        if !read(1) {
-            return None;
-        }
-        match (read(3), read(4)) {
-            (false, false) => Some(EnvWriterAbi::KeyValue),
-            (true, true) => Some(EnvWriterAbi::KeyValueSeparator),
-            _ => None,
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        fn bytes(words: &[u32]) -> Vec<u8> {
-            words.iter().flat_map(|word| word.to_le_bytes()).collect()
-        }
-
-        #[test]
-        fn counts_the_arguments_the_writer_keeps() {
-            let five = bytes(&[
-                0xAA04_03F4, // mov x20, x4
-                0xAA03_03F5, // mov x21, x3
-                0xAA02_03F6, // mov x22, x2
-                0xAA01_03F7, // mov x23, x1
-                0xD65F_03C0, // ret
-            ]);
-            assert_eq!(decode_abi(&five, 0), Some(EnvWriterAbi::KeyValueSeparator));
-            let three = bytes(&[
-                0xAA02_03F4, // mov x20, x2
-                0xF9000FE1,  // str x1, [sp, #0x18]
-                0xD65F_03C0, // ret
-            ]);
-            assert_eq!(decode_abi(&three, 0), Some(EnvWriterAbi::KeyValue));
-            let one_extra = bytes(&[
-                0xAA03_03F5, // mov x21, x3
-                0xAA01_03F7, // mov x23, x1
-                0xD65F_03C0, // ret
-            ]);
-            assert_eq!(decode_abi(&one_extra, 0), None);
-            let narrowed = bytes(&[
-                0x1200_1C97, // and w23, w4, #0xff
-                0x2A03_03F6, // mov w22, w3
-                0xAA01_03F5, // mov x21, x1
-                0xD65F_03C0, // ret
-            ]);
-            assert_eq!(
-                decode_abi(&narrowed, 0),
-                Some(EnvWriterAbi::KeyValueSeparator)
-            );
-        }
+/// [`decode_abi`] for the instruction set of a Unix build.
+pub fn decode_abi_for(arch: CodeArch, code: &[u8], offset: usize) -> Option<EnvWriterAbi> {
+    match arch {
+        CodeArch::X86 => decode_abi::<X86>(code, offset),
+        CodeArch::X86_64 => decode_abi::<X86_64>(code, offset),
+        CodeArch::Arm64 => decode_abi::<Arm64>(code, offset),
     }
 }
 
@@ -138,6 +61,15 @@ mod tests {
     /// Calls that leave the entry: PIC thunk, hashing, map insertion.
     const EXTERNAL: u64 = 0x0100_0000;
     const PIC_ADD: i32 = 0x004b_2c57;
+
+    fn decoded(bitness: u32, code: &[u8]) -> Option<EnvWriterAbi> {
+        let arch = if bitness == 64 {
+            CodeArch::X86_64
+        } else {
+            CodeArch::X86
+        };
+        decode_abi_for(arch, code, 0)
+    }
 
     fn assemble(
         bitness: u32,
@@ -331,7 +263,7 @@ mod tests {
             ),
         ];
         for (shape, bitness, code, expected) in shapes {
-            assert_eq!(decode_abi(bitness, &code, 0), Some(expected), "{shape}");
+            assert_eq!(decoded(bitness, &code), Some(expected), "{shape}");
         }
     }
 
@@ -342,13 +274,54 @@ mod tests {
             a.mov(r12d, ecx)?;
             a.ret()
         });
-        assert_eq!(decode_abi(64, &code, 0), None);
+        assert_eq!(decoded(64, &code), None);
     }
 
     #[test]
     fn rejects_a_body_that_never_reads_the_key() {
         // `ret` on both architectures: nothing is read, so nothing is claimed.
-        assert_eq!(decode_abi(32, &[0xc3], 0), None);
-        assert_eq!(decode_abi(64, &[0xc3], 0), None);
+        assert_eq!(decoded(32, &[0xc3]), None);
+        assert_eq!(decoded(64, &[0xc3]), None);
+    }
+
+    fn bytes(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn counts_the_arguments_the_writer_keeps() {
+        let five = bytes(&[
+            0xAA04_03F4, // mov x20, x4
+            0xAA03_03F5, // mov x21, x3
+            0xAA02_03F6, // mov x22, x2
+            0xAA01_03F7, // mov x23, x1
+            0xD65F_03C0, // ret
+        ]);
+        assert_eq!(
+            decode_abi::<Arm64>(&five, 0),
+            Some(EnvWriterAbi::KeyValueSeparator)
+        );
+        let three = bytes(&[
+            0xAA02_03F4, // mov x20, x2
+            0xF9000FE1,  // str x1, [sp, #0x18]
+            0xD65F_03C0, // ret
+        ]);
+        assert_eq!(decode_abi::<Arm64>(&three, 0), Some(EnvWriterAbi::KeyValue));
+        let one_extra = bytes(&[
+            0xAA03_03F5, // mov x21, x3
+            0xAA01_03F7, // mov x23, x1
+            0xD65F_03C0, // ret
+        ]);
+        assert_eq!(decode_abi::<Arm64>(&one_extra, 0), None);
+        let narrowed = bytes(&[
+            0x1200_1C97, // and w23, w4, #0xff
+            0x2A03_03F6, // mov w22, w3
+            0xAA01_03F5, // mov x21, x1
+            0xD65F_03C0, // ret
+        ]);
+        assert_eq!(
+            decode_abi::<Arm64>(&narrowed, 0),
+            Some(EnvWriterAbi::KeyValueSeparator)
+        );
     }
 }

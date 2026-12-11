@@ -9,8 +9,8 @@
 //! The runtime and the offline scan both decode through here, so what the scan
 //! reports is what the hooks will use.
 
-use crate::arg_flow::{self, Value};
-use iced_x86::Mnemonic;
+use crate::flow::{Arm64, Body, Isa, Origin, X86, X86_64};
+use crate::scan::CodeArch;
 
 const INIT_WINDOW: usize = 0x200;
 const RELEASE_WINDOW: usize = 0x40;
@@ -61,31 +61,21 @@ pub struct PacketApi {
 }
 
 /// Read the field offsets from `CNetPacket::Init` at `offset` in `code`.
-pub fn decode_init(bitness: u32, code: &[u8], offset: usize) -> Result<PacketFields, &'static str> {
-    decode_init_with(arg_flow::Abi::unix(bitness), code, offset)
-}
-
-/// [`decode_init`] for code following `abi`.
-pub fn decode_init_with(
-    abi: arg_flow::Abi,
-    code: &[u8],
-    offset: usize,
-) -> Result<PacketFields, &'static str> {
-    let pointer_size = abi.bitness() as usize / 8;
-    let trace = arg_flow::trace_with(abi, code, offset, INIT_WINDOW);
+pub fn decode_init<I: Isa>(code: &[u8], offset: usize) -> Result<PacketFields, &'static str> {
+    let pointer_size = usize::from(I::POINTER);
+    let body = Body::new::<I>(code, offset, INIT_WINDOW).ok_or("Init is outside the code")?;
     let field = |argument: u8, width: usize, label: &'static str| {
-        let mut offsets: Vec<(i64, usize)> = trace
-            .stores
+        let mut offsets: Vec<(i64, usize)> = body
+            .facts
             .iter()
-            .filter(|store| {
-                store.object == Value::Arg(0) && store.value == Some(Value::Arg(argument))
-            })
-            .map(|store| (store.offset, store.width))
+            .flat_map(|fact| fact.stores())
+            .filter(|store| !store.float && store.value.is(Origin::Argument(argument)))
+            .filter_map(|store| Some((store.argument_field(0)?, usize::from(store.size))))
             .collect();
         offsets.sort_unstable();
         offsets.dedup();
-        // Two different destinations for one argument means the walk crossed
-        // into code it does not understand; neither can be trusted.
+        // Two different destinations for one argument means the body is not
+        // the plain initializer; neither can be trusted.
         match offsets[..] {
             [(offset, stored)] if stored == width => usize::try_from(offset)
                 .ok()
@@ -106,74 +96,68 @@ pub fn decode_init_with(
     Ok(fields)
 }
 
-/// Read the refcount offset from `CNetPacket::Release` at `offset` in `code`.
-pub fn decode_release(bitness: u32, code: &[u8], offset: usize) -> Result<usize, &'static str> {
-    decode_release_with(arg_flow::Abi::unix(bitness), code, offset)
-}
-
-/// [`decode_release`] for code following `abi`.
-pub fn decode_release_with(
-    abi: arg_flow::Abi,
-    code: &[u8],
-    offset: usize,
-) -> Result<usize, &'static str> {
+/// Read the refcount offset from `CNetPacket::Release` at `offset` in
+/// `code`: a 4-byte field of the packet decremented in place, or loaded,
+/// decremented and stored back.
+pub fn decode_release<I: Isa>(code: &[u8], offset: usize) -> Result<usize, &'static str> {
     const LABEL: &str = "refcount decrement";
-    let trace = arg_flow::trace_with(abi, code, offset, RELEASE_WINDOW);
-    let update = trace
-        .updates
+    let body = Body::new::<I>(code, offset, RELEASE_WINDOW).ok_or(LABEL)?;
+    let facts = &body.facts;
+    facts
         .iter()
-        .find(|update| update.object == Value::Arg(0))
-        .ok_or(LABEL)?;
-    let decrements = match update.mnemonic {
-        Mnemonic::Sub => update.operand == Some(1),
-        Mnemonic::Add => update.operand == Some(-1),
-        Mnemonic::Dec => true,
-        _ => false,
-    };
-    if !decrements || update.width != 4 {
-        return Err(LABEL);
-    }
-    usize::try_from(update.offset)
-        .ok()
+        .enumerate()
+        .filter(|(_, fact)| fact.decrements())
+        .find_map(|(index, fact)| {
+            let in_place = fact
+                .stores()
+                .find(|store| store.size == 4)
+                .and_then(|store| store.argument_field(0));
+            in_place.or_else(|| {
+                let arith = fact.arith?;
+                let Some(Origin::Field(0, field)) = arith.source.origin else {
+                    return None;
+                };
+                let field = field as i64;
+                facts[index + 1..].iter().take(2).find_map(|later| {
+                    later
+                        .stores()
+                        .any(|store| {
+                            store.size == 4
+                                && store.value.register == arith.destination
+                                && store.argument_field(0) == Some(field)
+                        })
+                        .then_some(field)
+                })
+            })
+        })
+        .and_then(|offset| usize::try_from(offset).ok())
         .filter(|offset| offset % 4 == 0 && offset + 4 <= MAX_FIELD_END)
         .ok_or(LABEL)
 }
 
-/// Read the object size from `CNetPacket::Alloc` at `offset` in `code`.
-pub fn decode_alloc(bitness: u32, code: &[u8], offset: usize) -> Result<usize, &'static str> {
-    decode_alloc_with(arg_flow::Abi::unix(bitness), code, offset)
-}
-
-/// [`decode_alloc`] for code following `abi`.
-pub fn decode_alloc_with(
-    abi: arg_flow::Abi,
-    code: &[u8],
-    offset: usize,
-) -> Result<usize, &'static str> {
-    // MSVC builds count allocations per thread first, behind a branch.
-    let trace = match abi {
-        arg_flow::Abi::Win64 => arg_flow::trace_through_jumps(abi, code, offset, ALLOC_WINDOW),
-        _ => arg_flow::trace_with(abi, code, offset, ALLOC_WINDOW),
-    };
-    // Steam allocates through its allocator interface: an indirect call whose
-    // first argument after `this` is the object size.
-    let (allocation, size) = trace
-        .calls
+/// Read the object size from `CNetPacket::Alloc` at `offset` in `code`:
+/// an indirect call to Steam's allocator interface whose first argument
+/// after `this` is the size, then the constructor on the result, which is
+/// returned or tail-called.
+pub fn decode_alloc<I: Isa>(code: &[u8], offset: usize) -> Result<usize, &'static str> {
+    let body = Body::new::<I>(code, offset, ALLOC_WINDOW).ok_or("Alloc is outside the code")?;
+    let facts = &body.facts;
+    let (size, constructed) = facts
         .iter()
-        .find_map(|call| match (call.target, call.args[1]) {
-            (None, Some(Value::Imm(size))) => Some((call.ip, size)),
-            _ => None,
+        .enumerate()
+        .filter(|(_, fact)| fact.is_indirect_call())
+        .find_map(|(index, call)| {
+            let size = call.constant_argument(1)?;
+            let object = Some(Origin::Returned(call.offset));
+            let constructor = facts[index + 1..]
+                .iter()
+                .find(|later| later.is_direct_transfer() && later.argument(0) == object)?;
+            let returned = constructor.call.is_some_and(|call| call.tail)
+                || facts.iter().any(|fact| fact.ret && fact.result == object);
+            Some((size, returned))
         })
-        .ok_or("allocator call with a constant size")?;
-    let object = Value::Returned(allocation);
-    if !trace
-        .calls
-        .iter()
-        .any(|call| call.ip > allocation && call.target.is_some() && call.args[0] == Some(object))
-    {
-        return Err("constructor call on the allocation");
-    }
-    if trace.returned != Some(object) {
+        .ok_or("allocator call with a constant size and its constructor")?;
+    if !constructed {
         return Err("allocation returned");
     }
     usize::try_from(size)
@@ -183,28 +167,16 @@ pub fn decode_alloc_with(
 }
 
 /// Decode all three functions and require them to describe one object.
-pub fn decode_api(
-    bitness: u32,
+pub fn decode_api<I: Isa>(
     code: &[u8],
     alloc: usize,
     init: usize,
     release: usize,
 ) -> Result<PacketApi, &'static str> {
-    decode_api_with(arg_flow::Abi::unix(bitness), code, alloc, init, release)
-}
-
-/// [`decode_api`] for code following `abi`.
-pub fn decode_api_with(
-    abi: arg_flow::Abi,
-    code: &[u8],
-    alloc: usize,
-    init: usize,
-    release: usize,
-) -> Result<PacketApi, &'static str> {
-    let pointer_size = abi.bitness() as usize / 8;
-    let fields = decode_init_with(abi, code, init)?;
-    let refcount = decode_release_with(abi, code, release)?;
-    let object_size = decode_alloc_with(abi, code, alloc)?;
+    let pointer_size = usize::from(I::POINTER);
+    let fields = decode_init::<I>(code, init)?;
+    let refcount = decode_release::<I>(code, release)?;
+    let object_size = decode_alloc::<I>(code, alloc)?;
     let mut spans = fields.spans(pointer_size).to_vec();
     spans.push((refcount, 4));
     if overlaps(&spans) {
@@ -220,183 +192,31 @@ pub fn decode_api_with(
     })
 }
 
-/// [`decode_init`] for the given instruction set.
+/// [`decode_init`] for the instruction set of a Unix build.
 pub fn decode_init_for(
-    arch: crate::scan::CodeArch,
+    arch: CodeArch,
     code: &[u8],
     offset: usize,
 ) -> Result<PacketFields, &'static str> {
     match arch {
-        crate::scan::CodeArch::Arm64 => arm64::decode_init(code, offset),
-        x86 => decode_init(u32::from(x86.bits()), code, offset),
+        CodeArch::X86 => decode_init::<X86>(code, offset),
+        CodeArch::X86_64 => decode_init::<X86_64>(code, offset),
+        CodeArch::Arm64 => decode_init::<Arm64>(code, offset),
     }
 }
 
-/// [`decode_api`] for the given instruction set.
+/// [`decode_api`] for the instruction set of a Unix build.
 pub fn decode_api_for(
-    arch: crate::scan::CodeArch,
+    arch: CodeArch,
     code: &[u8],
     alloc: usize,
     init: usize,
     release: usize,
 ) -> Result<PacketApi, &'static str> {
-    let crate::scan::CodeArch::Arm64 = arch else {
-        return decode_api(u32::from(arch.bits()), code, alloc, init, release);
-    };
-    let fields = arm64::decode_init(code, init)?;
-    let refcount = arm64::decode_release(code, release)?;
-    let object_size = arm64::decode_alloc(code, alloc)?;
-    let mut spans = fields.spans(8).to_vec();
-    spans.push((refcount, 4));
-    if overlaps(&spans) {
-        return Err("refcount apart from the packet fields");
-    }
-    if fields.end(8).max(refcount + 4) > object_size {
-        return Err("packet fields inside the allocation");
-    }
-    Ok(PacketApi {
-        fields,
-        refcount,
-        object_size,
-    })
-}
-
-/// The same reads on AArch64, through register and stack provenance.
-mod arm64 {
-    use super::{overlaps, PacketFields, MAX_FIELD_END, MAX_OBJECT_SIZE, MIN_OBJECT_SIZE};
-    use crate::arm64::{trace, Insn, Origin, ZR_OR_SP};
-
-    const INIT_WINDOW: usize = 0x200;
-    const RELEASE_WINDOW: usize = 0x40;
-    const ALLOC_WINDOW: usize = 0x80;
-
-    pub(super) fn decode_init(code: &[u8], offset: usize) -> Result<PacketFields, &'static str> {
-        let steps = trace(code, offset, INIT_WINDOW);
-        // (offset, width) of every store of argument `argument` into the packet.
-        let stores = |argument: u8| {
-            let mut offsets = Vec::new();
-            for step in steps.iter().filter(|step| step.reachable) {
-                let into_packet = |rn: u8| step.origin(rn) == Some(Origin::Argument(0));
-                let holds =
-                    |rt: u8| rt != ZR_OR_SP && step.origin(rt) == Some(Origin::Argument(argument));
-                match step.insn {
-                    Insn::Store {
-                        rt,
-                        rn,
-                        offset,
-                        size,
-                        simd: false,
-                    } if into_packet(rn) && holds(rt) => {
-                        offsets.push((offset, usize::from(size)));
-                    }
-                    Insn::StorePair {
-                        rt,
-                        rt2,
-                        rn,
-                        offset,
-                        size,
-                        writeback: false,
-                    } if into_packet(rn) => {
-                        if holds(rt) {
-                            offsets.push((offset, usize::from(size)));
-                        }
-                        if holds(rt2) {
-                            offsets.push((offset + i64::from(size), usize::from(size)));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            offsets.sort_unstable();
-            offsets.dedup();
-            offsets
-        };
-        let field = |argument: u8, width: usize, label: &'static str| match stores(argument)[..] {
-            [(offset, stored)] if stored == width => usize::try_from(offset)
-                .ok()
-                .filter(|offset| offset % width == 0 && offset + width <= MAX_FIELD_END)
-                .ok_or(label),
-            _ => Err(label),
-        };
-        let fields = PacketFields {
-            conn_id: field(1, 4, "connection id store")?,
-            data: field(2, 8, "data pointer store")?,
-            size: field(3, 4, "size store")?,
-            owned_data: field(4, 8, "owned buffer store")?,
-        };
-        if overlaps(&fields.spans(8)) {
-            return Err("distinct packet fields");
-        }
-        Ok(fields)
-    }
-
-    pub(super) fn decode_release(code: &[u8], offset: usize) -> Result<usize, &'static str> {
-        const LABEL: &str = "refcount decrement";
-        let steps = trace(code, offset, RELEASE_WINDOW);
-        let head = &steps[..steps.len().min(8)];
-        head.windows(3)
-            .find_map(|window| {
-                let [load, sub, store] = window else {
-                    return None;
-                };
-                match (load.insn, sub.insn, store.insn) {
-                    (
-                        Insn::Load {
-                            rt,
-                            rn,
-                            offset,
-                            size: 4,
-                            simd: false,
-                            ..
-                        },
-                        Insn::SubImm {
-                            rd,
-                            rn: source,
-                            imm: 1,
-                        },
-                        Insn::Store {
-                            rt: stored,
-                            rn: base,
-                            offset: target,
-                            size: 4,
-                            simd: false,
-                        },
-                    ) if load.origin(rn) == Some(Origin::Argument(0))
-                        && source == rt
-                        && stored == rd
-                        && store.origin(base) == Some(Origin::Argument(0))
-                        && target == offset =>
-                    {
-                        usize::try_from(offset).ok()
-                    }
-                    _ => None,
-                }
-            })
-            .filter(|offset| offset % 4 == 0 && offset + 4 <= MAX_FIELD_END)
-            .ok_or(LABEL)
-    }
-
-    pub(super) fn decode_alloc(code: &[u8], offset: usize) -> Result<usize, &'static str> {
-        let steps = trace(code, offset, ALLOC_WINDOW);
-        // An indirect call to the allocator interface whose first argument
-        // after `this` is the object size; the constructor receives the result.
-        steps
-            .iter()
-            .enumerate()
-            .filter(|(_, step)| step.reachable && matches!(step.insn, Insn::Blr { .. }))
-            .find_map(|(index, call)| {
-                let size = usize::try_from(call.constant(1)?).ok()?;
-                let allocated = Some(Origin::Returned(call.offset));
-                steps[index + 1..]
-                    .iter()
-                    .any(|step| {
-                        matches!(step.insn, Insn::Bl { .. } | Insn::B { .. })
-                            && step.origin(0) == allocated
-                    })
-                    .then_some(size)
-            })
-            .filter(|size| (MIN_OBJECT_SIZE..=MAX_OBJECT_SIZE).contains(size))
-            .ok_or("allocator call with a constant size")
+    match arch {
+        CodeArch::X86 => decode_api::<X86>(code, alloc, init, release),
+        CodeArch::X86_64 => decode_api::<X86_64>(code, alloc, init, release),
+        CodeArch::Arm64 => decode_api::<Arm64>(code, alloc, init, release),
     }
 }
 
@@ -486,6 +306,42 @@ mod arm64_tests {
 mod tests {
     use super::*;
     use iced_x86::code_asm::*;
+
+    fn decode_api(
+        bitness: u32,
+        code: &[u8],
+        alloc: usize,
+        init: usize,
+        release: usize,
+    ) -> Result<PacketApi, &'static str> {
+        let arch = if bitness == 64 {
+            CodeArch::X86_64
+        } else {
+            CodeArch::X86
+        };
+        decode_api_for(arch, code, alloc, init, release)
+    }
+
+    fn decode_init(bitness: u32, code: &[u8], offset: usize) -> Result<PacketFields, &'static str> {
+        match bitness {
+            64 => super::decode_init::<X86_64>(code, offset),
+            _ => super::decode_init::<X86>(code, offset),
+        }
+    }
+
+    fn decode_release(bitness: u32, code: &[u8], offset: usize) -> Result<usize, &'static str> {
+        match bitness {
+            64 => super::decode_release::<X86_64>(code, offset),
+            _ => super::decode_release::<X86>(code, offset),
+        }
+    }
+
+    fn decode_alloc(bitness: u32, code: &[u8], offset: usize) -> Result<usize, &'static str> {
+        match bitness {
+            64 => super::decode_alloc::<X86_64>(code, offset),
+            _ => super::decode_alloc::<X86>(code, offset),
+        }
+    }
 
     /// Each region holds `Alloc`, `Init` and `Release` at these offsets.
     const ALLOC: usize = 0x00;

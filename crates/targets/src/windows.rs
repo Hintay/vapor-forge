@@ -13,19 +13,23 @@ use std::rc::Rc;
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
 use crate::appinfo_cache::{self, AppInfoLookup};
-use crate::arg_flow::{self, Abi, Value};
+use crate::check_params::CheckSource;
+use crate::checks::CodeImage;
 use crate::cnet_packet::{self, PacketApi, PacketFields};
 use crate::depot_key_loader::KeyBufferCalls;
+use crate::flow::{Body, Fact, Op, Origin, Win64};
 use crate::function_starts::FunctionStarts;
+use crate::identity;
 use crate::image::{Image, Interface};
 use crate::msvc_vtable::{PeImage, RttiVtable};
+use crate::recipe::vocabulary::VALIDATED;
 use crate::recipe::{self, Locate, Pick, Table};
 use crate::registry::TargetRegistry;
 use crate::scan::{self, PatternRef};
 use crate::work_item_site::{self, WorkItemSite};
 use crate::x86::{has_immediate, near_call_target, written_registers};
 
-mod checks;
+mod entry;
 
 pub use crate::names;
 
@@ -34,9 +38,6 @@ pub use crate::recipe::vocabulary::WINDOWS as VOCABULARY;
 
 const TRACE_WINDOW: usize = 0x400;
 const BODY_WINDOW: usize = 0x800;
-
-/// `GetPackageInfo` allocates a missing package entry of this size.
-const PACKAGE_INFO_ALLOCATION: u64 = 0xa0;
 
 /// `.text` of the image as the analyzers see it: offsets are RVAs minus
 /// `base`.
@@ -53,15 +54,6 @@ impl Text<'_> {
 
     fn rva(&self, offset: usize) -> u32 {
         self.base + offset as u32
-    }
-
-    fn trace(&self, rva: u32) -> Option<arg_flow::Trace> {
-        Some(arg_flow::trace_with(
-            Abi::Win64,
-            self.bytes,
-            self.offset(rva)?,
-            TRACE_WINDOW,
-        ))
     }
 
     fn decode(&self, rva: u32, window: usize) -> Vec<Instruction> {
@@ -129,7 +121,6 @@ pub struct CloudHttp {
     pub response_status: usize,
 }
 
-const IPC_SERVER_TYPE: &str = ".?AVCIPCServer@@";
 /// `GetOrAddAppData` searches the tree before it creates a missing record.
 const APP_DATA_LOOKUP_WINDOW: usize = 0x200;
 
@@ -168,9 +159,6 @@ const ADD_WORK_ITEM_ASSERT: &str = "Failed to create first worker thread in AddW
 /// `ThreadProcess` are pure.
 const WORK_ITEM_SLOTS: usize = 8;
 const WORK_ITEM_PURE_SLOTS: [usize; 3] = [2, 3, 4];
-
-/// `CUserRemoteStorage::FileWrite` refuses data larger than this.
-const FILE_WRITE_LIMIT: u64 = 0x0640_0000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProxyVtables {
@@ -218,9 +206,14 @@ impl<'a> Analysis<'a> {
         self.image.msvc_vtables()
     }
 
-    /// The one function the patterns of target `name` lead to that passes
-    /// the target's check, when it has one.
-    fn locate_pattern(&self, registry: &TargetRegistry, name: &str) -> Result<u32, String> {
+    /// The one function the patterns of target `name` of `module` lead to
+    /// that passes the target's check, when it has one.
+    fn locate_pattern(
+        &self,
+        registry: &TargetRegistry,
+        module: &str,
+        name: &str,
+    ) -> Result<u32, String> {
         let lookup = registry
             .get(name)
             .ok_or_else(|| format!("{name} has no pattern"))?;
@@ -235,7 +228,7 @@ impl<'a> Analysis<'a> {
                 targets
                     .into_iter()
                     .map(|offset| self.text.rva(offset))
-                    .filter(|&rva| self.check(name, rva).is_ok()),
+                    .filter(|&rva| self.check(module, name, rva, registry).is_ok()),
             );
         }
         accepted.sort_unstable();
@@ -287,16 +280,22 @@ impl<'a> Analysis<'a> {
         }
     }
 
-    /// Functions the check of target `name` accepts. A tool measure of how
-    /// specific a check is: each should accept exactly one function.
-    pub fn accepted_functions(&self, name: &str) -> Result<Vec<u32>, String> {
+    /// Functions the check of target `name` of `module` accepts, with the
+    /// parameters `source` gives it. A tool measure of how specific a check
+    /// is: each should accept exactly one function.
+    pub fn accepted_functions(
+        &self,
+        module: &str,
+        name: &str,
+        source: &dyn CheckSource,
+    ) -> Result<Vec<u32>, String> {
         let mut accepted = Vec::new();
         for function in self.image.function_entries() {
             let function = function as u32;
             if self.function_containing(function) != Some(function) {
                 continue;
             }
-            match self.check(name, function) {
+            match self.check(module, name, function, source) {
                 Ok(()) => accepted.push(function),
                 Err(error) if error.ends_with("has no check") => return Err(error),
                 Err(_) => {}
@@ -347,7 +346,7 @@ impl<'a> Analysis<'a> {
         let located = self.locate_module("steamui", registry);
         let function = |name: &str| located.function(name);
         let repeated_field = function(names::REPEATED_FIELD_ADD).and_then(|add| {
-            self.repeated_field_add_shape(add)
+            self.repeated_field_reserve(add)
                 .ok_or_else(|| "RepeatedField<uint32>::Add does not call Reserve".to_owned())
         });
         SteamUiTargets {
@@ -383,17 +382,17 @@ impl<'a> Analysis<'a> {
             let located = match &entry.locate {
                 Locate::Recipe(recipe) => {
                     let resolved = |name: &str| resolved(&functions, name).map(u64::from);
-                    recipe::evaluate(self, recipe, &resolved).and_then(|function| {
+                    let host = Locating::new(self, module, &entry.name, &table);
+                    recipe::evaluate(&host, recipe, &resolved).and_then(|function| {
                         u32::try_from(function).map_err(|_| format!("0x{function:x} is not an RVA"))
                     })
                 }
-                Locate::Pattern => self.locate_pattern(registry, &entry.name),
+                Locate::Pattern => self.locate_pattern(registry, module, &entry.name),
                 Locate::Decoder { .. } => continue,
             };
             let result = located.and_then(|function| {
                 self.check_not_inside(function)?;
-                self.check(&entry.name, function)?;
-                self.requirement(&entry.name)?;
+                self.check(module, &entry.name, function, &table)?;
                 Ok(function)
             });
             functions.insert(entry.name.clone(), result);
@@ -446,25 +445,91 @@ impl<'a> Analysis<'a> {
             .filter_map(|entry| match &entry.locate {
                 Locate::Recipe(recipe) if recipe.pick == Pick::Lowest => {
                     let chosen = resolved(&entry.name).ok()?;
+                    let host = Locating::new(self, module, &entry.name, table);
                     Some((
                         entry.name.clone(),
-                        recipe::check_copies(self, recipe, chosen, &resolved),
+                        recipe::check_copies(&host, recipe, chosen, &resolved),
                     ))
                 }
                 _ => None,
             })
             .collect()
     }
+}
 
-    /// What a located function must satisfy beyond its own check.
-    fn requirement(&self, name: &str) -> Result<(), String> {
-        match name {
-            // The hooks read and write `CSteamApp` fields these functions see.
-            names::FILL_IN_APP_OVERVIEW | names::IS_VISIBLE_IN_GAMES_LIST => {
-                self.steam_app_layout()
-            }
-            _ => Ok(()),
+/// The analysis as a recipe reads it while locating one target, whose own
+/// check is the [`VALIDATED`] predicate.
+struct Locating<'s, 'a> {
+    analysis: &'s Analysis<'a>,
+    module: &'s str,
+    target: &'s str,
+    source: &'s dyn CheckSource,
+}
+
+impl<'s, 'a> Locating<'s, 'a> {
+    fn new(
+        analysis: &'s Analysis<'a>,
+        module: &'s str,
+        target: &'s str,
+        source: &'s dyn CheckSource,
+    ) -> Self {
+        Self {
+            analysis,
+            module,
+            target,
+            source,
         }
+    }
+}
+
+impl<'a> recipe::Host<'a> for Locating<'_, 'a> {
+    fn image(&self) -> &Image<'a> {
+        &self.analysis.image
+    }
+
+    fn reads_args(&self, function: u64, arguments: &[u8]) -> bool {
+        self.analysis.reads_arguments(function as u32, arguments)
+    }
+
+    fn adjusts_this(&self, function: u64, subobject: u64) -> bool {
+        self.analysis
+            .adjusts_this(function as u32, subobject as u32)
+    }
+
+    fn predicate(&self, name: &str, function: u64) -> bool {
+        name == VALIDATED
+            && self
+                .analysis
+                .check(self.module, self.target, function as u32, self.source)
+                .is_ok()
+    }
+
+    fn relation(
+        &self,
+        name: &str,
+        function: u64,
+        subobject: Option<u64>,
+    ) -> Result<Vec<u64>, String> {
+        let function = function as u32;
+        match name {
+            "api_call_result_poster" => self.analysis.api_call_result_posters(function, subobject),
+            "callee_given_this" => self.analysis.callees_given_this(function),
+            "ticket_check_forward" => self.analysis.ticket_check_forward(function),
+            _ => Err(format!("unknown relation {name:?}")),
+        }
+    }
+}
+
+/// Checks read the image through the analysis: `.pdata` bounds each body,
+/// and a callee a check reads must pass its own identity check.
+impl CodeImage for Analysis<'_> {
+    fn function_end(&self, offset: usize) -> Option<usize> {
+        let end = self.image.function_end(u64::from(self.text.rva(offset)))?;
+        usize::try_from(end.checked_sub(u64::from(self.text.base))?).ok()
+    }
+
+    fn identity(&self, module: &str, name: &str, offset: usize) -> bool {
+        identity::check(&self.image, module, name, u64::from(self.text.rva(offset))).is_ok()
     }
 }
 
@@ -529,50 +594,6 @@ impl LocatedTargets {
                 .map(|input| resolved(&self.functions, input))
                 .collect(),
             _ => Err(format!("{name} is not located by decoder {decoder:?}")),
-        }
-    }
-}
-
-impl<'a> recipe::Host<'a> for Analysis<'a> {
-    fn image(&self) -> &Image<'a> {
-        &self.image
-    }
-
-    fn reads_args(&self, function: u64, arguments: &[u8]) -> bool {
-        self.reads_arguments(function as u32, arguments)
-    }
-
-    fn adjusts_this(&self, function: u64, subobject: u64) -> bool {
-        Analysis::adjusts_this(self, function as u32, subobject as u32)
-    }
-
-    fn predicate(&self, name: &str, function: u64) -> bool {
-        let function = function as u32;
-        match name {
-            "depot_key_calls" => self.depot_key_calls(function).is_some(),
-            "grow_vector_u32" => self.is_grow_vector_u32(function),
-            "locking_account_lookup" => self.is_get_locking_account(function),
-            "member_copy" => self.is_member_copy(function),
-            "package_lookup" => self.is_package_lookup(function),
-            "packet_init_fields" => self.packet_init_fields(function).is_some(),
-            "repeated_field_add" => self.repeated_field_add_shape(function).is_some(),
-            "site_license_rebuild" => self.is_remove_site_licenses(function),
-            _ => false,
-        }
-    }
-
-    fn relation(
-        &self,
-        name: &str,
-        function: u64,
-        subobject: Option<u64>,
-    ) -> Result<Vec<u64>, String> {
-        let function = function as u32;
-        match name {
-            "api_call_result_poster" => self.api_call_result_posters(function, subobject),
-            "callee_given_this" => self.callees_given_this(function),
-            "ticket_check_forward" => self.ticket_check_forward(function),
-            _ => Err(format!("unknown relation {name:?}")),
         }
     }
 }
@@ -649,16 +670,6 @@ impl Analysis<'_> {
 }
 
 pub const APP_CONTROLLER_TYPE: &str = ".?AVCSteamUIAppController@@";
-const STEAM_APP_TYPE: &str = ".?AVCSteamApp@@";
-/// `CSteamApp` fields the hooks read and write.
-const STEAM_APP_APP_ID: u64 = 0x10;
-const STEAM_APP_OWNERSHIP_FLAGS: u64 = 0x1c;
-const STEAM_APP_PURCHASED_TIME: u64 = 0x2c;
-/// `CAppOverview_Change` members: has-bits, the `overview` repeated message
-/// field and the `full_update` flag. `removed_appid` lies between the last two.
-const CHANGE_HAS_BITS: u64 = 0x10;
-const CHANGE_OVERVIEW: u64 = 0x18;
-const CHANGE_FULL_UPDATE: u64 = 0x40;
 const HTML_WINDOW_TYPE: &str = ".?AVCHTMLWindow@@";
 const EXECUTE_JAVASCRIPT_MESSAGE_TYPE: &str = ".?AVCMsgExecuteJavaScript@@";
 /// A method SteamUI registers with one `const char *` argument (kind 1).
@@ -670,7 +681,7 @@ const STRING_JS_HANDLER_SUFFIX: &str = "@PEBD@@";
 /// single-inheritance class is the code address alone.
 const JS_METHOD_BINDING_SIZE: u64 = 0x18;
 /// `RepeatedField<uint32>::Add` fits in this many bytes.
-const REPEATED_FIELD_ADD_WINDOW: usize = 0x70;
+const REPEATED_FIELD_ADD_WINDOW: usize = 0x100;
 
 /// SteamUI.dll hook targets as RVAs, each with the reason it could not be
 /// resolved: the function targets by name, and what is decoded from them.
@@ -712,18 +723,6 @@ pub struct RepeatedFieldU32 {
 }
 
 impl Analysis<'_> {
-    /// `class`'s implementation of `interface::method`, and the offset of the
-    /// interface subobject its `this` points at.
-    fn implementation(
-        &self,
-        class: &str,
-        interface: &str,
-        method: &str,
-    ) -> Result<(u32, u32), String> {
-        let (function, subobject) = self.image.implementation(class, interface, method)?;
-        Ok((function as u32, subobject as u32))
-    }
-
     /// Functions whose code loads `literal`.
     fn functions_loading(&self, literal: &str) -> Vec<u32> {
         self.functions_referencing(
@@ -791,27 +790,6 @@ impl Analysis<'_> {
         Ok(targets)
     }
 
-    /// `mov rcx, this; call A; mov rcx, this; call B; mov al, 1` with A != B.
-    fn rebuilds_and_notifies(body: &[Instruction]) -> bool {
-        let receiver = |instruction: &Instruction| {
-            instruction.mnemonic() == Mnemonic::Mov
-                && instruction.op0_register() == Register::RCX
-                && instruction.op1_kind() == OpKind::Register
-        };
-        let direct_call = |instruction: &Instruction| near_call_target(instruction).is_some();
-        body.windows(5).any(|window| {
-            receiver(&window[0])
-                && direct_call(&window[1])
-                && receiver(&window[2])
-                && window[2].op1_register() == window[0].op1_register()
-                && direct_call(&window[3])
-                && window[1].near_branch_target() != window[3].near_branch_target()
-                && window[4].mnemonic() == Mnemonic::Mov
-                && window[4].op0_register() == Register::AL
-                && has_immediate(&window[4], 1)
-        })
-    }
-
     /// `this` moved back from the `IClientUser` subobject to `CUser`, by
     /// `add rcx, -offset` or `lea rcx, [reg - offset]`.
     fn adjusts_this(&self, function: u32, subobject: u32) -> bool {
@@ -869,29 +847,6 @@ impl Analysis<'_> {
             })
             .map(|(_, instruction)| instruction.near_branch_target())
             .collect())
-    }
-
-    /// `mov rax, [rcx + member]; mov [rdx], rax; mov rax, rdx; ret`.
-    fn is_member_copy(&self, function: u32) -> bool {
-        let body = self.text.decode(function, 0x20);
-        match body.get(..4) {
-            Some([load, store, result, ret]) => {
-                load.mnemonic() == Mnemonic::Mov
-                    && load.op0_register() == Register::RAX
-                    && load.op1_kind() == OpKind::Memory
-                    && load.memory_base() == Register::RCX
-                    && store.mnemonic() == Mnemonic::Mov
-                    && store.op0_kind() == OpKind::Memory
-                    && store.memory_base() == Register::RDX
-                    && store.memory_displacement64() == 0
-                    && store.op1_register() == Register::RAX
-                    && result.mnemonic() == Mnemonic::Mov
-                    && result.op0_register() == Register::RAX
-                    && result.op1_register() == Register::RDX
-                    && ret.mnemonic() == Mnemonic::Ret
-            }
-            _ => false,
-        }
     }
 
     /// `mov rcx, [rip + engine]; call helper; and eax, 0xFFFFFF`: the IPC
@@ -1046,118 +1001,18 @@ impl Analysis<'_> {
 }
 
 impl Analysis<'_> {
-    /// `CSteamApp`'s first virtual returns the AppID, and it has getters for
-    /// the ownership flags and the purchase time at the offsets the hooks use.
-    fn steam_app_layout(&self) -> Result<(), String> {
-        let vtable = self
-            .vtables()
-            .iter()
-            .find(|vtable| vtable.type_name == STEAM_APP_TYPE && vtable.subobject_offset == 0)
-            .ok_or("CSteamApp vtable not found")?;
-        let getter_of = |function: u32| -> Option<u64> {
-            match self.text.decode(function, 0x10)[..] {
-                [load, ret, ..]
-                    if load.mnemonic() == Mnemonic::Mov
-                        && load.op0_register() == Register::EAX
-                        && load.op1_kind() == OpKind::Memory
-                        && load.memory_base() == Register::RCX
-                        && load.memory_index() == Register::None
-                        && ret.mnemonic() == Mnemonic::Ret =>
-                {
-                    Some(load.memory_displacement64())
-                }
-                _ => None,
-            }
+    /// `Reserve`, the one call of `RepeatedField<uint32>::Add`; its check
+    /// requires that call to pass the field and its capacity plus one.
+    fn repeated_field_reserve(&self, add: u32) -> Option<RepeatedFieldU32> {
+        let offset = self.text.offset(add)?;
+        let body = Body::new::<Win64>(self.text.bytes, offset, REPEATED_FIELD_ADD_WINDOW)?;
+        let mut calls = body.facts.iter().filter(|fact| fact.is_call());
+        let (Some(call), None) = (calls.next(), calls.next()) else {
+            return None;
         };
-        if vtable.slots.first().and_then(|&slot| getter_of(slot)) != Some(STEAM_APP_APP_ID) {
-            return Err("CSteamApp does not keep the AppID where VF reads it".to_owned());
-        }
-        let getters: Vec<u64> = vtable
-            .slots
-            .iter()
-            .filter_map(|&slot| getter_of(slot))
-            .collect();
-        for (field, name) in [
-            (STEAM_APP_OWNERSHIP_FLAGS, "ownership flags"),
-            (STEAM_APP_PURCHASED_TIME, "purchase time"),
-        ] {
-            if !getters.contains(&field) {
-                return Err(format!("CSteamApp has no {name} getter at {field:#x}"));
-            }
-        }
-        Ok(())
-    }
-
-    fn repeated_field_add_shape(&self, function: u32) -> Option<RepeatedFieldU32> {
-        let body = self.body(function, REPEATED_FIELD_ADD_WINDOW);
-        let returns = body
-            .iter()
-            .any(|instruction| instruction.mnemonic() == Mnemonic::Ret);
-        if !returns {
-            return None;
-        }
-        let reads_value = body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Mov
-                && instruction.op1_kind() == OpKind::Memory
-                && instruction.memory_base() == Register::RDX
-                && instruction.memory_displacement64() == 0
-                && instruction.op0_register().size() == 4
-        });
-        let reads_capacity = body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Mov
-                && instruction.op1_kind() == OpKind::Memory
-                && instruction.memory_base() == Register::RCX
-                && instruction.memory_index() == Register::None
-                && instruction.memory_displacement64() == 4
-        });
-        let scales_by_four = body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Lea
-                && instruction.memory_base() == Register::None
-                && instruction.memory_index_scale() == 4
-        });
-        let stores_dword = body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Mov
-                && instruction.op0_kind() == OpKind::Memory
-                && instruction.memory_index() != Register::None
-                && instruction.op1_kind() == OpKind::Register
-                && instruction.op1_register().size() == 4
-        });
-        let stores_size = body.iter().any(|instruction| {
-            instruction.mnemonic() == Mnemonic::Mov
-                && instruction.op0_kind() == OpKind::Memory
-                && instruction.memory_index() == Register::None
-                && instruction.memory_displacement64() == 0
-                && instruction.op1_kind() == OpKind::Register
-                && instruction.op1_register().size() == 4
-        });
-        if !(reads_value && reads_capacity && scales_by_four && stores_dword && stores_size) {
-            return None;
-        }
-        // `Reserve` receives the capacity plus one.
-        let mut grows_by_one = false;
-        let mut reserve = None;
-        for instruction in &body {
-            if instruction.mnemonic() == Mnemonic::Lea
-                && instruction.op0_register() == Register::EDX
-                && instruction.memory_index() == Register::None
-                && instruction.memory_displacement64() == 1
-            {
-                grows_by_one = true;
-            } else if instruction.flow_control() == FlowControl::Call {
-                if !grows_by_one || instruction.op0_kind() != OpKind::NearBranch64 {
-                    return None;
-                }
-                if reserve
-                    .replace(instruction.near_branch_target() as u32)
-                    .is_some()
-                {
-                    return None;
-                }
-            }
-        }
         Some(RepeatedFieldU32 {
-            add: function,
-            reserve: reserve?,
+            add,
+            reserve: self.text.rva(call.target()?),
         })
     }
 }
@@ -1332,30 +1187,29 @@ impl Analysis<'_> {
             else {
                 continue;
             };
-            let trace =
-                arg_flow::trace_with(Abi::Win64, self.text.bytes, start, at - start + 0x100);
-            let Some(call) = trace.calls.iter().find(|call| call.ip == at) else {
+            let Some(body) = Body::new::<Win64>(self.text.bytes, start, at - start + 0x100) else {
                 continue;
             };
-            let Some(Value::Returned(allocated_at)) = call.args[0] else {
+            let calls = || body.facts.iter().filter(|fact| fact.is_call());
+            let Some(Origin::Returned(allocated_at)) = calls()
+                .find(|call| call.offset == at)
+                .and_then(|call| call.argument(0))
+            else {
                 continue;
             };
-            if let Some(alloc) = trace
-                .calls
-                .iter()
-                .find(|call| call.ip == allocated_at)
-                .and_then(|call| call.target)
+            if let Some(alloc) = calls()
+                .find(|call| call.offset == allocated_at)
+                .and_then(Fact::target)
             {
                 allocs.push(alloc);
             }
             releases.extend(
-                trace
-                    .calls
-                    .iter()
+                calls()
                     .filter(|later| {
-                        later.ip > at && later.args[0] == Some(Value::Returned(allocated_at))
+                        later.offset > at
+                            && later.argument(0) == Some(Origin::Returned(allocated_at))
                     })
-                    .filter_map(|later| later.target),
+                    .filter_map(Fact::target),
             );
         }
         allocs.sort_unstable();
@@ -1364,15 +1218,9 @@ impl Analysis<'_> {
         releases.dedup();
         let pairs = allocs.iter().flat_map(|&alloc| {
             releases.iter().filter_map(move |&release| {
-                cnet_packet::decode_api_with(
-                    Abi::Win64,
-                    self.text.bytes,
-                    alloc,
-                    init_offset,
-                    release,
-                )
-                .ok()
-                .map(|api| (alloc, release, api))
+                cnet_packet::decode_api::<Win64>(self.text.bytes, alloc, init_offset, release)
+                    .ok()
+                    .map(|api| (alloc, release, api))
             })
         });
         let (alloc, release, packet) =
@@ -1757,52 +1605,59 @@ impl Analysis<'_> {
             .text
             .offset(function)
             .ok_or("handle is outside .text")?;
-        let trace = arg_flow::trace_through_jumps(Abi::Win64, self.text.bytes, offset, 0x600);
-        let request = trace
-            .stores
-            .iter()
-            .find(|store| {
-                store.object == Value::Arg(0)
-                    && store.value == Some(Value::Arg(1))
-                    && store.width == 8
-            })
-            .and_then(|store| usize::try_from(store.offset).ok())
+        let body =
+            Body::new::<Win64>(self.text.bytes, offset, 0x600).ok_or("handle is outside .text")?;
+        let stores = || body.facts.iter().flat_map(|fact| fact.stores());
+        let calls = || body.facts.iter().filter(|fact| fact.is_call());
+        let request = stores()
+            .filter(|store| store.size == 8 && store.value.is(Origin::Argument(1)))
+            .find_map(|store| store.argument_field(0))
+            .and_then(|offset| usize::try_from(offset).ok())
             .ok_or("the handle does not keep its request")?;
-        let allocation = |at: usize| {
-            trace
-                .calls
-                .iter()
-                .any(|call| call.ip == at && matches!(call.args[0], Some(Value::Imm(_))))
+        // The new response may be null-checked into the register kept for
+        // the store, so the store is matched by that register too.
+        let holder = |register: Option<u8>, at: usize, before: usize| {
+            register.is_some()
+                && body.facts.iter().any(|fact| {
+                    fact.offset < before
+                        && fact.arith.is_some_and(|arith| {
+                            arith.op == Op::Move
+                                && arith.destination == register
+                                && arith.source.is(Origin::Returned(at))
+                        })
+                })
         };
-        let (response, allocated_at) = trace
-            .stores
+        let (response, allocated_at) = body
+            .facts
             .iter()
-            .find_map(|store| match store.value {
-                Some(Value::Returned(at))
-                    if store.object == Value::Arg(0) && store.width == 8 && allocation(at) =>
-                {
-                    Some((usize::try_from(store.offset).ok()?, at))
-                }
-                _ => None,
+            .flat_map(|fact| fact.stores().map(move |store| (fact.offset, store)))
+            .filter(|(_, store)| store.size == 8)
+            .find_map(|(before, store)| {
+                let field = usize::try_from(store.argument_field(0)?).ok()?;
+                calls()
+                    .filter(|call| call.constant_argument(0).is_some())
+                    .map(|call| call.offset)
+                    .find(|&at| {
+                        store.value.is(Origin::Returned(at))
+                            || holder(store.value.register, at, before)
+                    })
+                    .map(|at| (field, at))
             })
             .ok_or("the handle does not keep a new response")?;
-        let response_constructor = trace
-            .calls
-            .iter()
-            .find(|call| {
-                call.args[0] == Some(Value::Returned(allocated_at)) && call.target.is_some()
-            })
-            .and_then(|call| call.target)
+        let response_constructor = calls()
+            .filter(|call| call.argument(0) == Some(Origin::Returned(allocated_at)))
+            .find_map(Fact::target)
             .ok_or("the new response is not constructed")?;
-        let response_trace =
-            arg_flow::trace_with(Abi::Win64, self.text.bytes, response_constructor, 0x100);
-        let statuses = response_trace.stores.iter().filter(|store| {
-            store.object == Value::Arg(0)
-                && store.width == 4
-                && store.value == Some(Value::Imm(HTTP_STATUS_UNSET as i64))
-        });
+        let constructor = Body::new::<Win64>(self.text.bytes, response_constructor, 0x100)
+            .ok_or("the response constructor is outside .text")?;
+        let statuses = constructor
+            .facts
+            .iter()
+            .flat_map(|fact| fact.stores())
+            .filter(|store| store.size == 4 && store.value.is(Origin::Constant(HTTP_STATUS_UNSET)))
+            .filter_map(|store| store.argument_field(0));
         let status = single(statuses, "response status stores of 500")?;
-        let status = usize::try_from(status.offset).map_err(|_| "status offset")?;
+        let status = usize::try_from(status).map_err(|_| "status offset")?;
         Ok((request, response, status))
     }
 }
@@ -1906,8 +1761,10 @@ mod tests {
             .entries()
             .iter()
             .filter(|entry| !matches!(entry.locate, Locate::Decoder { .. }))
+            .filter(|entry| {
+                !crate::checks::has_check(&entry.module, Architecture::Win64, &entry.name)
+            })
             .map(|entry| entry.name.as_str())
-            .filter(|name| Analysis::shape(name).is_none())
             .collect();
         assert!(unchecked.is_empty(), "no check for {unchecked:?}");
     }

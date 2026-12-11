@@ -32,7 +32,7 @@ locate = { impl = { class = "CUser", interface = "IClientUser", method = "GetSub
 
 # The tree lookup GetSubscribedApps resolves every license through.
 [steamclient."CPackageInfo::GetPackageInfo"]
-locate = { callee_of = "CUser::GetSubscribedApps", predicate = "package_lookup" }
+locate = { callee_of = "CUser::GetSubscribedApps", predicate = "validated" }
 
 [steamclient."BuildDepotDependency"]
 locate = { scope = "CUserAppManager::BuildDepotDependency", calls = "CUser::CheckAppOwnership" }
@@ -42,11 +42,11 @@ locate = { scope = "CUserAppManager::BuildDepotDependency", calls = "CUser::Chec
 locate = { scope = "CUser::BUpdateLicenses", via = "callee_given_this", reads_args = [0, 1, 2] }
 
 [steamclient."CUser::RemoveSiteLicenses"]
-locate = { calls = "CUser::MarkLicenseAsChanged", predicate = "site_license_rebuild" }
+locate = { calls = "CUser::MarkLicenseAsChanged", predicate = "validated" }
 
 # The lock owner lookup GetAppStateInfo reaches.
 [steamclient."CFamilySharing::GetLockingAccount"]
-locate = { callee_of = { impl = { class = "CUserAppManager", interface = "IClientAppManager", method = "GetAppStateInfo" } }, depth = 2, predicate = "locking_account_lookup" }
+locate = { callee_of = { impl = { class = "CUserAppManager", interface = "IClientAppManager", method = "GetAppStateInfo" } }, depth = 2, predicate = "validated" }
 
 # CUser's IClientUser ticket methods; each receives the interface subobject.
 [steamclient."IClientUser::GetAppOwnershipTicketExtendedData"]
@@ -66,7 +66,7 @@ locate = { impl = { class = "CUser", interface = "IClientUser", method = "Requir
 locate = { impl = { class = "CUser", interface = "IClientUser", method = "IsUserSubscribedAppInTicket", adjusts_this = true }, via = "ticket_check_forward" }
 
 [steamclient."CUser::GetSteamID"]
-locate = { impl = { class = "CUser", interface = "IClientUser", method = "GetSteamID" }, predicate = "member_copy" }
+locate = { impl = { class = "CUser", interface = "IClientUser", method = "GetSteamID" }, predicate = "validated" }
 
 # Network
 
@@ -80,7 +80,7 @@ locate = { scope = "CWebSocketConnection::BBuildAndAsyncSendFrame" }
 
 # Init asserts its data pointer and stores its arguments as packet fields.
 [steamclient."CNetPacket::Init"]
-locate = { string_ref = "pubData", predicate = "packet_init_fields" }
+locate = { string_ref = "pubData", predicate = "validated" }
 
 [steamclient."NativeDelivery"]
 locate = { decoder = "native_delivery", inputs = ["CNetPacket::Init"] }
@@ -169,11 +169,11 @@ locate = { decoder = "app_info", inputs = ["CAppInfoCache::GetOrAddAppData", "CP
 # The loader fills its output buffer through the reserve, config-store read
 # and put-position sequence.
 [steamclient."LoadDepotDecryptionKey"]
-locate = { string_ref = 'Software\Valve\Steam\Depots\%u\DecryptionKey', predicate = "depot_key_calls" }
+locate = { string_ref = 'Software\Valve\Steam\Depots\%u\DecryptionKey', predicate = "validated" }
 
 # The 4-byte element instance of CUtlVector::GrowVector.
 [steamclient."CUtlVector<uint32>::GrowVector"]
-locate = { string_ref = "num > 0", predicate = "grow_vector_u32" }
+locate = { string_ref = "num > 0", predicate = "validated" }
 
 # CUserRemoteStorage::FileWrite, which Linux names CConfigStore::WriteVdfFile.
 [steamclient."CConfigStore::WriteVdfFile"]
@@ -209,7 +209,7 @@ locate = { scope = "CSteamUIAppController::FillInAppOverview", callee_of = "CSte
 locate = { scope = "CSteamApp::IsVisibleInGamesList", callee_of = "CSteamUIAppController::FillInAppOverview" }
 
 [steamui."google::protobuf::RepeatedField<uint32>::Add"]
-locate = { all_functions = true, predicate = "repeated_field_add" }
+locate = { all_functions = true, predicate = "validated" }
 
 [steamui."CHTMLWindow"]
 locate = { decoder = "html_window" }

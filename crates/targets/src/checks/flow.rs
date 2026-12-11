@@ -5,17 +5,169 @@
 //! instantiated for every [`Isa`]; the platform only chooses the
 //! `RegisterInternalCallback` shape it hooks.
 
-use super::ipc::Ipc;
-use super::{BodyCheck, Evidence};
+use super::ipc;
+use super::{BodyCheck, Context, Evidence};
+use crate::check_params::ParamSpec;
+use crate::check_params::ParamSpec as P;
 use crate::flow::{Access, Against, Body, Fact, Float, Isa, Op, Origin};
-use crate::unix::vtable_scan::ConfigStoreUint64Method;
 
 /// Operating system a 64-bit client is built for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Platform {
     Macos,
     Linux,
+    Windows,
 }
+
+/// The parameters each check reads from its target's entry.
+const GET_STEAM_ID: &[ParamSpec] = &[P::window("window")];
+const TICKET_EXT_DATA: &[ParamSpec] = &[P::window("window")];
+const UPDATE_TICKET: &[ParamSpec] = &[P::window("window")];
+const GET_ENCRYPTED_TICKET: &[ParamSpec] = &[P::window("window")];
+const TICKET_CHECK: &[ParamSpec] = &[P::window("window")];
+const CHECK_APP_OWNERSHIP: &[ParamSpec] = &[
+    P::window("window"),
+    P::fields("license_fields", 3),
+    P::fields("result_fields", 3),
+    P::integer("owned_apps"),
+];
+const GET_SUBSCRIBED_APPS: &[ParamSpec] = &[
+    P::window("window"),
+    P::integer("package_state"),
+    P::integer("license_entry"),
+    P::range("package_lookup"),
+];
+const CCM_RECV_PKT: &[ParamSpec] = &[P::window("window"), P::integer("downstream_slot")];
+const GET_SHADER_CACHE_DEPOT: &[ParamSpec] = &[
+    P::window("window"),
+    P::integer("app_id"),
+    P::integer("ready"),
+    P::integer("game_type_key"),
+    P::integer("shader_depot_key"),
+];
+const BUILD_DEPOT_DEPENDENCY: &[ParamSpec] = &[
+    P::window("window"),
+    P::integer("app_manager"),
+    P::range("app_state"),
+];
+const WRITE_VDF_FILE: &[ParamSpec] = &[P::window("window"), P::integer("size_cap")];
+const SPAWN_PROCESS: &[ParamSpec] = &[
+    P::window("window"),
+    P::window("builder_window"),
+    P::values("context_sizes"),
+];
+const BUILD_SPAWN_ENV_BLOCK: &[ParamSpec] = &[P::window("window"), P::values("launch_id_buffers")];
+const CUTL_MEMORY_GROW: &[ParamSpec] = &[P::window("window"), P::values("reallocate_slots")];
+const GET_PACKAGE_INFO: &[ParamSpec] = &[
+    P::window("window"),
+    P::integer("root"),
+    P::integer("nodes"),
+    P::integer("node_size"),
+    P::integer("node_key"),
+    P::integer("node_value"),
+    P::integer("token"),
+    P::integer("info_size"),
+];
+const REMOVE_SITE_LICENSES: &[ParamSpec] = &[P::window("window"), P::integer("license_entry")];
+const LOAD_DEPOT_KEY: &[ParamSpec] = &[P::window("window"), P::integer("key_size")];
+const SET_ENV_STRING: &[ParamSpec] = &[
+    P::window("window"),
+    P::integer("name_set"),
+    P::integer("hash_flags"),
+];
+const SET_API_CALL_RESULT: &[ParamSpec] = &[
+    P::window("window"),
+    P::integer("callback"),
+    P::integer("record"),
+];
+const REGISTER_INTERNAL_CALLBACK_METHOD: &[ParamSpec] = &[
+    P::window("window"),
+    P::integer("manager"),
+    P::integer("callback_id"),
+];
+const REGISTER_INTERNAL_CALLBACK_WRAPPER: &[ParamSpec] = &[
+    P::window("window"),
+    P::integer("manager"),
+    P::integer("callback_id"),
+];
+const USER_INTERFACE_INIT: &[ParamSpec] = &[
+    P::window("window"),
+    P::fields("handles", 2),
+    P::integer("interfaces"),
+];
+const USER_INTERFACE_DESTRUCTOR: &[ParamSpec] = &[P::window("window"), P::integer("interfaces")];
+const MARK_LICENSE_CHANGED: &[ParamSpec] = &[
+    P::window("window"),
+    P::range("changed_set"),
+    P::integer("apps"),
+    P::integer("node_size"),
+    P::integer("node_value"),
+];
+const WEBSOCKET_SEND_FRAME: &[ParamSpec] = &[P::window("window"), P::fields("header", 2)];
+const WEBSOCKET_DELAYED_CLOSE: &[ParamSpec] = &[P::window("window"), P::range("item_size")];
+const ADD_WORK_ITEM: &[ParamSpec] = &[P::window("window")];
+const GET_LOCKING_ACCOUNT: &[ParamSpec] = &[
+    P::window("window"),
+    P::range("account"),
+    P::integer("root_min"),
+    P::integer("node_size"),
+    P::integer("node_key"),
+    P::integer("lender"),
+];
+const HTTP_REQUEST_JOB_START: &[ParamSpec] = &[
+    P::window("window"),
+    P::integer("counter"),
+    P::range("start_state"),
+    P::integer("request_flags"),
+];
+const CNET_PACKET_ALLOC: &[ParamSpec] = &[
+    P::window("window"),
+    P::integer("allocate_slot"),
+    P::range("packet_size"),
+];
+const CNET_PACKET_INIT: &[ParamSpec] = &[P::window("window"), P::range("fields")];
+const CNET_PACKET_RELEASE: &[ParamSpec] = &[P::window("window")];
+const STEAMUI_RUN_FRAME: &[ParamSpec] = &[P::window("window")];
+const FILL_IN_APP_OVERVIEW: &[ParamSpec] = &[
+    P::window("window"),
+    P::integer("has_bits"),
+    P::integer("getters"),
+];
+const IS_VISIBLE_IN_GAMES_LIST: &[ParamSpec] = &[
+    P::window("window"),
+    P::integer("app_type"),
+    P::integer("predicates"),
+];
+const BUILD_COMPLETE_APP_OVERVIEW_CHANGE: &[ParamSpec] = &[
+    P::window("window"),
+    P::integer("overviews"),
+    P::integer("full_update"),
+    P::integer("has_bits"),
+];
+const GET_APP_BY_ID: &[ParamSpec] = &[P::window("window")];
+const MARK_APP_CHANGE: &[ParamSpec] = &[P::window("window")];
+const REPEATED_FIELD_ADD: &[ParamSpec] = &[P::window("window")];
+const REPEATED_FIELD_RESERVE: &[ParamSpec] = &[P::window("window")];
+
+const MSVC_BUILD_DEPOT_DEPENDENCY: &[ParamSpec] =
+    &[P::window("window"), P::fields("entry_fields", 2)];
+const IPC_DISPATCH: &[ParamSpec] = &[P::window("window")];
+const GET_OR_ADD_APP_DATA: &[ParamSpec] = &[P::window("window")];
+const MARK_UNKNOWN_ENTRIES: &[ParamSpec] = &[P::window("window"), P::integer("unknown_flag")];
+const MSVC_GET_SUBSCRIBED_APPS: &[ParamSpec] = &[
+    P::window("window"),
+    P::integer("package_state"),
+    P::integer("license_type"),
+];
+const MSVC_TICKET_CHECK: &[ParamSpec] = &[P::window("window"), P::integer("record_size")];
+const MSVC_MARK_LICENSE_CHANGED: &[ParamSpec] = &[P::window("window"), P::integer("app_count")];
+const USER_RUN_FRAME: &[ParamSpec] = &[P::window("window"), P::integer("logon_state")];
+const MSVC_SPAWN_PROCESS: &[ParamSpec] = &[P::window("window")];
+const GROW_VECTOR_U32: &[ParamSpec] = &[P::window("window"), P::integer("size")];
+const MSVC_UPDATE_TICKET: &[ParamSpec] = &[P::window("window"), P::integer("ticket_size")];
+const MSVC_TICKET_EXT_DATA: &[ParamSpec] = &[P::window("window"), P::integer("ticket_size")];
+const MSVC_REQUIRES_LEGACY_CDKEY: &[ParamSpec] = &[P::window("window")];
+const MSVC_GET_APP_BY_ID: &[ParamSpec] = &[P::window("window"), P::integer("entry_flags")];
 
 /// The check tables of one architecture.
 struct Tables<I>(std::marker::PhantomData<I>);
@@ -25,218 +177,244 @@ macro_rules! steamclient_checks {
         &[
             BodyCheck::new(
                 "IClientUserMap::GetSteamID",
-                <$isa as Ipc>::proxy_wrapper,
+                |code, offset, _| ipc::proxy_wrapper::<$isa>(code, offset),
                 "this + method hash + serializing call",
             ),
             BodyCheck::new(
                 "IClientConfigStoreMap::GetUint64",
-                |code, offset| {
-                    <$isa as Ipc>::config_store(code, offset, ConfigStoreUint64Method::Get)
-                },
+                |code, offset, _| ipc::config_store::<$isa>(code, offset),
                 "store/key/value arguments + uint64 serialization",
             ),
             BodyCheck::new(
                 "IClientConfigStoreMap::SetUint64",
-                |code, offset| {
-                    <$isa as Ipc>::config_store(code, offset, ConfigStoreUint64Method::Set)
-                },
+                |code, offset, _| ipc::config_store::<$isa>(code, offset),
                 "store/key/value arguments + uint64 serialization",
             ),
             BodyCheck::new(
                 "IClientRemoteStorageMap::IsCloudEnabledForApp",
-                <$isa as Ipc>::proxy_wrapper,
+                |code, offset, _| ipc::proxy_wrapper::<$isa>(code, offset),
                 "this + method hash + serializing call",
             ),
             BodyCheck::new(
                 "IClientRemoteStorageMap::SetCloudEnabledForApp",
-                <$isa as Ipc>::proxy_wrapper,
+                |code, offset, _| ipc::proxy_wrapper::<$isa>(code, offset),
                 "this + method hash + serializing call",
             ),
             BodyCheck::new(
                 "IClientRemoteStorageMap::IsCloudEnabledForAccount",
-                <$isa as Ipc>::proxy_wrapper,
+                |code, offset, _| ipc::proxy_wrapper::<$isa>(code, offset),
                 "this + method hash + serializing call",
             ),
             BodyCheck::new(
                 "IClientAppManager::IsAppDlcInstalled",
-                <$isa as Ipc>::dlc_installed,
+                |code, offset, _| ipc::dlc_installed::<$isa>(code, offset),
                 "reads the app and DLC ids",
             ),
             BodyCheck::new(
                 "IClientAppManager::BIsDlcEnabled",
-                <$isa as Ipc>::dlc_enabled,
+                |code, offset, _| ipc::dlc_enabled::<$isa>(code, offset),
                 "clears the out flag + compares the app and DLC ids",
             ),
             BodyCheck::new(
                 "CSteamEngine::GetAppID",
-                <$isa as Ipc>::member_lookup,
+                |code, offset, _| ipc::member_lookup::<$isa>(code, offset),
                 "leaf pipe lookup through this, -1 for a free slot",
             ),
             BodyCheck::new(
                 "IClientUser::RequiresLegacyCDKey",
-                <$isa as Ipc>::requires_legacy_cdkey,
+                |code, offset, _| ipc::requires_legacy_cdkey::<$isa>(code, offset),
                 "clears the has-key flag",
             ),
             BodyCheck::new(
                 "CUser::GetSteamID",
                 get_steam_id_evidence::<$isa>,
                 "member copy + return",
-            ),
+            )
+            .with(GET_STEAM_ID),
             BodyCheck::new(
                 "IClientUser::GetAppOwnershipTicketExtendedData",
                 ticket_ext_data_evidence::<$isa>,
                 "keeps the buffer and out-parameters",
-            ),
+            )
+            .with(TICKET_EXT_DATA),
             BodyCheck::new(
                 "IClientUser::BUpdateAppOwnershipTicket",
                 update_ticket_evidence::<$isa>,
                 "keeps the app + tests the stale flag",
-            ),
+            )
+            .with(UPDATE_TICKET),
             BodyCheck::new(
                 "IClientUser::GetEncryptedAppTicket",
                 get_encrypted_ticket_evidence::<$isa>,
                 "null check + keeps the arguments",
-            ),
+            )
+            .with(GET_ENCRYPTED_TICKET),
             BodyCheck::new(
                 "CUser::IsUserSubscribedAppInTicket",
                 ticket_check_evidence::<$isa>,
                 "status filter + license results",
-            ),
+            )
+            .with(TICKET_CHECK),
             BodyCheck::new(
                 "CUser::CheckAppOwnership",
                 check_app_ownership_evidence::<$isa>,
                 "ownership result + license state",
-            ),
+            )
+            .with(CHECK_APP_OWNERSHIP),
             BodyCheck::new(
                 "CUser::GetSubscribedApps",
                 get_subscribed_apps_evidence::<$isa>,
                 "args=appid-list flags",
-            ),
+            )
+            .with(GET_SUBSCRIBED_APPS),
             BodyCheck::new(
                 "CCMConnection::RecvPkt",
                 ccm_recv_pkt_evidence::<$isa>,
                 "packet wrapper + downstream dispatch",
-            ),
+            )
+            .with(CCM_RECV_PKT),
             BodyCheck::new(
                 "CShaderCacheManager::GetShaderCacheDepot",
                 get_shader_cache_depot_evidence::<$isa>,
                 "local app-info shader depot accessor",
             )
+            .with(GET_SHADER_CACHE_DEPOT)
             .labelled("CShaderCacheManager::GetShaderCacheDepot accessor"),
             BodyCheck::new(
                 "BuildDepotDependency",
                 build_depot_dependency_evidence::<$isa>,
                 "args=depot dependency",
-            ),
+            )
+            .with(BUILD_DEPOT_DEPENDENCY),
             BodyCheck::new(
                 "CConfigStore::WriteVdfFile",
                 write_vdf_file_evidence::<$isa>,
                 "vdf write path",
-            ),
+            )
+            .with(WRITE_VDF_FILE),
             BodyCheck::new(
                 "CUser::SpawnProcess",
                 spawn_process_evidence::<$isa>,
                 "spawn process args",
-            ),
+            )
+            .with(SPAWN_PROCESS),
             BodyCheck::new(
                 "CUser::BuildSpawnEnvBlock",
                 build_spawn_env_block_evidence::<$isa>,
                 "spawn env builder",
-            ),
+            )
+            .with(BUILD_SPAWN_ENV_BLOCK),
             BodyCheck::new(
                 "CUtlMemory::Grow",
                 cutl_memory_grow_evidence::<$isa>,
                 "cutlmemory",
-            ),
+            )
+            .with(CUTL_MEMORY_GROW),
             BodyCheck::new(
                 "CPackageInfo::GetPackageInfo",
                 get_package_info_evidence::<$isa>,
                 "package map",
             )
+            .with(GET_PACKAGE_INFO)
             .labelled("CPackageInfo::GetPackageInfo package map"),
             BodyCheck::new(
                 "CUser::RemoveSiteLicenses",
                 remove_site_licenses_evidence::<$isa>,
                 "site-license",
-            ),
+            )
+            .with(REMOVE_SITE_LICENSES),
             BodyCheck::new(
                 "LoadDepotDecryptionKey",
                 load_depot_key_evidence::<$isa>,
                 "args=depot key buffer",
-            ),
+            )
+            .with(LOAD_DEPOT_KEY),
             BodyCheck::derived(
                 "SetEnvString",
                 set_env_string_evidence::<$isa>,
                 set_env_string_detail::<$isa>,
-            ),
+            )
+            .with(SET_ENV_STRING),
             BodyCheck::new(
                 "CSteamEngine::SetAPICallResult",
                 set_api_call_result_evidence::<$isa>,
                 "SysV",
-            ),
+            )
+            .with(SET_API_CALL_RESULT),
             $register_internal_callback,
             BodyCheck::new(
                 "CUserInterface::Init",
                 user_interface_init_evidence::<$isa>,
                 "owner setup",
             )
+            .with(USER_INTERFACE_INIT)
             .labelled("CUserInterface::Init owner setup"),
             BodyCheck::new(
                 "CUserInterface::~CUserInterface",
                 user_interface_destructor_evidence::<$isa>,
                 "owner cleanup",
             )
+            .with(USER_INTERFACE_DESTRUCTOR)
             .labelled("CUserInterface destructor owner cleanup"),
             BodyCheck::new(
                 "CUser::MarkLicenseAsChanged",
                 mark_license_changed_evidence::<$isa>,
                 "license",
-            ),
+            )
+            .with(MARK_LICENSE_CHANGED),
             BodyCheck::new(
                 "CWebSocketConnection::BBuildAndAsyncSendFrame",
                 websocket_send_frame_evidence::<$isa>,
                 "websocket",
-            ),
+            )
+            .with(WEBSOCKET_SEND_FRAME),
             BodyCheck::new(
                 "CWebSocketConnection::PostDelayedCloseWorkItem",
                 websocket_delayed_close_evidence::<$isa>,
                 "CNet",
-            ),
+            )
+            .with(WEBSOCKET_DELAYED_CLOSE),
             BodyCheck::new(
                 "CWorkThreadPool::AddWorkItem",
                 add_work_item_evidence::<$isa>,
                 "pool",
-            ),
+            )
+            .with(ADD_WORK_ITEM),
             BodyCheck::new(
                 "CFamilySharing::GetLockingAccount",
                 get_locking_account_evidence::<$isa>,
                 "family library lock lookup",
-            ),
+            )
+            .with(GET_LOCKING_ACCOUNT),
             BodyCheck::new(
                 "CHTTPRequestJob::Start",
                 http_request_job_start_evidence::<$isa>,
                 "start",
-            ),
+            )
+            .with(HTTP_REQUEST_JOB_START),
             BodyCheck::new(
                 "CNetPacket::Alloc",
                 cnet_packet_alloc_evidence::<$isa>,
                 "allocator",
-            ),
+            )
+            .with(CNET_PACKET_ALLOC),
             BodyCheck::new(
                 "CNetPacket::Init",
                 cnet_packet_init_evidence::<$isa>,
                 "argument stores into packet fields",
-            ),
+            )
+            .with(CNET_PACKET_INIT),
             BodyCheck::new(
                 "CNetPacket::Release",
                 cnet_packet_release_evidence::<$isa>,
                 "refcount decrement",
-            ),
+            )
+            .with(CNET_PACKET_RELEASE),
         ]
     };
 }
 
-impl<I: Isa + Ipc> Tables<I> {
+impl<I: Isa> Tables<I> {
     /// macOS hooks the engine method `(engine, handler)`: its callers inline
     /// the global wrapper.
     const MACOS_STEAMCLIENT: &'static [BodyCheck] = steamclient_checks!(
@@ -246,6 +424,7 @@ impl<I: Isa + Ipc> Tables<I> {
             register_internal_callback_method_evidence::<I>,
             "two-argument",
         )
+        .with(REGISTER_INTERNAL_CALLBACK_METHOD)
         .labelled("CSteamEngine::RegisterInternalCallback method")
     );
 
@@ -258,58 +437,347 @@ impl<I: Isa + Ipc> Tables<I> {
             register_internal_callback_wrapper_evidence::<I>,
             "one-argument",
         )
+        .with(REGISTER_INTERNAL_CALLBACK_WRAPPER)
         .labelled("CSteamEngine::RegisterInternalCallback wrapper")
     );
 
+    /// MSVC builds: the shared checks where the code agrees, and their own
+    /// where it does not.
+    const WINDOWS_STEAMCLIENT: &'static [BodyCheck] = &[
+        BodyCheck::new(
+            "IClientUserMap::GetSteamID",
+            |code, offset, _| ipc::proxy_wrapper::<I>(code, offset),
+            "this + method hash + serializing call",
+        ),
+        BodyCheck::new(
+            "IClientConfigStoreMap::GetUint64",
+            |code, offset, _| ipc::config_store::<I>(code, offset),
+            "store/key/value arguments + uint64 serialization",
+        ),
+        BodyCheck::new(
+            "IClientConfigStoreMap::SetUint64",
+            |code, offset, _| ipc::config_store::<I>(code, offset),
+            "store/key/value arguments + uint64 serialization",
+        ),
+        BodyCheck::new(
+            "IClientRemoteStorageMap::IsCloudEnabledForApp",
+            |code, offset, _| ipc::proxy_wrapper::<I>(code, offset),
+            "this + method hash + serializing call",
+        ),
+        BodyCheck::new(
+            "IClientRemoteStorageMap::SetCloudEnabledForApp",
+            |code, offset, _| ipc::proxy_wrapper::<I>(code, offset),
+            "this + method hash + serializing call",
+        ),
+        BodyCheck::new(
+            "IClientRemoteStorageMap::IsCloudEnabledForAccount",
+            |code, offset, _| ipc::proxy_wrapper::<I>(code, offset),
+            "this + method hash + serializing call",
+        ),
+        BodyCheck::new(
+            "IClientAppManager::IsAppDlcInstalled",
+            |code, offset, _| ipc::dlc_installed::<I>(code, offset),
+            "reads the app and DLC ids",
+        ),
+        BodyCheck::new(
+            "IClientAppManager::BIsDlcEnabled",
+            |code, offset, _| ipc::dlc_enabled::<I>(code, offset),
+            "clears the out flag + compares the app and DLC ids",
+        ),
+        BodyCheck::new(
+            "CSteamEngine::GetAppID",
+            |code, offset, _| ipc::member_lookup::<I>(code, offset),
+            "leaf pipe lookup through this, -1 for a free slot",
+        ),
+        BodyCheck::new(
+            "IClientUser::RequiresLegacyCDKey",
+            super::windows::requires_legacy_cdkey::<I>,
+            "clears the has-key flag + reads the key",
+        )
+        .with(MSVC_REQUIRES_LEGACY_CDKEY),
+        BodyCheck::new(
+            "CUser::GetSteamID",
+            get_steam_id_evidence::<I>,
+            "member copy + return",
+        )
+        .with(GET_STEAM_ID),
+        BodyCheck::new(
+            "IClientUser::GetAppOwnershipTicketExtendedData",
+            super::windows::ticket_ext_data::<I>,
+            "ticket size checked + out-parameters",
+        )
+        .with(MSVC_TICKET_EXT_DATA),
+        BodyCheck::new(
+            "IClientUser::BUpdateAppOwnershipTicket",
+            super::windows::update_ticket::<I>,
+            "tests the stale flag + looks the ticket up",
+        )
+        .with(MSVC_UPDATE_TICKET),
+        BodyCheck::new(
+            "IClientUser::GetEncryptedAppTicket",
+            get_encrypted_ticket_evidence::<I>,
+            "null check + keeps the arguments",
+        )
+        .with(GET_ENCRYPTED_TICKET),
+        BodyCheck::new(
+            "CUser::IsUserSubscribedAppInTicket",
+            super::windows::ticket_check::<I>,
+            "status filter + ticket records",
+        )
+        .with(MSVC_TICKET_CHECK),
+        BodyCheck::new(
+            "CUser::CheckAppOwnership",
+            check_app_ownership_evidence::<I>,
+            "ownership result + license state",
+        )
+        .with(CHECK_APP_OWNERSHIP),
+        BodyCheck::new(
+            "CUser::GetSubscribedApps",
+            super::windows::get_subscribed_apps::<I>,
+            "license filters + package lookup",
+        )
+        .with(MSVC_GET_SUBSCRIBED_APPS),
+        BodyCheck::new(
+            "CCMConnection::RecvPkt",
+            ccm_recv_pkt_evidence::<I>,
+            "packet wrapper + downstream dispatch",
+        )
+        .with(CCM_RECV_PKT),
+        BodyCheck::new(
+            "CShaderCacheManager::GetShaderCacheDepot",
+            get_shader_cache_depot_evidence::<I>,
+            "local app-info shader depot accessor",
+        )
+        .with(GET_SHADER_CACHE_DEPOT)
+        .labelled("CShaderCacheManager::GetShaderCacheDepot accessor"),
+        BodyCheck::new(
+            "BuildDepotDependency",
+            super::windows::build_depot_dependency::<I>,
+            "ownership checks + depot entries",
+        )
+        .with(MSVC_BUILD_DEPOT_DEPENDENCY),
+        BodyCheck::new(
+            "CConfigStore::WriteVdfFile",
+            super::windows::write_vdf_file::<I>,
+            "vdf write size cap",
+        )
+        .with(WRITE_VDF_FILE),
+        BodyCheck::new(
+            "CUser::SpawnProcess",
+            super::windows::spawn_process::<I>,
+            "special-cased apps + launch arguments",
+        )
+        .with(MSVC_SPAWN_PROCESS),
+        BodyCheck::new(
+            "CUtlVector<uint32>::GrowVector",
+            super::windows::grow_vector_u32::<I>,
+            "4-byte elements",
+        )
+        .with(GROW_VECTOR_U32),
+        BodyCheck::new(
+            "CPackageInfo::GetPackageInfo",
+            get_package_info_evidence::<I>,
+            "package map",
+        )
+        .with(GET_PACKAGE_INFO)
+        .labelled("CPackageInfo::GetPackageInfo package map"),
+        BodyCheck::new(
+            "CUser::RemoveSiteLicenses",
+            remove_site_licenses_evidence::<I>,
+            "site-license",
+        )
+        .with(REMOVE_SITE_LICENSES),
+        BodyCheck::new(
+            "LoadDepotDecryptionKey",
+            load_depot_key_evidence::<I>,
+            "args=depot key buffer",
+        )
+        .with(LOAD_DEPOT_KEY),
+        BodyCheck::new(
+            "CSteamEngine::SetAPICallResult",
+            set_api_call_result_evidence::<I>,
+            "posts the completion",
+        )
+        .with(SET_API_CALL_RESULT),
+        BodyCheck::new(
+            "CSteamEngine::RegisterInternalCallback",
+            register_internal_callback_accessor_evidence::<I>,
+            "one-argument",
+        )
+        .with(REGISTER_INTERNAL_CALLBACK_WRAPPER)
+        .labelled("CSteamEngine::RegisterInternalCallback wrapper"),
+        BodyCheck::new(
+            "CUserInterface::Init",
+            user_interface_init_evidence::<I>,
+            "owner setup",
+        )
+        .with(USER_INTERFACE_INIT)
+        .labelled("CUserInterface::Init owner setup"),
+        BodyCheck::new(
+            "CUserInterface::~CUserInterface",
+            user_interface_destructor_evidence::<I>,
+            "owner cleanup",
+        )
+        .with(USER_INTERFACE_DESTRUCTOR)
+        .labelled("CUserInterface destructor owner cleanup"),
+        BodyCheck::new(
+            "CUser::MarkLicenseAsChanged",
+            super::windows::mark_license_changed::<I>,
+            "license",
+        )
+        .with(MSVC_MARK_LICENSE_CHANGED),
+        BodyCheck::new(
+            "CWebSocketConnection::BBuildAndAsyncSendFrame",
+            websocket_send_frame_evidence::<I>,
+            "websocket",
+        )
+        .with(WEBSOCKET_SEND_FRAME),
+        BodyCheck::new(
+            "CFamilySharing::GetLockingAccount",
+            get_locking_account_evidence::<I>,
+            "family library lock lookup",
+        )
+        .with(GET_LOCKING_ACCOUNT),
+        BodyCheck::new(
+            "CHTTPRequestJob::Start",
+            http_request_job_start_evidence::<I>,
+            "start",
+        )
+        .with(HTTP_REQUEST_JOB_START),
+        BodyCheck::new(
+            "CNetPacket::Init",
+            cnet_packet_init_evidence::<I>,
+            "argument stores into packet fields",
+        )
+        .with(CNET_PACKET_INIT),
+        BodyCheck::new(
+            "CUser::RunFrame",
+            super::windows::user_run_frame::<I>,
+            "logged-on EMsg 5517",
+        )
+        .with(USER_RUN_FRAME),
+        BodyCheck::new(
+            "CIPCServer::ProcessMessage",
+            super::windows::ipc_dispatch::<I>,
+            "command switch",
+        )
+        .with(IPC_DISPATCH),
+        BodyCheck::new(
+            "CAppInfoCache::GetOrAddAppData",
+            super::windows::get_or_add_app_data::<I>,
+            "app and create arguments",
+        )
+        .with(GET_OR_ADD_APP_DATA),
+        BodyCheck::new(
+            "CPICSJobRequestProductInfoUpdate::MarkUnknownEntries",
+            super::windows::mark_unknown_entries::<I>,
+            "adds and marks unknown apps",
+        )
+        .with(MARK_UNKNOWN_ENTRIES),
+    ];
+    const WINDOWS_STEAMUI: &'static [BodyCheck] = &[
+        BodyCheck::new(
+            "CSteamUIAppController::RunFrame",
+            super::windows::ui_run_frame::<I>,
+            "app lookup",
+        )
+        .with(STEAMUI_RUN_FRAME),
+        BodyCheck::new(
+            "CSteamUIAppController::FillInAppOverview",
+            fill_in_app_overview_evidence::<I>,
+            "app overview builder",
+        )
+        .with(FILL_IN_APP_OVERVIEW),
+        BodyCheck::new(
+            "CSteamApp::IsVisibleInGamesList",
+            is_visible_in_games_list_evidence::<I>,
+            "visibility",
+        )
+        .with(IS_VISIBLE_IN_GAMES_LIST),
+        BodyCheck::new(
+            "CSteamUIAppController::BuildCompleteAppOverviewChange",
+            build_complete_app_overview_change_evidence::<I>,
+            "CAppOverviewChange layout",
+        )
+        .with(BUILD_COMPLETE_APP_OVERVIEW_CHANGE),
+        BodyCheck::new(
+            "CSteamUIAppController::GetAppByID",
+            super::windows::get_app_by_id::<I>,
+            "app lookup",
+        )
+        .with(MSVC_GET_APP_BY_ID),
+        BodyCheck::new(
+            "CUpdateManager::MarkAppChange",
+            mark_app_change_evidence::<I>,
+            "app change",
+        )
+        .with(MARK_APP_CHANGE),
+        BodyCheck::new(
+            "google::protobuf::RepeatedField<uint32>::Add",
+            super::windows::repeated_field_add::<I>,
+            "repeated field",
+        )
+        .with(REPEATED_FIELD_ADD),
+    ];
     const STEAMUI: &'static [BodyCheck] = &[
         BodyCheck::new(
             "CSteamUIAppController::RunFrame",
             steamui_run_frame_evidence::<I>,
             "ui",
-        ),
+        )
+        .with(STEAMUI_RUN_FRAME),
         BodyCheck::new(
             "CSteamUIAppController::FillInAppOverview",
             fill_in_app_overview_evidence::<I>,
             "app overview builder",
-        ),
+        )
+        .with(FILL_IN_APP_OVERVIEW),
         BodyCheck::new(
             "CSteamApp::IsVisibleInGamesList",
             is_visible_in_games_list_evidence::<I>,
             "visibility",
-        ),
+        )
+        .with(IS_VISIBLE_IN_GAMES_LIST),
         BodyCheck::new(
             "CSteamUIAppController::BuildCompleteAppOverviewChange",
             build_complete_app_overview_change_evidence::<I>,
             "CAppOverviewChange layout",
-        ),
+        )
+        .with(BUILD_COMPLETE_APP_OVERVIEW_CHANGE),
         BodyCheck::new(
             "CSteamUIAppController::GetAppByID",
             get_app_by_id_evidence::<I>,
             "app lookup",
-        ),
+        )
+        .with(GET_APP_BY_ID),
         BodyCheck::new(
             "CUpdateManager::MarkAppChange",
             mark_app_change_evidence::<I>,
             "app change",
-        ),
+        )
+        .with(MARK_APP_CHANGE),
         BodyCheck::new(
             "google::protobuf::RepeatedField<uint32>::Add",
             repeated_field_add_evidence::<I>,
             "repeated field",
-        ),
+        )
+        .with(REPEATED_FIELD_ADD),
         BodyCheck::new(
             "google::protobuf::RepeatedField<uint32>::Reserve",
             repeated_field_reserve_evidence::<I>,
             "repeated field",
-        ),
+        )
+        .with(REPEATED_FIELD_RESERVE),
     ];
 }
 
 /// Checks registered for one library of one platform.
-pub(super) fn table<I: Isa + Ipc>(module: &str, platform: Platform) -> &'static [BodyCheck] {
+pub(super) fn table<I: Isa>(module: &str, platform: Platform) -> &'static [BodyCheck] {
     match (module, platform) {
         ("steamclient", Platform::Macos) => Tables::<I>::MACOS_STEAMCLIENT,
         ("steamclient", Platform::Linux) => Tables::<I>::LINUX_STEAMCLIENT,
+        ("steamclient", Platform::Windows) => Tables::<I>::WINDOWS_STEAMCLIENT,
+        ("steamui", Platform::Windows) => Tables::<I>::WINDOWS_STEAMUI,
         ("steamui", _) => Tables::<I>::STEAMUI,
         _ => &[],
     }
@@ -321,21 +789,29 @@ pub(super) fn table<I: Isa + Ipc>(module: &str, platform: Platform) -> &'static 
 
 /// `CUser::CheckAppOwnership`: fills the ownership result block through one
 /// pointer and walks the owned-app vector.
-fn check_app_ownership_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0xA00)?;
+fn check_app_ownership_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0xA00)?;
+    let license = p
+        .fields("license_fields", [0x28, 0x30, 0x33])
+        .map(|field| field as i64);
+    let result = p.fields("result_fields", [0x24, 0x26, 0x35]);
     Some(Evidence::required([
         ("ownership result frame", body.any(Fact::stores_minus_one32)),
         (
             "license accumulator fields",
-            body.byte_fields_on_one_base(&[(0x28, 1), (0x30, 1), (0x33, 2)], &[]),
+            body.byte_fields_on_one_base(&[(license[0], 1), (license[1], 1), (license[2], 2)], &[]),
         ),
         (
             "ownership result fields",
-            body.byte_fields_on_one_base(&[(0x28, 1)], &[0x24, 0x26, 0x35]),
+            body.byte_fields_on_one_base(&[(license[0], 1)], &result.map(|field| field as i64)),
         ),
         (
             "owned app vector iteration",
-            body.has_load(0x10, 4)
+            body.has_load(p.offset("owned_apps", 0x10), 4)
                 && body.any(|fact| {
                     fact.loads().any(|load| {
                         load.size == 4
@@ -351,10 +827,14 @@ fn check_app_ownership_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Ev
 /// `CUser::GetSubscribedApps(this, apps, max, include_hidden)`: walks the
 /// license entries (0x50 bytes, 0x48 in 32-bit builds) and asks the package
 /// lookup for their state.
-fn get_subscribed_apps_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x300)?;
+fn get_subscribed_apps_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x300)?;
     let package_state = body
-        .positions(|fact| fact.is_load(0x18, 4))
+        .positions(|fact| fact.is_load(p.offset("package_state", 0x18), 4))
         .any(|index| body.compared_with(index, 3));
     Some(Evidence::required([
         ("app list capacity kept", body.keeps(2)),
@@ -362,20 +842,20 @@ fn get_subscribed_apps_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Ev
         ("license vector count", body.vector_count().is_some()),
         (
             "known license entry layout",
-            body.scales_by(body.sized(0x50, 0x48))
+            body.scales_by(p.int("license_entry", body.sized(0x50, 0x48)))
                 && body.any(|fact| fact.compares_constant(u64::from(u32::MAX))),
         ),
         (
             "package lookup state",
-            body.adds_field_offset(0x800..0x4000) && package_state,
+            body.adds_field_offset(p.range("package_lookup", 0x800..0x4000)) && package_state,
         ),
     ]))
 }
 
 /// `CCMConnection::RecvPkt(this, packet)`: wraps the packet in receive mode
 /// and hands the original packet to the downstream receiver's slot 3.
-fn ccm_recv_pkt_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x280)?;
+fn ccm_recv_pkt_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x280)?;
     let factory = body
         .positions(|fact| {
             fact.is_call()
@@ -398,7 +878,8 @@ fn ccm_recv_pkt_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence>
         (
             "original packet downstream virtual dispatch",
             body.any(|fact| {
-                fact.virtual_slot() == Some(body.vtable_slot(3)) && fact.passes_argument(1, 1)
+                fact.virtual_slot() == Some(body.vtable_slot(p.offset("downstream_slot", 3)))
+                    && fact.passes_argument(1, 1)
             }),
         ),
     ]))
@@ -408,9 +889,13 @@ fn ccm_recv_pkt_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence>
 /// (+0xC, +8 in 32-bit builds) and looks up the game type, then the shader
 /// depot, in the app-info store, once the shader manager is ready (+0x7C,
 /// +0x44 in 32-bit builds).
-fn get_shader_cache_depot_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x140)?;
-    let app_id = Some(Origin::Field(0, body.sized(0x0C, 8)));
+fn get_shader_cache_depot_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x140)?;
+    let app_id = Some(Origin::Field(0, p.int("app_id", body.sized(0x0C, 8))));
     let lookup = |key: u64| {
         body.any(|fact| {
             fact.is_direct_transfer()
@@ -421,24 +906,28 @@ fn get_shader_cache_depot_evidence<I: Isa>(code: &[u8], offset: usize) -> Option
     Some(Evidence::required([
         (
             "shader manager readiness",
-            body.positions(|fact| fact.is_load(body.sized(0x7C, 0x44), 4))
+            body.positions(|fact| fact.is_load(p.offset("ready", body.sized(0x7C, 0x44)), 4))
                 .any(|index| body.compared_with(index, 0)),
         ),
         (
             "game type lookup",
-            lookup(2) && body.any(|fact| fact.compares_constant(1)),
+            lookup(p.int("game_type_key", 2)) && body.any(|fact| fact.compares_constant(1)),
         ),
-        ("shader depot lookup", lookup(7)),
+        ("shader depot lookup", lookup(p.int("shader_depot_key", 7))),
     ]))
 }
 
 /// `BuildDepotDependency(user, depot, ...)`: opens its profiling scope,
 /// checks ownership through the user's app manager (+0xF8, +0x80 in 32-bit
 /// builds) and reads the app state.
-fn build_depot_dependency_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
+fn build_depot_dependency_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
     // The profiling scope entry or the stack arguments may sit far past the
     // entry.
-    let body = Body::new::<I>(code, offset, 0x1000)?;
+    let body = p.body::<I>(code, offset, 0x1000)?;
     Some(Evidence::required([
         (
             "self-named profiling scope",
@@ -448,13 +937,17 @@ fn build_depot_dependency_evidence<I: Isa>(code: &[u8], offset: usize) -> Option
             "ownership lookup through the app manager",
             body.any(|fact| {
                 fact.is_direct_transfer()
-                    && fact.argument(0) == Some(Origin::Field(0, body.sized(0xF8, 0x80)))
+                    && fact.argument(0)
+                        == Some(Origin::Field(
+                            0,
+                            p.int("app_manager", body.sized(0xF8, 0x80)),
+                        ))
             }),
         ),
         ("ownership result init", body.any(Fact::stores_minus_one32)),
         (
             "app state sub-object",
-            body.adds_field_offset(body.sized(0xC00..0x3000, 0x800..0x2000)),
+            body.adds_field_offset(p.range("app_state", body.sized(0xC00..0x3000, 0x800..0x2000))),
         ),
         // A three-argument sibling shares the scope, the ownership call and
         // the app state read; this one takes eight arguments.
@@ -464,20 +957,9 @@ fn build_depot_dependency_evidence<I: Isa>(code: &[u8], offset: usize) -> Option
 
 /// `CConfigStore::WriteVdfFile`: rejects files over 100 MiB, then forwards
 /// all six arguments to the writer with the write flag set.
-fn write_vdf_file_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x140)?;
-    let cap = |value: Option<u64>| matches!(value, Some(0x0640_0000 | 0x0640_0001));
-    let size_cap = body.any(|fact| match fact.compare {
-        Some(compare) => match compare.right {
-            Against::Constant(value) => compare.left.is(Origin::Argument(5)) && cap(Some(value)),
-            Against::Value(right) => {
-                (compare.left.is(Origin::Argument(5)) && cap(right.constant()))
-                    || (right.is(Origin::Argument(5)) && cap(compare.left.constant()))
-            }
-            Against::Bits(_) => false,
-        },
-        None => false,
-    });
+fn write_vdf_file_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x140)?;
+    let size_cap = writes_size_capped(&body, p);
     let forward = body
         .positions(|fact| {
             fact.is_direct_transfer()
@@ -503,14 +985,32 @@ fn write_vdf_file_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidenc
     ]))
 }
 
+/// Whether the size (argument 5) is compared with the 100 MiB cap, as
+/// `size > cap` or `size >= cap + 1`.
+pub(super) fn writes_size_capped(body: &Body, p: &Context) -> bool {
+    let limit = p.int("size_cap", 0x0640_0000);
+    let cap = |value: Option<u64>| value.is_some_and(|value| value == limit || value == limit + 1);
+    body.any(|fact| match fact.compare {
+        Some(compare) => match compare.right {
+            Against::Constant(value) => compare.left.is(Origin::Argument(5)) && cap(Some(value)),
+            Against::Value(right) => {
+                (compare.left.is(Origin::Argument(5)) && cap(right.constant()))
+                    || (right.is(Origin::Argument(5)) && cap(compare.left.constant()))
+            }
+            Against::Bits(_) => false,
+        },
+        None => false,
+    })
+}
+
 /// `CUser::SpawnProcess`: allocates the launch context, checks the game id
 /// type and calls the environment builder.
-fn spawn_process_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x500)?;
+fn spawn_process_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x500)?;
     // The context's size differs between builds, but its "no value" sentinel
     // is always the last pointer-sized slot, so size and sentinel are
     // matched as a pair.
-    let sizes: &[u64] = body.sized(&[0xC8, 0x68], &[0x94, 0x4C]);
+    let sizes = p.values("context_sizes", body.sized(&[0xC8, 0x68], &[0x94, 0x4C]));
     let context = sizes.iter().any(|&size| {
         body.positions(|fact| fact.is_call() && fact.constant_argument(0) == Some(size))
             .any(|index| {
@@ -541,16 +1041,15 @@ fn spawn_process_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence
     // every callee, so only a body that matches otherwise is searched. Some
     // builds construct more launch data first, so the call sits further in.
     if evidence.is_complete() {
-        let whole = Body::new::<I>(code, offset, 0x800)?;
+        let whole = p.body_within::<I>(code, offset, p.window_of("builder_window", 0x800))?;
         let mut callees: Vec<usize> = whole.facts.iter().filter_map(Fact::target).collect();
         callees.sort_unstable();
         callees.dedup();
         evidence.require(
             "environment block builder call",
-            callees.into_iter().any(|callee| {
-                build_spawn_env_block_evidence::<I>(code, callee)
-                    .is_some_and(|builder| builder.is_complete())
-            }),
+            callees
+                .into_iter()
+                .any(|callee| p.accepts("CUser::BuildSpawnEnvBlock", code, callee)),
         );
     }
     Some(evidence)
@@ -559,11 +1058,16 @@ fn spawn_process_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence
 /// `CUser::BuildSpawnEnvBlock`: keeps its trailing flag pointers, formats the
 /// Steam launch id into a fixed buffer and appends entries to the
 /// environment vector.
-fn build_spawn_env_block_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x1600)?;
+fn build_spawn_env_block_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x1600)?;
     // The flag pointers arrive in the last two argument registers.
     let last = I::ARGUMENTS.len() as u8 - 1;
     let flags = body.keeps(last - 1) && body.keeps(last);
+    let buffers = p.values("launch_id_buffers", &[0x400, 0x1000]);
     Some(Evidence::required([
         ("known spawn environment layout", flags),
         (
@@ -571,7 +1075,8 @@ fn build_spawn_env_block_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<
             body.any(|fact| {
                 fact.is_direct_transfer()
                     && (1..4).any(|position| {
-                        matches!(fact.constant_argument(position), Some(0x400 | 0x1000))
+                        fact.constant_argument(position)
+                            .is_some_and(|size| buffers.contains(&size))
                     })
             }),
         ),
@@ -591,10 +1096,14 @@ fn build_spawn_env_block_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<
 /// `CUtlMemory<uint32>::Grow(memory, count)`: grows the allocation count
 /// through the 4-byte growth policy and reallocates through the global
 /// allocator. The memory is `{ pointer, allocation count, grow size }`.
-fn cutl_memory_grow_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x180)?;
+fn cutl_memory_grow_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x180)?;
     let count = i64::from(body.pointer);
-    let reallocate = [body.vtable_slot(5), body.vtable_slot(6)];
+    let reallocate: Vec<_> = p
+        .values("reallocate_slots", &[5, 6])
+        .into_iter()
+        .map(|slot| body.vtable_slot(slot as i64))
+        .collect();
     Some(Evidence::required([
         ("CUtlMemory receiver save", body.keeps(0)),
         (
@@ -630,14 +1139,20 @@ fn cutl_memory_grow_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evide
 /// +0x20 and 32-byte nodes at +0x38 hold the info at +0x18, for a 0xA0-byte
 /// info; 32-bit builds put the root at +0x18 and 24-byte nodes at +0x2C
 /// holding it at +0x14, for a 0x78-byte info. Nodes are keyed at +0x10.
-fn get_package_info_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x240)?;
+fn get_package_info_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x240)?;
+    let root_field = p.offset("root", body.sized(0x20, 0x18));
+    let nodes = p.offset("nodes", body.sized(0x38, 0x2C));
+    let node_size = p.int("node_size", body.sized(0x20, 0x18));
+    let node_key = p.offset("node_key", 0x10);
+    let node_value = p.offset("node_value", body.sized(0x18, 0x14));
+    let token_field = p.offset("token", 8);
     let root = body
-        .positions(|fact| fact.argument_field_load(0, 4) == Some(body.sized(0x20, 0x18)))
+        .positions(|fact| fact.argument_field_load(0, 4) == Some(root_field))
         .any(|index| body.compared_with(index, u64::from(u32::MAX)));
     // A 32-bit build moves the token's two halves through a vector register.
     let token = |access: &Access| {
-        access.displacement == 8
+        access.displacement == token_field
             && access.size == 8
             && (access.float || access.value.is(Origin::Argument(2)))
     };
@@ -645,32 +1160,31 @@ fn get_package_info_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evide
     let reads_token = body.any(|fact| fact.compares_argument(2))
         || body.any(|fact| {
             fact.loads()
-                .any(|load| load.displacement == 8 && load.size == 8)
+                .any(|load| load.displacement == token_field && load.size == 8)
         })
-        || (body.has_load(8, 4) && body.has_load(0xC, 4));
+        || (body.has_load(token_field, 4) && body.has_load(token_field + 4, 4));
     let access_token = body.keeps(2)
         && reads_token
         && body.any(|fact| fact.stores().any(token) || fact.passes_argument(1, 2));
     let key_compare = body
-        .positions(|fact| fact.is_load(0x10, 4))
+        .positions(|fact| fact.is_load(node_key, 4))
         .any(|index| body.compares_load_with_argument(index, 3, 1));
+    let info_size = p.int("info_size", body.sized(0xA0, 0x78));
     Some(Evidence::required([
         ("tree root sentinel", root),
         (
             "tree nodes",
-            body.any(|fact| fact.loads_from_argument(0, body.sized(0x38, 0x2C), body.pointer))
-                && body.scales_by(body.sized(0x20, 0x18)),
+            body.any(|fact| fact.loads_from_argument(0, nodes, body.pointer))
+                && body.scales_by(node_size),
         ),
         ("package id key", key_compare),
         (
             "package info value",
-            body.has_load(body.sized(0x18, 0x14), body.pointer),
+            body.has_load(node_value, body.pointer),
         ),
         (
             "package info allocation",
-            body.any(|fact| {
-                fact.is_call() && fact.constant_argument(0) == Some(body.sized(0xA0, 0x78))
-            }),
+            body.any(|fact| fact.is_call() && fact.constant_argument(0) == Some(info_size)),
         ),
         ("access token check and update", access_token),
     ]))
@@ -679,8 +1193,12 @@ fn get_package_info_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evide
 /// `CUser::RemoveSiteLicenses(user)`: drops site licenses from the license
 /// vector one entry at a time, then rebuilds the license cache and sends the
 /// change.
-fn remove_site_licenses_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x180)?;
+fn remove_site_licenses_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x180)?;
     let count = body.vector_count();
     let calls_on_this: Vec<usize> = body
         .facts
@@ -691,7 +1209,10 @@ fn remove_site_licenses_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<E
     let rebuild_and_notify = calls_on_this.windows(2).any(|pair| pair[0] != pair[1]);
     Some(Evidence::required([
         ("license vector walk", count.is_some()),
-        ("license entries", body.scales_by(body.sized(0x50, 0x48))),
+        (
+            "license entries",
+            body.scales_by(p.int("license_entry", body.sized(0x50, 0x48))),
+        ),
         (
             "license count decrement",
             count.is_some_and(|field| {
@@ -705,19 +1226,22 @@ fn remove_site_licenses_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<E
 /// `LoadDepotDecryptionKey(depot, ..., key)`: reserves a 0x80-byte key
 /// buffer, reads the key through the config store and sets the buffer's put
 /// position to what was read.
-fn load_depot_key_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x140)?;
+fn load_depot_key_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x140)?;
+    let key_size = p.int("key_size", 0x80);
     Some(Evidence::required([
         (
             "key buffer reservation",
-            body.any(|fact| fact.passes_argument(0, 2) && fact.constant_argument(1) == Some(0x80)),
+            body.any(|fact| {
+                fact.passes_argument(0, 2) && fact.constant_argument(1) == Some(key_size)
+            }),
         ),
         (
             "config-store read",
             body.any(|fact| {
                 fact.is_indirect_call()
                     && fact.constant_argument(1) == Some(1)
-                    && fact.constant_argument(4) == Some(0x80)
+                    && fact.constant_argument(4) == Some(key_size)
             }),
         ),
         (
@@ -731,9 +1255,9 @@ fn load_depot_key_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidenc
 /// the env map. The writer took `(env, name, value)` and later grew a mode and
 /// a separator, `(env, name, value, mode, separator)`; the older one instead
 /// first drops the name from the set at `env + 0x60`.
-fn set_env_string_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x200)?;
-    if hashes_name_in_place(&body) {
+fn set_env_string_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x200)?;
+    if hashes_name_in_place(&body, p) {
         // `(env_map, name, value)`: walks the map here instead of building
         // the entry in a string object.
         return Some(Evidence::required([
@@ -750,7 +1274,7 @@ fn set_env_string_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidenc
     }
     let drops_existing_name = body.any(|fact| {
         fact.is_call()
-            && fact.argument(0) == Some(Origin::ArgumentPlus(0, 0x60))
+            && fact.argument(0) == Some(Origin::ArgumentPlus(0, p.int("name_set", 0x60)))
             && matches!(fact.argument(1), Some(Origin::Stack(slot))
                 if fact.slot(slot) == Some(Origin::Argument(1)))
     });
@@ -779,11 +1303,11 @@ fn set_env_string_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidenc
     ]))
 }
 
-fn set_env_string_detail<I: Isa>(code: &[u8], offset: usize) -> Option<&'static str> {
-    let body = Body::new::<I>(code, offset, 0x200)?;
+fn set_env_string_detail<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<&'static str> {
+    let body = p.body::<I>(code, offset, 0x200)?;
     Some(if takes_mode_and_separator(&body) {
         "env map insertion, mode and separator"
-    } else if hashes_name_in_place(&body) {
+    } else if hashes_name_in_place(&body, p) {
         "env map insertion, name hashed in place"
     } else {
         "env map insertion, name and value"
@@ -791,11 +1315,12 @@ fn set_env_string_detail<I: Isa>(code: &[u8], offset: usize) -> Option<&'static 
 }
 
 /// The name hashed in place for the map lookup: `(name, length, 0x417, 1)`.
-fn hashes_name_in_place(body: &Body) -> bool {
+fn hashes_name_in_place(body: &Body, p: &Context) -> bool {
+    let flags = p.int("hash_flags", 0x417);
     body.any(|fact| {
         fact.is_direct_transfer()
             && fact.argument(0) == Some(Origin::Argument(1))
-            && fact.constant_argument(2) == Some(0x417)
+            && fact.constant_argument(2) == Some(flags)
             && fact.constant_argument(3) == Some(1)
     })
 }
@@ -808,18 +1333,26 @@ fn takes_mode_and_separator(body: &Body) -> bool {
 /// size, callback)`: records a result in the call-result map (0x38-byte
 /// records, 0x30 in 32-bit builds) keyed by the API call and queues the
 /// completion callback 703.
-fn set_api_call_result_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    const WINDOW: usize = 0x800;
+fn set_api_call_result_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let window = p.limit(offset, p.window(0x800));
+    let callback = p.int("callback", 703);
     // Every caller of the result map is a candidate; few of them queue the
     // callback, so it is looked for before tracing.
-    if !I::mentions_constant(code, offset, WINDOW, 703) {
+    if !I::mentions_constant(code, offset, window, callback) {
         return Some(Evidence::required([("completion callback", false)]));
     }
-    let body = Body::new::<I>(code, offset, WINDOW)?;
+    let body = Body::new::<I>(code, offset, window)?;
     Some(Evidence::required([
         ("API call key kept", body.keeps(2)),
-        ("result records", body.scales_by(body.sized(0x38, 0x30))),
-        ("completion callback", body.has_constant(703)),
+        (
+            "result records",
+            body.scales_by(p.int("record", body.sized(0x38, 0x30))),
+        ),
+        ("completion callback", body.has_constant(callback)),
         (
             "payload, size and callback arguments",
             body.keeps(4) && body.keeps(5) && body.keeps(6),
@@ -833,8 +1366,9 @@ fn set_api_call_result_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Ev
 fn register_internal_callback_method_evidence<I: Isa>(
     code: &[u8],
     offset: usize,
+    p: &Context,
 ) -> Option<Evidence> {
-    register_internal_callback::<I>(code, offset, 1, |origin| {
+    register_internal_callback::<I>(code, offset, p, 1, true, |origin| {
         matches!(
             origin,
             Some(Origin::Argument(0) | Origin::ArgumentPlus(0, _))
@@ -847,9 +1381,24 @@ fn register_internal_callback_method_evidence<I: Isa>(
 fn register_internal_callback_wrapper_evidence<I: Isa>(
     code: &[u8],
     offset: usize,
+    p: &Context,
 ) -> Option<Evidence> {
-    register_internal_callback::<I>(code, offset, 0, |origin| {
+    register_internal_callback::<I>(code, offset, p, 0, true, |origin| {
         matches!(origin, Some(Origin::Address(_)))
+    })
+}
+
+/// The MSVC `RegisterInternalCallback(handler)` takes the engine from its
+/// accessor, the first call, and locks it through an imported function.
+fn register_internal_callback_accessor_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x240)?;
+    let accessor = body.facts.iter().find(|fact| fact.is_call())?.offset;
+    register_internal_callback::<I>(code, offset, p, 0, false, move |origin| {
+        origin == Some(Origin::Returned(accessor))
     })
 }
 
@@ -858,12 +1407,14 @@ fn register_internal_callback_wrapper_evidence<I: Isa>(
 fn register_internal_callback<I: Isa>(
     code: &[u8],
     offset: usize,
+    p: &Context,
     handler: u8,
+    direct_lock: bool,
     is_engine: impl Fn(Option<Origin>) -> bool,
 ) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x240)?;
-    let manager = body.sized(0x10, 8);
-    let callback = body.sized(0x18, 0xC);
+    let body = p.body::<I>(code, offset, 0x240)?;
+    let manager = p.offset("manager", body.sized(0x10, 8));
+    let callback = p.offset("callback_id", body.sized(0x18, 0xC));
     Some(Evidence::required([
         ("null handler check", body.tests_argument(handler)),
         (
@@ -878,7 +1429,10 @@ fn register_internal_callback<I: Isa>(
         ),
         (
             "engine lock",
-            body.any(|fact| fact.is_direct_transfer() && is_engine(fact.argument(0))),
+            body.any(|fact| {
+                (fact.is_direct_transfer() || (!direct_lock && fact.is_call()))
+                    && is_engine(fact.argument(0))
+            }),
         ),
         (
             "pending handler insertion",
@@ -905,15 +1459,21 @@ fn register_internal_callback<I: Isa>(
 
 /// `CUserInterface::Init(owner, user, pipe)`: stores the handles and builds
 /// every client interface into the owner.
-fn user_interface_init_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0xC00)?;
+fn user_interface_init_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0xC00)?;
+    let [user, pipe] = p.fields("handles", [4, 8]).map(|field| field as i64);
+    let interfaces = p.count("interfaces", 8);
     let handle = |field: i64, argument: u8| {
         body.any(|fact| fact.stores_into_argument(0, field, 4, Origin::Argument(argument)))
     };
-    // GCC packs both handles into one vector store at +4.
+    // GCC packs both handles into one vector store at the first.
     let packed = body.any(|fact| {
         fact.stores()
-            .any(|store| store.size == 8 && store.argument_field(0) == Some(4))
+            .any(|store| store.size == 8 && store.argument_field(0) == Some(user))
     }) && body.keeps(1)
         && body.keeps(2);
     let calls = body.count(|fact| fact.is_call() && fact.target().is_some());
@@ -921,20 +1481,25 @@ fn user_interface_init_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Ev
         ("owner preserved", body.keeps(0)),
         (
             "user and pipe stored in owner",
-            (handle(4, 1) && handle(8, 2)) || packed,
+            (handle(user, 1) && handle(pipe, 2)) || packed,
         ),
-        ("multiple interface constructors", calls >= 8),
+        ("multiple interface constructors", calls >= interfaces),
         (
             "constructor results stored in owner",
-            body.owner_pointer_stores(false) >= 8,
+            body.owner_pointer_stores(false) >= interfaces,
         ),
     ]))
 }
 
 /// `CUserInterface::~CUserInterface(owner)`: once the owner's refcount is
 /// zero, releases every interface and clears its slot.
-fn user_interface_destructor_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0xC00)?;
+fn user_interface_destructor_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0xC00)?;
+    let interfaces = p.count("interfaces", 8);
     Some(Evidence::required([
         ("owner preserved", body.keeps(0)),
         (
@@ -944,15 +1509,15 @@ fn user_interface_destructor_evidence<I: Isa>(code: &[u8], offset: usize) -> Opt
         ),
         (
             "multiple owner interface loads",
-            body.pointer_fields_read(0) >= 8,
+            body.pointer_fields_read(0) >= interfaces,
         ),
         (
             "multiple interface releases",
-            body.count(Fact::is_call) >= 8,
+            body.count(Fact::is_call) >= interfaces,
         ),
         (
             "released owner members cleared",
-            body.owner_pointer_stores(true) >= 8,
+            body.owner_pointer_stores(true) >= interfaces,
         ),
     ]))
 }
@@ -961,8 +1526,12 @@ fn user_interface_destructor_evidence<I: Isa>(code: &[u8], offset: usize) -> Opt
 /// package in the user's changed-license set, promoting an existing entry to
 /// added, then marks every app of the package as changed through the package
 /// map. The package's app vector is at +0x40, +0x38 in 32-bit builds.
-fn mark_license_changed_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x300)?;
+fn mark_license_changed_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x300)?;
     let spilled = |argument: u8, size: u8| {
         body.facts.iter().flat_map(Fact::stores).find_map(|store| {
             (store.size == size && store.value.is(Origin::Argument(argument)))
@@ -984,18 +1553,19 @@ fn mark_license_changed_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<E
     });
     // set.Find/Insert(&user->changed_licenses, &package_id, ...); a 32-bit
     // build may pass a result pointer first.
+    let changed = p.range("changed_set", 0x1000..0x4000);
     let set_call = package_slot.is_some_and(|slot| {
         body.any(|fact| {
             fact.is_direct_transfer()
                 && (0..2).any(|first| {
                     matches!(
                         fact.argument(first),
-                        Some(Origin::ArgumentPlus(0, 0x1000..0x4000))
+                        Some(Origin::ArgumentPlus(0, field)) if changed.contains(&field)
                     ) && fact.argument(first + 1) == Some(Origin::Stack(slot))
                 })
         })
     });
-    let apps = body.sized(0x40, 0x38);
+    let apps = p.offset("apps", body.sized(0x40, 0x38));
     Some(Evidence::required([
         (
             "package ID and added-state spills",
@@ -1017,8 +1587,8 @@ fn mark_license_changed_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<E
             // Inline in some builds, a call with the package ID in others.
             "package map lookup",
             body.any(|fact| fact.is_direct_transfer() && fact.passes_argument(1, 1))
-                || (body.scales_by(body.sized(0x20, 0x18))
-                    && body.has_load(body.sized(0x18, 0x14), body.pointer)),
+                || (body.scales_by(p.int("node_size", body.sized(0x20, 0x18)))
+                    && body.has_load(p.offset("node_value", body.sized(0x18, 0x14)), body.pointer)),
         ),
         (
             "package app iteration",
@@ -1031,8 +1601,13 @@ fn mark_license_changed_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<E
 /// `CWebSocketConnection::BBuildAndAsyncSendFrame(conn, opcode, data, len)`:
 /// builds the 14-byte frame header (FIN | opcode, then a 7-bit, 16-bit or
 /// 64-bit length) and masks the payload with a big-endian key.
-fn websocket_send_frame_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x300)?;
+fn websocket_send_frame_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x300)?;
+    let [header, capacity] = p.fields("header", [0x0E, 0x40]);
     Some(Evidence::required([
         (
             "websocket open-state check",
@@ -1046,8 +1621,8 @@ fn websocket_send_frame_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<E
             "websocket frame header buffer",
             body.any(|fact| {
                 fact.is_call()
-                    && fact.constant_argument(2) == Some(0x0E)
-                    && fact.constant_argument(3) == Some(0x40)
+                    && fact.constant_argument(2) == Some(header)
+                    && fact.constant_argument(3) == Some(capacity)
             }),
         ),
         (
@@ -1070,16 +1645,21 @@ fn websocket_send_frame_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<E
 /// `CWebSocketConnection::PostDelayedCloseWorkItem(conn)`: checks the
 /// connection state, allocates a delayed close work item and posts it to the
 /// global pool.
-fn websocket_delayed_close_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x200)?;
+fn websocket_delayed_close_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x200)?;
     // The freshly allocated item is what reaches the pool, after the
     // connection's ID has been read for it.
+    let item = p.range("item_size", 0x40..0x1001);
     let posted = body
         .positions(|fact| {
             fact.is_call()
                 && fact
                     .constant_argument(0)
-                    .is_some_and(|size| (0x40..=0x1000).contains(&size))
+                    .is_some_and(|size| item.contains(&size))
         })
         .any(|allocation| {
             let allocated = Some(Origin::Returned(body.facts[allocation].offset));
@@ -1113,8 +1693,8 @@ fn websocket_delayed_close_evidence<I: Isa>(code: &[u8], offset: usize) -> Optio
 
 /// `CWorkThreadPool::AddWorkItem(pool, item)`: gates on the pool's state and
 /// capacity and the item's state, then enqueues under the pool lock.
-fn add_work_item_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x400)?;
+fn add_work_item_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x400)?;
     let pool_fields = {
         let mut fields = body
             .facts
@@ -1156,15 +1736,27 @@ fn add_work_item_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence
 /// the lock tree (nodes of 0x38 bytes, 0x2C in 32-bit builds, keyed at
 /// +0x10) and returns the account holding the lock, or 0 when a lender is
 /// free (+0x1C, +0x18 in 32-bit builds) or the holder is this account.
-fn get_locking_account_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x180)?;
+fn get_locking_account_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x180)?;
     // The account at `this + 0x100..0x1000`, read directly (GCC may use an
     // unaligned 8-byte load) or through a pointer to the field, compared
     // with the holder.
+    let account = p.offsets("account", 0x100..0x1000);
+    let root = p.offset("root_min", 0x1000);
+    // MSVC addresses the lender count from the node's value at +0x18.
+    let lender = if p.windows() {
+        4
+    } else {
+        body.sized(0x1C, 0x18)
+    };
     let account_field = |fact: &Fact| {
         [4, 8].into_iter().any(|size| {
             fact.argument_field_load(0, size)
-                .is_some_and(|field| (0x100..0x1000).contains(&field))
+                .is_some_and(|field| account.contains(&field))
         })
     };
     let self_account = body.positions(account_field).any(|index| {
@@ -1176,19 +1768,22 @@ fn get_locking_account_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Ev
             "lock tree root",
             body.positions(|fact| {
                 fact.argument_field_load(0, 4)
-                    .is_some_and(|field| field >= 0x1000)
+                    .is_some_and(|field| field >= root)
             })
             .any(|index| body.compared_with(index, u64::from(u32::MAX))),
         ),
-        ("lock nodes", body.scales_by(body.sized(0x38, 0x2C))),
+        (
+            "lock nodes",
+            body.scales_by(p.int("node_size", body.sized(0x38, 0x2C))),
+        ),
         (
             "app key",
-            body.positions(|fact| fact.is_load(0x10, 4))
+            body.positions(|fact| fact.is_load(p.offset("node_key", 0x10), 4))
                 .any(|index| body.compares_load_with_argument(index, 3, 1)),
         ),
         (
             "available lender check",
-            body.positions(|fact| fact.is_load(body.sized(0x1C, 0x18), 4))
+            body.positions(|fact| fact.is_load(p.offset("lender", lender), 4))
                 .any(|index| body.compared_with(index, 0)),
         ),
         ("self account comparison", self_account),
@@ -1198,9 +1793,13 @@ fn get_locking_account_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Ev
 /// `CHTTPRequestJob::Start(manager, job, request)`: counts the manager's
 /// outstanding jobs in a 64-bit counter (+0x40, +0x38 in 32-bit builds),
 /// reads the job's start state and sets its request flags (+0x52, +0x46).
-fn http_request_job_start_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x280)?;
-    let counter = body.sized(0x40, 0x38);
+fn http_request_job_start_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x280)?;
+    let counter = p.offset("counter", body.sized(0x40, 0x38));
     let accessed = |kind: fn(&Access) -> bool, at: i64, size: u8, float: bool| {
         body.any(|fact| {
             fact.accesses.iter().any(|access| {
@@ -1222,7 +1821,7 @@ fn http_request_job_start_evidence<I: Isa>(code: &[u8], offset: usize) -> Option
             && updated(counter + 4, 4, false)
             && body.any(|fact| fact.arith(Op::Add, 1)));
     // 0x88 or 0x90 depending on the build, 0x60 in 32-bit builds.
-    let (low, high) = body.sized((0x80, 0xA0), (0x58, 0x68));
+    let start = p.offsets("start_state", body.sized(0x80..0xA1, 0x58..0x69));
     Some(Evidence::required([
         ("manager and job arguments", body.keeps(0) && body.keeps(1)),
         ("request argument preservation", body.keeps(2)),
@@ -1231,26 +1830,30 @@ fn http_request_job_start_evidence<I: Isa>(code: &[u8], offset: usize) -> Option
             "job start field",
             body.any(|fact| {
                 fact.argument_field_load(1, body.pointer)
-                    .is_some_and(|field| (low..=high).contains(&field))
+                    .is_some_and(|field| start.contains(&field))
             }),
         ),
         (
             "job request flags",
-            body.any(|fact| fact.stores_to_argument(1, body.sized(0x52, 0x46), 1)),
+            body.any(|fact| {
+                fact.stores_to_argument(1, p.offset("request_flags", body.sized(0x52, 0x46)), 1)
+            }),
         ),
     ]))
 }
 
 /// `CNetPacket::Alloc`: allocates the packet through the global allocator
 /// interface and constructs it in place.
-fn cnet_packet_alloc_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x80)?;
+fn cnet_packet_alloc_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x80)?;
+    let slot = body.vtable_slot(p.offset("allocate_slot", 5));
+    let packet = p.range("packet_size", 0x20..0x200);
     let allocation = body
         .positions(|fact| {
-            fact.virtual_slot() == Some(body.vtable_slot(5))
+            fact.virtual_slot() == Some(slot)
                 && fact
                     .constant_argument(1)
-                    .is_some_and(|size| (0x20..0x200).contains(&size))
+                    .is_some_and(|size| packet.contains(&size))
         })
         .next();
     Some(Evidence::required([
@@ -1272,15 +1875,16 @@ fn cnet_packet_alloc_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evid
 
 /// `CNetPacket::Init(packet, conn_id, data, size, owned_data, add_ref)`:
 /// stores its arguments straight into the packet.
-fn cnet_packet_init_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x200)?;
+fn cnet_packet_init_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x200)?;
+    let fields = p.offsets("fields", 0..0x100);
     let stored = |argument: u8, size: u8| {
         body.any(|fact| {
             fact.stores().any(|store| {
                 store.size == size
                     && store
                         .argument_field(0)
-                        .is_some_and(|field| (0..0x100).contains(&field))
+                        .is_some_and(|field| fields.contains(&field))
                     && store.value.is(Origin::Argument(argument))
             })
         })
@@ -1295,8 +1899,12 @@ fn cnet_packet_init_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evide
 
 /// `CNetPacket::Release(packet)`: decrements the refcount first thing and
 /// frees the packet when it reaches zero.
-fn cnet_packet_release_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x40)?;
+fn cnet_packet_release_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x40)?;
     let head: Vec<&Fact> = body.without_frame().take(6).collect();
     let tested = |fact: &Fact| fact.conditional || fact.compare.is_some();
     // A decrement in memory and a branch on the result, or a load,
@@ -1327,9 +1935,15 @@ fn cnet_packet_release_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Ev
 
 /// `CUser::GetSteamID` returns one 64-bit member read through `this`, which
 /// a secondary-base entry adjusts within the displacement.
-fn get_steam_id_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x40)?;
+fn get_steam_id_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x40)?;
     let facts: Vec<&Fact> = body.without_frame().collect();
+    if I::RESULT_AFTER_THIS {
+        return Some(Evidence::required([(
+            "member copy and return",
+            copies_member_through_result::<I>(&facts),
+        )]));
+    }
     if I::CLASS_IN_MEMORY {
         return Some(Evidence::required([(
             "member copy and return",
@@ -1362,6 +1976,35 @@ fn get_steam_id_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence>
         _ => false,
     };
     Some(Evidence::required([("member copy and return", shape)]))
+}
+
+/// The member read through `this` (argument 0) and stored whole into the
+/// result the caller passed (argument 1), whose pointer is returned.
+fn copies_member_through_result<I: Isa>(facts: &[&Fact]) -> bool {
+    let into_this = |origin: Option<Origin>| {
+        matches!(
+            origin,
+            Some(Origin::Argument(0) | Origin::ArgumentPlus(0, _))
+        )
+    };
+    match facts {
+        [load, store, result, ret] => {
+            matches!(load.accesses.as_slice(), [read]
+                if read.is_load() && read.size == 8 && !read.float && into_this(read.base.origin))
+                && matches!(store.accesses.as_slice(), [write]
+                    if write.is_store()
+                        && write.size == 8
+                        && write.argument_field(1) == Some(0)
+                        && matches!(write.value.origin, Some(Origin::Field(0, _))))
+                && result.arith.is_some_and(|arith| {
+                    arith.op == Op::Move
+                        && arith.destination == Some(I::RETURN)
+                        && arith.source.is(Origin::Argument(1))
+                })
+                && ret.ret
+        }
+        _ => false,
+    }
 }
 
 /// The member copied from `this` (argument 1) into the result the caller
@@ -1402,8 +2045,8 @@ fn copies_member_to_result(facts: &[&Fact], pointer: u8) -> bool {
 /// `CUser::GetAppOwnershipTicketExtendedData(this, app, ticket, size,
 /// app_offset, steam_id_offset, signature_offset, signature_size)` keeps the
 /// buffer, its size and all four out-parameters.
-fn ticket_ext_data_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x100)?;
+fn ticket_ext_data_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x100)?;
     Some(Evidence::required([(
         "ticket lookup + size check",
         (2..=7).all(|argument| body.keeps(argument)),
@@ -1412,8 +2055,8 @@ fn ticket_ext_data_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Eviden
 
 /// `CUser::BUpdateAppOwnershipTicket(this, app, only_if_stale)` keeps the
 /// app and tests the stale flag.
-fn update_ticket_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x200)?;
+fn update_ticket_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x200)?;
     Some(Evidence::required([
         ("app kept", body.keeps(1)),
         ("stale flag tested", body.tests_argument(2)),
@@ -1422,8 +2065,12 @@ fn update_ticket_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence
 
 /// `CUser::GetEncryptedAppTicket(this, ticket, max, used)` rejects a null
 /// `used` pointer first and keeps all three arguments.
-fn get_encrypted_ticket_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x100)?;
+fn get_encrypted_ticket_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x100)?;
     let null_check = body
         .without_frame()
         .filter(|fact| fact.compare.is_some() || fact.call.is_some() || fact.conditional)
@@ -1441,8 +2088,8 @@ fn get_encrypted_ticket_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<E
 /// The ticket check behind `IClientUser::IsUserSubscribedAppInTicket`
 /// accepts a ticket status of 1 or 3, `or r, 2; cmp r, 3` or
 /// `and r, ~2; cmp r, 1`, and returns the license result 1 or 2.
-fn ticket_check_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x200)?;
+fn ticket_check_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x200)?;
     let status_filter = body.any(|fact| {
         let Some(arith) = fact.arith else {
             return false;
@@ -1481,9 +2128,9 @@ fn ticket_check_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence>
 
 /// `CSteamUIAppController::RunFrame(controller)`: narrows the frame time to
 /// float and compares it with throttled task timestamps on the controller.
-fn steamui_run_frame_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
+fn steamui_run_frame_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
     // GCC moves the timestamp refreshes past the main loop.
-    let body = Body::new::<I>(code, offset, 0xA00)?;
+    let body = p.body::<I>(code, offset, 0xA00)?;
     // Timestamps read as floats from the controller.
     let mut timestamps = body
         .facts
@@ -1523,15 +2170,21 @@ fn steamui_run_frame_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evid
 /// `CSteamUIAppController::FillInAppOverview(controller, overview, app)`:
 /// fills the overview message (has-bits at +0x10, +8 in 32-bit builds) from
 /// the app's virtual getters.
-fn fill_in_app_overview_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x1800)?;
+fn fill_in_app_overview_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x1800)?;
     let getters =
         body.count(|fact| fact.is_indirect_call() && fact.argument(0) == Some(Origin::Argument(2)));
     let mut evidence = Evidence::required([
-        ("app getters", getters >= 8),
+        ("app getters", getters >= p.count("getters", 8)),
         (
             "overview has-bits",
-            body.any(|fact| fact.stores_to_argument(1, body.sized(0x10, 8), 4)),
+            body.any(|fact| {
+                fact.stores_to_argument(1, p.offset("has_bits", body.sized(0x10, 8)), 4)
+            }),
         ),
     ]);
     // GCC emits an equal copy nothing calls; the hook needs the called one.
@@ -1546,9 +2199,13 @@ fn fill_in_app_overview_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<E
 /// `CSteamApp::IsVisibleInGamesList(app)`: filters on the app type (0x20 and
 /// 0x40 at +0x3C, +0x38 in 32-bit builds), then asks the app's own virtual
 /// predicates.
-fn is_visible_in_games_list_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x600)?;
-    let app_type = body.sized(0x3C, 0x38);
+fn is_visible_in_games_list_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x600)?;
+    let app_type = p.offset("app_type", body.sized(0x3C, 0x38));
     let type_loads = || body.positions(|fact| fact.loads_from_argument(0, app_type, 4));
     let type_check = |value: u64| {
         type_loads().any(|index| {
@@ -1582,7 +2239,10 @@ fn is_visible_in_games_list_evidence<I: Isa>(code: &[u8], offset: usize) -> Opti
             "app type filter",
             (type_check(0x20) && type_check(0x40)) || folded,
         ),
-        ("app visibility predicates", predicates >= 4),
+        (
+            "app visibility predicates",
+            predicates >= p.count("predicates", 4),
+        ),
     ]))
 }
 
@@ -1594,9 +2254,10 @@ fn is_visible_in_games_list_evidence<I: Isa>(code: &[u8], offset: usize) -> Opti
 fn build_complete_app_overview_change_evidence<I: Isa>(
     code: &[u8],
     offset: usize,
+    p: &Context,
 ) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x800)?;
-    let overviews = body.sized(0x18, 0x10);
+    let body = p.body::<I>(code, offset, 0x800)?;
+    let overviews = p.offset("overviews", body.sized(0x18, 0x10));
     Some(Evidence::required([
         (
             "app overview repeated field",
@@ -1608,20 +2269,27 @@ fn build_complete_app_overview_change_evidence<I: Isa>(
         (
             "full-update flag",
             body.any(|fact| {
-                fact.stores_into_argument(1, body.sized(0x40, 0x2C), 1, Origin::Constant(1))
+                fact.stores_into_argument(
+                    1,
+                    p.offset("full_update", body.sized(0x40, 0x2C)),
+                    1,
+                    Origin::Constant(1),
+                )
             }),
         ),
         (
             "has-bits",
-            body.any(|fact| fact.stores_to_argument(1, body.sized(0x10, 8), 4)),
+            body.any(|fact| {
+                fact.stores_to_argument(1, p.offset("has_bits", body.sized(0x10, 8)), 4)
+            }),
         ),
     ]))
 }
 
 /// `CSteamUIAppController::GetAppByID(controller, app_id, mode)`: hashes the
 /// app ID into the controller's app map.
-fn get_app_by_id_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x400)?;
+fn get_app_by_id_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x400)?;
     Some(Evidence::required([
         ("app ID kept", body.keeps(1)),
         ("lookup mode kept", body.keeps(2)),
@@ -1631,8 +2299,8 @@ fn get_app_by_id_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence
 
 /// `CUpdateManager::MarkAppChange(manager, app_id, change)`: ignores empty
 /// requests, counts the change and looks the app up by ID.
-fn mark_app_change_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x200)?;
+fn mark_app_change_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x200)?;
     Some(Evidence::required([
         (
             "app ID and change checks",
@@ -1656,8 +2324,12 @@ fn mark_app_change_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Eviden
 /// `RepeatedField<uint32>::Add(field, value)`: appends into reserved
 /// capacity. A protobuf reflection setter with more arguments shares the
 /// field accesses.
-fn repeated_field_add_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x160)?;
+fn repeated_field_add_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x160)?;
     Some(Evidence::required([
         (
             "field size/capacity check",
@@ -1680,13 +2352,19 @@ fn repeated_field_add_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evi
             "two-argument ABI",
             !(2..=4).any(|argument| body.keeps(argument)),
         ),
+        // The hooks call it with the default convention.
+        ("default calling convention", !I::regparm(code, offset)),
     ]))
 }
 
 /// `RepeatedField<uint32>::Reserve(field, new_size)`: reallocates a 4-byte
 /// element array behind an 8-byte header when capacity falls short.
-fn repeated_field_reserve_evidence<I: Isa>(code: &[u8], offset: usize) -> Option<Evidence> {
-    let body = Body::new::<I>(code, offset, 0x200)?;
+fn repeated_field_reserve_evidence<I: Isa>(
+    code: &[u8],
+    offset: usize,
+    p: &Context,
+) -> Option<Evidence> {
+    let body = p.body::<I>(code, offset, 0x200)?;
     // The block header is one pointer: the arena.
     let header = u64::from(body.pointer);
     let scaled_header = body.any(|fact| {
@@ -1718,21 +2396,39 @@ fn repeated_field_reserve_evidence<I: Isa>(code: &[u8], offset: usize) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::check_params::{BuiltIn, CheckParams, CheckSource, NO_PARAMS};
     use crate::flow::{Arm64, X86, X86_64};
     use crate::registry::{embedded_patterns, embedded_recipes, Architecture};
     use iced_x86::code_asm::*;
 
-    fn validate<I: Isa + Ipc>(
-        platform: Platform,
+    fn validate(
+        architecture: Architecture,
         name: &str,
         code: &[u8],
         offset: usize,
     ) -> Option<&'static str> {
-        table::<I>("steamclient", platform)
-            .iter()
-            .find(|check| check.name == name)
-            .expect("check is registered")
-            .accept(code, offset)
+        super::super::accept(
+            super::super::Site::new("steamclient", architecture, &BuiltIn),
+            name,
+            code,
+            offset,
+        )
+    }
+
+    /// The context of target `name`'s check with its built-in values.
+    fn built_in(architecture: Architecture, name: &str) -> Context<'static> {
+        let check = ["steamclient", "steamui"]
+            .into_iter()
+            .find_map(|module| super::super::find(module, architecture, name))
+            .expect("check is registered");
+        Context::new(
+            check,
+            super::super::Site::new("steamclient", architecture, &BuiltIn),
+        )
+    }
+
+    fn steam_id(architecture: Architecture) -> Context<'static> {
+        built_in(architecture, "CUser::GetSteamID")
     }
 
     fn complete(evidence: Option<Evidence>) -> bool {
@@ -1780,8 +2476,16 @@ mod tests {
 
     #[test]
     fn reserve_compares_the_loaded_capacity_with_the_size() {
-        let check =
-            |code: &[u32]| complete(repeated_field_reserve_evidence::<Arm64>(&words(code), 0));
+        let check = |code: &[u32]| {
+            complete(repeated_field_reserve_evidence::<Arm64>(
+                &words(code),
+                0,
+                &built_in(
+                    Architecture::MacosArm64,
+                    "google::protobuf::RepeatedField<uint32>::Reserve",
+                ),
+            ))
+        };
         // lsl w9, w1, #2 ; add w0, w9, #8 ; ret
         let tail = [0x531E_7429, 0x1100_2120, 0xD65F_03C0];
         // ldr w8, [x0, #4] ; cmp w8, w1 ; b.ge +0x20
@@ -1812,8 +2516,13 @@ mod tests {
     #[test]
     fn recv_pkt_forwards_the_original_packet() {
         let name = "CCMConnection::RecvPkt";
-        assert!(validate::<Arm64>(Platform::Macos, name, &recv_pkt(0xAA14_03E1), 0).is_some());
-        let evidence = ccm_recv_pkt_evidence::<Arm64>(&recv_pkt(0xAA13_03E1), 0).unwrap();
+        assert!(validate(Architecture::MacosArm64, name, &recv_pkt(0xAA14_03E1), 0).is_some());
+        let evidence = ccm_recv_pkt_evidence::<Arm64>(
+            &recv_pkt(0xAA13_03E1),
+            0,
+            &built_in(Architecture::MacosArm64, name),
+        )
+        .unwrap();
         assert_eq!(
             evidence.describe(),
             "missing original packet downstream virtual dispatch"
@@ -1840,23 +2549,64 @@ mod tests {
         };
         let accepts = |app_info: u32| {
             let name = "CShaderCacheManager::GetShaderCacheDepot";
-            validate::<Arm64>(Platform::Macos, name, &body(app_info), 0).is_some()
+            validate(Architecture::MacosArm64, name, &body(app_info), 0).is_some()
         };
         assert!(accepts(0xB940_0E61));
         assert!(!accepts(0xB940_0E81));
+    }
+
+    /// Parameters for one target; every other keeps its built-in values.
+    struct Only(&'static str, CheckParams);
+
+    impl CheckSource for Only {
+        fn check_params(&self, _module: &str, name: &str) -> &CheckParams {
+            if name == self.0 {
+                &self.1
+            } else {
+                &NO_PARAMS
+            }
+        }
+    }
+
+    #[test]
+    fn parameters_replace_the_built_in_values() {
+        let name = "CCMConnection::RecvPkt";
+        let code = recv_pkt(0xAA14_03E1);
+        let accepts = |check: &str| {
+            let source = Only(name, CheckParams::parse(check).unwrap());
+            let architecture = Architecture::MacosArm64;
+            super::super::accept(
+                super::super::Site::new("steamclient", architecture, &source),
+                name,
+                &code,
+                0,
+            )
+            .is_some()
+        };
+        assert!(accepts("{}"));
+        assert!(accepts("{ downstream_slot = 3 }"));
+        assert!(!accepts("{ downstream_slot = 4 }"));
+        // Four instructions stop short of the dispatch.
+        assert!(!accepts("{ window = 0x10 }"));
     }
 
     #[test]
     fn checks_reject_misaligned_or_out_of_range_entries() {
         let name = "CCMConnection::RecvPkt";
         let body = recv_pkt(0xAA14_03E1);
-        assert!(validate::<Arm64>(Platform::Macos, name, &body, 2).is_none());
-        assert!(validate::<Arm64>(Platform::Macos, name, &body, body.len()).is_none());
+        assert!(validate(Architecture::MacosArm64, name, &body, 2).is_none());
+        assert!(validate(Architecture::MacosArm64, name, &body, body.len()).is_none());
     }
 
     #[test]
     fn get_steam_id_reads_one_member_through_this() {
-        let arm64 = |code: &[u32]| complete(get_steam_id_evidence::<Arm64>(&words(code), 0));
+        let arm64 = |code: &[u32]| {
+            complete(get_steam_id_evidence::<Arm64>(
+                &words(code),
+                0,
+                &steam_id(Architecture::MacosArm64),
+            ))
+        };
         // ldr x0, [x0, #0x10]; ret
         assert!(arm64(&[0xF940_0800, 0xD65F_03C0]));
         // mov x8, #-0x1d6e; ldr x0, [x0, x8]; ret
@@ -1881,7 +2631,11 @@ mod tests {
                 }
                 a.ret()
             });
-            complete(get_steam_id_evidence::<X86_64>(&code, 0))
+            complete(get_steam_id_evidence::<X86_64>(
+                &code,
+                0,
+                &steam_id(Architecture::X86_64),
+            ))
         };
         assert!(x86_64(false, false));
         assert!(x86_64(true, false));
@@ -1910,7 +2664,13 @@ mod tests {
 
     #[test]
     fn get_steam_id_copies_the_member_into_the_result_on_i686() {
-        let x86 = |code: &[u8]| complete(get_steam_id_evidence::<X86>(code, 0));
+        let x86 = |code: &[u8]| {
+            complete(get_steam_id_evidence::<X86>(
+                code,
+                0,
+                &steam_id(Architecture::X86),
+            ))
+        };
         assert!(x86(&steam_id_result_copy32(4, -0x174e)));
         // A plain `ret` leaves the result pointer on the caller's stack.
         assert!(!x86(&steam_id_result_copy32(0, -0x174e)));
@@ -1997,7 +2757,7 @@ mod tests {
         for (from_global, size) in [(false, 0x20), (true, 0x3c)] {
             let code = packet_allocator32(from_global, size);
             assert!(
-                validate::<X86>(Platform::Linux, "CNetPacket::Alloc", &code, 0).is_some(),
+                validate(Architecture::X86, "CNetPacket::Alloc", &code, 0).is_some(),
                 "allocator from global: {from_global}"
             );
         }
@@ -2015,7 +2775,7 @@ mod tests {
             a.ret()
         });
         let name = "CUser::MarkLicenseAsChanged";
-        assert!(validate::<X86_64>(Platform::Linux, name, &code, 0).is_none());
+        assert!(validate(Architecture::X86_64, name, &code, 0).is_none());
     }
 
     /// `SetEnvString(env, name, value, mode, separator)`: copy the name and
@@ -2074,7 +2834,7 @@ mod tests {
     #[test]
     fn set_env_string_copies_into_frame_strings() {
         let name = "SetEnvString";
-        let validate = |code: &[u8]| validate::<X86_64>(Platform::Macos, name, code, 0);
+        let validate = |code: &[u8]| validate(Architecture::MacosX86_64, name, code, 0);
         assert_eq!(
             validate(&set_env_string(false)),
             Some("env map insertion, mode and separator")
@@ -2120,7 +2880,7 @@ mod tests {
     #[test]
     fn set_env_string_may_hash_the_name_in_place() {
         let name = "SetEnvString";
-        let validate = |code: &[u8]| validate::<X86_64>(Platform::Linux, name, code, 0);
+        let validate = |code: &[u8]| validate(Architecture::X86_64, name, code, 0);
         assert_eq!(
             validate(&set_env_string_hashing(true)),
             Some("env map insertion, name hashed in place")
@@ -2152,7 +2912,7 @@ mod tests {
     #[test]
     fn cnet_packet_release_decrements_before_the_frame() {
         let name = "CNetPacket::Release";
-        let validate = |code: &[u8]| validate::<X86_64>(Platform::Macos, name, code, 0);
+        let validate = |code: &[u8]| validate(Architecture::MacosX86_64, name, code, 0);
         assert!(validate(&cnet_packet_release(true)).is_some());
         assert_eq!(validate(&cnet_packet_release(false)), None);
     }

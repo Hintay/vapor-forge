@@ -1,8 +1,8 @@
 //! Identity checks: what a target's own code cannot prove, read from the
 //! whole image. A body check sees one function's instructions, so every
 //! IPC proxy wrapper looks alike to it; the image adds the names a wrapper
-//! serializes, the strings a function loads, and the layout of the class a
-//! hook reads. Every address of a target listed here must pass both checks,
+//! serializes, the strings a function loads, the class whose vtable holds
+//! it, and the layout of the class a hook reads. Every address of a target listed here must pass both checks,
 //! however it was located.
 
 use crate::image::{Event, Image};
@@ -29,6 +29,11 @@ enum Identity {
     },
     /// A function the hooks read `CSteamApp` objects around.
     SteamApp,
+    /// A function that loads a string starting with this text, such as an
+    /// assertion it makes.
+    Loads(&'static str),
+    /// A virtual method in the primary vtable of this class.
+    Virtual(&'static str),
 }
 
 const fn proxy(interface: &'static str, method: &'static str) -> Identity {
@@ -44,6 +49,41 @@ const fn scope(scope: &'static str) -> Identity {
 
 /// Module, target and the identities its address must show.
 const IDENTITIES: &[(&str, &str, &[Identity])] = &[
+    (
+        "steamclient",
+        names::RECV_PKT,
+        &[Identity::Virtual("CCMConnection")],
+    ),
+    (
+        "steamclient",
+        names::USER_RUN_FRAME,
+        &[Identity::Virtual("CUser")],
+    ),
+    (
+        "steamclient",
+        names::IPC_DISPATCH,
+        &[Identity::Virtual("CIPCServer")],
+    ),
+    (
+        "steamclient",
+        names::GET_ENCRYPTED_APP_TICKET,
+        &[Identity::Loads(
+            "GetEncryptedAppTicket::No ticket available",
+        )],
+    ),
+    (
+        "steamclient",
+        names::B_IS_DLC_ENABLED,
+        &[
+            Identity::Loads("AppManagesDLC"),
+            Identity::Loads("DisabledDLC"),
+        ],
+    ),
+    (
+        "steamclient",
+        names::GET_OR_ADD_APP_DATA,
+        &[Identity::Loads("unAppID != k_uAppIdInvalid")],
+    ),
     (
         "steamclient",
         names::PROXY_GET_STEAM_ID,
@@ -102,6 +142,11 @@ const IDENTITIES: &[(&str, &str, &[Identity])] = &[
         names::BUILD_COMPLETE,
         &[scope(names::BUILD_COMPLETE)],
     ),
+    (
+        "steamui",
+        names::UI_RUN_FRAME,
+        &[Identity::Virtual("CSteamUIAppController")],
+    ),
 ];
 
 fn identity(module: &str, name: &str) -> &'static [Identity] {
@@ -140,7 +185,14 @@ fn check_one(image: &Image, identity: &Identity, address: u64) -> Result<String,
                     return Err(format!("is the {interface} proxy wrapper"));
                 }
             }
-            if loads_string(image, address, scope) {
+            // GCC names a scope `method`, MSVC `Class::method`.
+            let opens = |text: &str| {
+                text.starts_with(scope)
+                    || text
+                        .split_once("::")
+                        .is_some_and(|(_, method)| method.starts_with(scope))
+            };
+            if loads_string(image, address, opens) {
                 Ok(format!("opens the {scope} scope"))
             } else {
                 Err(format!("does not open the {scope} scope"))
@@ -149,11 +201,34 @@ fn check_one(image: &Image, identity: &Identity, address: u64) -> Result<String,
         Identity::SteamApp => {
             steam_app::check_layout(image).map(|()| "CSteamApp field offsets".to_owned())
         }
+        Identity::Loads(text) => {
+            if loads_string(image, address, |loaded| loaded.starts_with(text)) {
+                Ok(format!("loads {text:?}"))
+            } else {
+                Err(format!("does not load {text:?}"))
+            }
+        }
+        Identity::Virtual(class) => {
+            let virtual_of = image
+                .vtables_of(class)
+                .iter()
+                .filter(|vtable| vtable.offset_to_top == 0)
+                .flat_map(|vtable| vtable.slots.iter())
+                .any(|&slot| image.thunk_target(slot) == address);
+            if virtual_of {
+                Ok(format!("{class} virtual"))
+            } else {
+                Err(format!("is not a {class} virtual"))
+            }
+        }
     }
 }
 
-/// Whether the function at `address` loads a string starting with `text`.
-fn loads_string(image: &Image, address: u64, text: &str) -> bool {
+/// Longest string compared with what a function loads.
+const STRING_MAX: usize = 256;
+
+/// Whether the function at `address` loads a string that `matches`.
+fn loads_string(image: &Image, address: u64, matches: impl Fn(&str) -> bool) -> bool {
     let end = image
         .function_end(address)
         .unwrap_or_else(|| address.saturating_add(STRING_WINDOW))
@@ -161,7 +236,7 @@ fn loads_string(image: &Image, address: u64, text: &str) -> bool {
     let mut found = false;
     image.walk(address, end, STRING_INSTRUCTIONS, |event| {
         if let Event::Load { target, .. } = event {
-            found = image.read(target, text.len()) == Some(text.as_bytes());
+            found = image.string_at(target, STRING_MAX).is_some_and(&matches);
         }
         !found
     });

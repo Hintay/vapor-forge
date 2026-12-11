@@ -12,7 +12,7 @@ mod x86;
 
 pub use arm64::Arm64;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
-pub use x86::{X86, X86_64};
+pub use x86::{Win64, X86, X86_64};
 
 /// Where a value came from, as far as a tracer follows it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -235,6 +235,8 @@ pub struct Fact {
     pub byte_swap: bool,
     pub conditional: bool,
     pub ret: bool,
+    /// What a return hands back: the return register's value at `ret`.
+    pub result: Option<Origin>,
     /// Frame-pointer setup or teardown.
     pub frame: bool,
     /// Registers the instruction overwrites.
@@ -481,10 +483,20 @@ pub trait Isa: 'static {
     /// Whether a small class such as `CSteamID` is returned through a
     /// hidden pointer passed as argument 0, rather than in [`Self::RETURN`].
     const CLASS_IN_MEMORY: bool = false;
+    /// Whether a method returns such a class through a hidden pointer
+    /// passed right after `this`, and returns that pointer.
+    const RESULT_AFTER_THIS: bool = false;
 
     /// The facts of every instruction a path from `entry` reaches within
     /// `len` bytes, in address order.
     fn lower(code: &[u8], entry: usize, len: usize) -> Vec<Fact>;
+
+    /// Whether the function at `entry` takes its first arguments in
+    /// registers where the platform's default convention passes them on the
+    /// stack: GCC's regparm(3) local copies on i386.
+    fn regparm(_code: &[u8], _entry: usize) -> bool {
+        false
+    }
 
     /// Whether a direct call or jump in `code` targets `offset`.
     fn has_direct_caller(code: &[u8], offset: usize) -> bool;
@@ -531,6 +543,30 @@ impl Body {
 
     pub fn any(&self, predicate: impl Fn(&Fact) -> bool) -> bool {
         self.facts.iter().any(predicate)
+    }
+
+    /// Whether the body consumes entry argument `argument`: reads it or
+    /// through it, compares it, computes from it or keeps it. Passing it on
+    /// in the register it arrived in does not count, since a register the
+    /// body never touches is indistinguishable from one it forwards.
+    pub fn reads(&self, argument: u8) -> bool {
+        let from = |value: &Value| {
+            value
+                .origin
+                .is_some_and(|origin| origin.into_argument(argument).is_some())
+        };
+        self.any(|fact| {
+            fact.keeps(argument)
+                || fact
+                    .accesses
+                    .iter()
+                    .any(|access| from(&access.base) || from(&access.value))
+                || fact.compare.is_some_and(|compare| {
+                    from(&compare.left)
+                        || matches!(compare.right, Against::Value(right) if from(&right))
+                })
+                || fact.arith.is_some_and(|arith| from(&arith.source))
+        })
     }
 
     pub fn count(&self, predicate: impl Fn(&Fact) -> bool) -> usize {
@@ -601,10 +637,29 @@ impl Body {
     }
 
     /// Whether the value read at `index` is compared with `value`, in the
-    /// same instruction or within three after it.
+    /// same instruction or within three after it, or, for a field of an
+    /// entry argument, within eight after it through register copies.
     pub fn compared_with(&self, index: usize, value: u64) -> bool {
         let matches = |fact: &Fact| fact.compares_constant(value);
-        matches(&self.facts[index]) || self.follows(index, 3, matches)
+        if matches(&self.facts[index]) || self.follows(index, 3, matches) {
+            return true;
+        }
+        let fields: Vec<Origin> = self.facts[index]
+            .loads()
+            .filter_map(|load| match load.address()? {
+                Origin::Argument(argument) => Some(Origin::Field(argument, 0)),
+                Origin::ArgumentPlus(argument, offset) => Some(Origin::Field(argument, offset)),
+                _ => None,
+            })
+            .collect();
+        !fields.is_empty()
+            && self.follows(index, 8, |fact| {
+                matches(fact)
+                    && fact
+                        .compare
+                        .and_then(|compare| compare.left.origin)
+                        .is_some_and(|origin| fields.contains(&origin))
+            })
     }
 
     /// Whether the value read at `index` is checked as a flag, in the same

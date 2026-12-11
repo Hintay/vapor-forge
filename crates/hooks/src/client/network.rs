@@ -248,9 +248,12 @@ fn resolve_work_item_site(targets: &RegistryTargets<'_>, add_work_item: Option<u
     let got = crate::module_targets::unix::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE);
     let mut accepted = candidates.iter().filter_map(|&site| {
         let offset = site.checked_sub(code.base)?;
-        vapor_forge_targets::unix::checks::check(
-            "steamclient",
-            crate::module_targets::unix::PLATFORM,
+        vapor_forge_targets::checks::check(
+            vapor_forge_targets::checks::Site::new(
+                "steamclient",
+                crate::module_targets::unix::PLATFORM,
+                targets.registry,
+            ),
             names::WORK_ITEM_SITE,
             code.bytes,
             offset,

@@ -556,10 +556,11 @@ pub(crate) fn resolve_set_env_string(targets: &impl ModuleTargets) {
     // Builds differ in whether the writer takes a mode flag and a separator,
     // so the convention is read from the function itself. Calling it with the wrong one would hand a
     // five-parameter callee three arguments.
-    #[cfg(target_arch = "aarch64")]
-    let abi = vapor_forge_targets::unix::env_writer::arm64::decode_abi(code.bytes, offset);
-    #[cfg(not(target_arch = "aarch64"))]
-    let abi = vapor_forge_targets::unix::env_writer::decode_abi(usize::BITS, code.bytes, offset);
+    let abi = vapor_forge_targets::unix::env_writer::decode_abi_for(
+        vapor_forge_targets::scan::CodeArch::CURRENT,
+        code.bytes,
+        offset,
+    );
     match abi {
         Some(vapor_forge_targets::unix::env_writer::EnvWriterAbi::KeyValue) => {
             // SAFETY: call_addr is a validated code address of this convention.

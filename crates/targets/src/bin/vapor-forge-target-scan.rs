@@ -2,7 +2,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use vapor_forge_targets::checks::{self, scan_coverage};
 use vapor_forge_targets::elf::ElfImage;
+use vapor_forge_targets::identity;
 use vapor_forge_targets::image::Image;
 use vapor_forge_targets::macho::{is_macho, MachCpu};
 use vapor_forge_targets::recipe::{Locate, Table};
@@ -14,7 +16,6 @@ use vapor_forge_targets::scan::{
     scan_code, CodeArch, CodeView, ModuleScanReport, PatternRef, PatternScanEntry,
 };
 use vapor_forge_targets::unix;
-use vapor_forge_targets::unix::checks::{self, scan_coverage};
 use vapor_forge_targets::unix::proxy_abi;
 
 fn main() {
@@ -370,8 +371,13 @@ fn resolve_and_report(
     patterns: &PatternSet,
 ) -> Result<ModuleScanReport, String> {
     let accept = |bytes: &[u8], name: &str, offset: usize| {
-        checks::find(module, platform, name)
-            .is_some_and(|check| check.accept(bytes, offset).is_some())
+        checks::accept(
+            checks::Site::new(module, platform, &patterns.table),
+            name,
+            bytes,
+            offset,
+        )
+        .is_some()
     };
     let mut report = scan_code(module, path, code, variants, Some(&accept))?;
     let located = locate_recipes(module, data, code, platform, patterns, &report)?;
@@ -487,11 +493,11 @@ fn scan_identity(
     let image = Image::parse(data)?;
     let mut failed = false;
     for (name, offset) in resolved_targets(report) {
-        if !unix::identity::applies(module, name) {
+        if !identity::applies(module, name) {
             continue;
         }
         let label = format!("{name} identity");
-        match unix::identity::check(&image, module, name, code.vaddr + offset as u64) {
+        match identity::check(&image, module, name, code.vaddr + offset as u64) {
             Ok(detail) => println!("  OK   {label:<58} {detail}"),
             Err(error) => {
                 failed = true;
@@ -714,7 +720,12 @@ fn scan_recipe_module(
             .iter()
             .find(|check| check.name == name)
             .map_or(Cow::Borrowed(name), |check| check.label());
-        match checks::check(module, platform, name, code.bytes, offset) {
+        match checks::check(
+            checks::Site::new(module, platform, &patterns.table),
+            name,
+            code.bytes,
+            offset,
+        ) {
             Ok(()) => println!("  OK   {label}"),
             Err(error) => {
                 failed = true;
@@ -799,7 +810,7 @@ fn scan_arm64_steamclient_layouts(
     if let Some(writer) = resolved_at("SetEnvString") {
         report(
             "SetEnvString parameters",
-            env_writer::arm64::decode_abi(bytes, writer - base)
+            env_writer::decode_abi_for(CodeArch::Arm64, bytes, writer - base)
                 .map(|abi| format!("{abi:?}"))
                 .ok_or_else(|| "neither three nor five parameters".to_owned()),
         );
@@ -807,7 +818,7 @@ fn scan_arm64_steamclient_layouts(
     if let Some(loader) = resolved_at("LoadDepotDecryptionKey") {
         report(
             "LoadDepotDecryptionKey key buffer calls",
-            depot_key_loader::arm64::decode(base, bytes, loader)
+            depot_key_loader::decode_for(CodeArch::Arm64, base, bytes, loader)
                 .map(|calls| {
                     format!(
                         "ensure_capacity=0x{:x} seek_put=0x{:x}",
@@ -925,7 +936,7 @@ fn scan_x86_steamclient_layouts(
     if let Some(writer) = resolved_at("SetEnvString") {
         report(
             "SetEnvString parameters",
-            env_writer::decode_abi(bits, bytes, writer - base)
+            env_writer::decode_abi_for(x86_arch(bits), bytes, writer - base)
                 .map(|abi| format!("{abi:?}"))
                 .ok_or_else(|| "neither three nor five parameters".to_owned()),
         );
@@ -933,7 +944,7 @@ fn scan_x86_steamclient_layouts(
     if let Some(loader) = resolved_at("LoadDepotDecryptionKey") {
         report(
             "LoadDepotDecryptionKey key buffer calls",
-            depot_key_loader::decode(bits, base, bytes, loader)
+            depot_key_loader::decode_for(x86_arch(bits), base, bytes, loader)
                 .map(|calls| {
                     format!(
                         "ensure_capacity=0x{:x} seek_put=0x{:x}",
@@ -1106,6 +1117,15 @@ fn scan_proxy_abi<'n>(
         report("IClient public wrapper check", Ok("none".to_owned()));
     }
     failed || !collisions.is_empty()
+}
+
+/// The x86 instruction set of a `bits`-bit build.
+fn x86_arch(bits: u32) -> CodeArch {
+    if bits == 64 {
+        CodeArch::X86_64
+    } else {
+        CodeArch::X86
+    }
 }
 
 #[cfg(test)]

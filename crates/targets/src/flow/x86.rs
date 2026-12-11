@@ -1,5 +1,5 @@
-//! Lowering of traced x86 code: x86_64 System V, and i386 with cdecl or
-//! GCC's regparm(3) for local functions.
+//! Lowering of traced x86 code: x86_64 System V and Microsoft, and i386
+//! with cdecl or GCC's regparm(3) for local functions.
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
@@ -7,10 +7,13 @@ use super::{
     same_constant, Access, AccessKind, Against, Arith, Call, Compare, Fact, Float, Index, Isa, Op,
     Origin, Reg, Value,
 };
-use crate::x86::trace::{self, Step};
+use crate::x86::trace::{self, Convention, Step};
 
 /// x86_64 with the System V calling convention.
 pub struct X86_64;
+
+/// x86_64 with the Microsoft calling convention.
+pub struct Win64;
 
 /// i386 with the System V calling convention: arguments on the stack, or
 /// the first three in registers for a regparm(3) local function.
@@ -21,15 +24,6 @@ const RAX: Reg = 0;
 const RSP: Reg = 4;
 const RBP: Reg = 5;
 
-const ARGUMENTS: [Register; 6] = [
-    Register::RDI,
-    Register::RSI,
-    Register::RDX,
-    Register::RCX,
-    Register::R8,
-    Register::R9,
-];
-
 impl Isa for X86_64 {
     const ALIGN: usize = 1;
     const POINTER: u8 = 8;
@@ -37,9 +31,32 @@ impl Isa for X86_64 {
     const RETURN: Reg = RAX;
 
     fn lower(code: &[u8], entry: usize, len: usize) -> Vec<Fact> {
-        trace::reachable(code, entry, len, 64)
+        trace::reachable(code, entry, len, Convention::SysV64)
             .iter()
-            .map(|step| lower(step, 64, code))
+            .map(|step| lower(step, Convention::SysV64, code))
+            .collect()
+    }
+
+    fn has_direct_caller(code: &[u8], offset: usize) -> bool {
+        has_direct_caller(64, code, offset)
+    }
+
+    fn mentions_constant(code: &[u8], entry: usize, len: usize, value: u64) -> bool {
+        mentions_constant(64, code, entry, len, value)
+    }
+}
+
+impl Isa for Win64 {
+    const ALIGN: usize = 1;
+    const POINTER: u8 = 8;
+    const ARGUMENTS: &'static [Reg] = &[1, 2, 8, 9];
+    const RETURN: Reg = RAX;
+    const RESULT_AFTER_THIS: bool = true;
+
+    fn lower(code: &[u8], entry: usize, len: usize) -> Vec<Fact> {
+        trace::reachable(code, entry, len, Convention::Win64)
+            .iter()
+            .map(|step| lower(step, Convention::Win64, code))
             .collect()
     }
 
@@ -61,10 +78,14 @@ impl Isa for X86 {
     const CLASS_IN_MEMORY: bool = true;
 
     fn lower(code: &[u8], entry: usize, len: usize) -> Vec<Fact> {
-        trace::reachable(code, entry, len, 32)
+        trace::reachable(code, entry, len, Convention::I386)
             .iter()
-            .map(|step| lower(step, 32, code))
+            .map(|step| lower(step, Convention::I386, code))
             .collect()
+    }
+
+    fn regparm(code: &[u8], entry: usize) -> bool {
+        trace::is_regparm(code, entry)
     }
 
     fn has_direct_caller(code: &[u8], offset: usize) -> bool {
@@ -299,7 +320,8 @@ fn memory_access(step: &Step, kind: AccessKind, data: Value) -> Access {
     }
 }
 
-fn lower(step: &Step, bits: u32, code: &[u8]) -> Fact {
+fn lower(step: &Step, convention: Convention, code: &[u8]) -> Fact {
+    let bits = convention.bits();
     let instruction = &step.instruction;
     let mnemonic = instruction.mnemonic();
     let word = (bits / 8) as u8;
@@ -307,27 +329,36 @@ fn lower(step: &Step, bits: u32, code: &[u8]) -> Fact {
     let mut fact = Fact {
         offset: step.offset,
         slots: step.slots.clone(),
-        frame: trace::is_frame_step(instruction) || is_prologue_step(instruction) || pic,
+        frame: trace::is_frame_step(instruction)
+            || is_prologue_step(instruction, convention)
+            || pic,
         ret: mnemonic == Mnemonic::Ret,
         conditional: instruction.flow_control() == FlowControl::ConditionalBranch,
         byte_swap: mnemonic == Mnemonic::Bswap,
         constant: immediate(instruction),
+        result: (mnemonic == Mnemonic::Ret)
+            .then(|| step.origin(Register::RAX))
+            .flatten(),
         ..Fact::default()
     };
-    if bits == 64 {
-        for (position, reg) in ARGUMENTS.iter().enumerate() {
-            fact.arguments[position] = step.origin(*reg);
+    match convention {
+        Convention::SysV64 => {
+            for (position, reg) in convention.argument_registers().iter().enumerate() {
+                fact.arguments[position] = step.origin(*reg);
+            }
         }
-    } else {
-        fact.arguments = outgoing_arguments32(step, code);
+        Convention::Win64 => fact.arguments = outgoing_arguments_win64(step),
+        Convention::I386 => fact.arguments = outgoing_arguments32(step, code),
     }
 
     // Arguments held in a callee-saved register, in a slot below the
-    // return address, or read from their stack slot above it.
-    let callee_saved: &[Register] = if bits == 64 {
-        &trace::CALLEE_SAVED
+    // return address or in the Win64 register home area, or read from their
+    // stack slot above it.
+    let callee_saved = convention.callee_saved();
+    let home = if convention == Convention::Win64 {
+        8..trace::WIN64_STACK_ARGUMENTS
     } else {
-        &trace::CALLEE_SAVED32
+        0..0
     };
     for argument in 0..10u8 {
         let wanted = Some(Origin::Argument(argument));
@@ -335,7 +366,7 @@ fn lower(step: &Step, bits: u32, code: &[u8]) -> Fact {
             || step
                 .slots
                 .iter()
-                .any(|&(slot, origin)| slot < 0 && Some(origin) == wanted)
+                .any(|&(slot, origin)| (slot < 0 || home.contains(&slot)) && Some(origin) == wanted)
         {
             fact.kept |= 1 << argument;
         }
@@ -500,7 +531,7 @@ fn lower(step: &Step, bits: u32, code: &[u8]) -> Fact {
 
 /// Saving or restoring a callee-saved register, or moving the stack
 /// pointer by a constant: function setup and teardown.
-fn is_prologue_step(instruction: &Instruction) -> bool {
+fn is_prologue_step(instruction: &Instruction, convention: Convention) -> bool {
     let register = |operand| {
         (instruction.op_kind(operand) == OpKind::Register)
             .then(|| instruction.op_register(operand).full_register())
@@ -509,12 +540,7 @@ fn is_prologue_step(instruction: &Instruction) -> bool {
         Mnemonic::Push | Mnemonic::Pop => {
             instruction.op0_kind() == OpKind::Register && {
                 let reg = instruction.op0_register();
-                let saved: &[Register] = if reg.size() == 8 {
-                    &trace::CALLEE_SAVED
-                } else {
-                    &trace::CALLEE_SAVED32
-                };
-                saved.contains(&reg)
+                convention.callee_saved().contains(&reg)
             }
         }
         Mnemonic::Add | Mnemonic::Sub => {
@@ -537,6 +563,31 @@ fn is_pic_setup(step: &Step, code: &[u8]) -> bool {
                 Some(Origin::Address(_))
             )
             && instruction.op1_kind() != OpKind::Register)
+}
+
+/// The arguments a Win64 call or tail jump passes: four registers, then
+/// the stack past the register home area, from the stack pointer (a call)
+/// or past the return address (a jump).
+fn outgoing_arguments_win64(step: &Step) -> [Option<Origin>; 8] {
+    let mut arguments = [None; 8];
+    let registers = Convention::Win64.argument_registers();
+    for (position, register) in registers.iter().enumerate() {
+        arguments[position] = step.origin(*register);
+    }
+    let Some(Origin::Stack(sp)) = step.origin(Register::RSP) else {
+        return arguments;
+    };
+    let jump = step.instruction.mnemonic() == Mnemonic::Jmp;
+    let first = sp
+        + if jump {
+            trace::WIN64_STACK_ARGUMENTS
+        } else {
+            0x20
+        };
+    for (position, argument) in arguments.iter_mut().enumerate().skip(registers.len()) {
+        *argument = step.slot(first + 8 * (position - registers.len()) as i64);
+    }
+    arguments
 }
 
 /// The arguments a call or tail jump passes: on i386, in the regparm

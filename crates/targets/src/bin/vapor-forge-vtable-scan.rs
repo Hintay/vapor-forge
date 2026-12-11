@@ -224,7 +224,7 @@ fn print_checks(path: &std::path::Path, bytes: &[u8]) -> Result<bool, String> {
             println!("  SKIP {name:58} leaf");
             continue;
         }
-        match analysis.accepted_functions(name) {
+        match analysis.accepted_functions(module, name, &registry) {
             Ok(accepted) => {
                 failed |= accepted.len() != 1;
                 let status = if accepted.len() == 1 { "OK  " } else { "FAIL" };

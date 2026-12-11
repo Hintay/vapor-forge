@@ -7,13 +7,10 @@
 //! filter its candidates by that check (`predicate = "validated"`), as
 //! several matches of a pattern are settled.
 
-pub mod checks;
 pub mod current_app;
-pub mod cuser_adapter;
 pub mod engine_work_item_site;
 pub mod env_writer;
 pub mod http;
-pub mod identity;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod proxy_abi;
 pub mod vtable_scan;
@@ -22,8 +19,8 @@ use std::cell::RefCell;
 
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
 
-use crate::arg_flow;
 use crate::arm64::{self, Insn};
+use crate::flow::{self, Body};
 use crate::image::{Arch, Image};
 use crate::recipe::{self, Locate, Pick, Table};
 
@@ -112,14 +109,13 @@ impl<'i, 'a, 'c> Analysis<'i, 'a, 'c> {
         companions
     }
 
-    fn arguments_read(&self, function: u64) -> Vec<u8> {
-        let Some((bytes, offset)) = self.code_at(function) else {
-            return Vec::new();
-        };
+    /// The body of `function` as the recipes read it.
+    fn body(&self, function: u64) -> Option<Body> {
+        let (bytes, offset) = self.code_at(function)?;
         match self.image.arch() {
-            Arch::X86 => arg_flow::trace(32, bytes, offset, TRACE_WINDOW).arguments_read,
-            Arch::X86_64 => arg_flow::trace(64, bytes, offset, TRACE_WINDOW).arguments_read,
-            Arch::Arm64 => arm64::arguments_read(bytes, offset, TRACE_WINDOW),
+            Arch::X86 => Body::new::<flow::X86>(bytes, offset, TRACE_WINDOW),
+            Arch::X86_64 => Body::new::<flow::X86_64>(bytes, offset, TRACE_WINDOW),
+            Arch::Arm64 => Body::new::<flow::Arm64>(bytes, offset, TRACE_WINDOW),
         }
     }
 }
@@ -130,8 +126,8 @@ impl<'a> recipe::Host<'a> for Analysis<'_, 'a, '_> {
     }
 
     fn reads_args(&self, function: u64, arguments: &[u8]) -> bool {
-        let read = self.arguments_read(function);
-        arguments.iter().all(|argument| read.contains(argument))
+        self.body(function)
+            .is_some_and(|body| arguments.iter().all(|&argument| body.reads(argument)))
     }
 
     fn adjusts_this(&self, function: u64, subobject: u64) -> bool {
@@ -392,8 +388,13 @@ pub fn scan_recipes(
     };
     let check = |name: &str, address: u64| {
         let offset = offset(address).ok_or("outside the scanned code")?;
-        crate::unix::checks::check(module, platform, name, code.bytes, offset)?;
-        crate::unix::identity::check(&image, module, name, address).map(drop)
+        crate::checks::check(
+            crate::checks::Site::new(module, platform, table),
+            name,
+            code.bytes,
+            offset,
+        )?;
+        crate::identity::check(&image, module, name, address).map(drop)
     };
     let located = locate(&image, table, module, &check, patterns);
     let copies = check_copies(&image, table, module, &check, &located);
@@ -478,6 +479,7 @@ mod tests {
                 module: "steamclient".to_owned(),
                 name: name.to_owned(),
                 locate: parse_locate(locate).unwrap(),
+                check: Default::default(),
             })
             .collect();
         Table::new(entries, &VOCABULARY).unwrap()
@@ -532,12 +534,14 @@ mod tests {
                 module: "steamclient".to_owned(),
                 name: name.to_owned(),
                 locate: parse_locate(locate).unwrap(),
+                check: Default::default(),
             })
             .collect();
         entries.push(Entry {
             module: "steamclient".to_owned(),
             name: "Pinned".to_owned(),
             locate: Locate::Pattern,
+            check: Default::default(),
         });
         let table = Table::new(entries, &VOCABULARY).unwrap();
         let check = |_: &str, _: u64| Ok(());
@@ -635,18 +639,24 @@ mod tests {
         assert!(!analysis.reads_args(at[0], &[0]));
     }
 
+    /// The arm64 argument registers the function at the start of `code` reads.
+    fn arm64_reads(code: &[u8]) -> Vec<u8> {
+        let body = Body::new::<flow::Arm64>(code, 0, TRACE_WINDOW).unwrap();
+        (0..8).filter(|&argument| body.reads(argument)).collect()
+    }
+
     #[test]
     fn reads_arm64_argument_registers() {
         // ldr w8, [x1]; add x0, x2, #1; ret
         let words = [0xB940_0028u32, 0x9100_0440, 0xD65F_03C0];
         let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-        assert_eq!(arm64::arguments_read(&code, 0, TRACE_WINDOW), [1, 2]);
+        assert_eq!(arm64_reads(&code), [1, 2]);
         // mov x0, #1; ret
         let code: Vec<u8> = [0xD280_0020u32, 0xD65F_03C0]
             .iter()
             .flat_map(|word| word.to_le_bytes())
             .collect();
-        assert!(arm64::arguments_read(&code, 0, TRACE_WINDOW).is_empty());
+        assert!(arm64_reads(&code).is_empty());
     }
 
     #[test]
@@ -682,9 +692,9 @@ mod tests {
         };
         // cbz x1, +8; ret; ldr w8, [x2]; ret
         let code = assemble(&[0xB400_0041, 0xD65F_03C0, 0xB940_0048, 0xD65F_03C0]);
-        assert_eq!(arm64::arguments_read(&code, 0, TRACE_WINDOW), [1, 2]);
+        assert_eq!(arm64_reads(&code), [1, 2]);
         // bl +8; ret; ret
         let code = assemble(&[0x9400_0002, 0xD65F_03C0, 0xD65F_03C0]);
-        assert!(arm64::arguments_read(&code, 0, TRACE_WINDOW).is_empty());
+        assert!(arm64_reads(&code).is_empty());
     }
 }

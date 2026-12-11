@@ -1,5 +1,6 @@
 //! Register provenance through x86 code, following branches: System V
-//! x86_64, or i386 cdecl with GCC's regparm(3) registers and PIC base.
+//! and Microsoft x86_64, or i386 cdecl with GCC's regparm(3) registers and
+//! PIC base.
 //!
 //! The x86 counterpart of [`crate::arm64::trace`]: every instruction a
 //! path from the entry reaches inside a window is paired with what each
@@ -27,8 +28,62 @@ const ARGUMENTS: [Register; 6] = [
 /// i386 regparm(3) argument registers, in order.
 const ARGUMENTS32: [Register; 3] = [Register::EAX, Register::EDX, Register::ECX];
 
+/// Microsoft x64 integer argument registers, in order.
+const WIN64_ARGUMENTS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+
+/// Microsoft x64 stack arguments start past the return address and the
+/// 32-byte register home area.
+pub const WIN64_STACK_ARGUMENTS: i64 = 0x28;
+
 /// Arguments read from the stack above the return address.
 const STACK_ARGUMENTS: u8 = 10;
+
+/// The calling convention of traced code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Convention {
+    /// x86_64 System V.
+    SysV64,
+    /// x86_64 Microsoft.
+    Win64,
+    /// i386 cdecl, or GCC's regparm(3) for local functions.
+    I386,
+}
+
+impl Convention {
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::SysV64 | Self::Win64 => 64,
+            Self::I386 => 32,
+        }
+    }
+
+    /// The integer argument registers, in order; i386 regparm(3) ones.
+    pub fn argument_registers(self) -> &'static [Register] {
+        match self {
+            Self::SysV64 => &ARGUMENTS,
+            Self::Win64 => &WIN64_ARGUMENTS,
+            Self::I386 => &ARGUMENTS32,
+        }
+    }
+
+    /// Registers a call may change.
+    fn caller_saved(self) -> &'static [Register] {
+        match self {
+            Self::SysV64 => &CALLER_SAVED,
+            Self::Win64 => &CALLER_SAVED_WIN64,
+            Self::I386 => &CALLER_SAVED32,
+        }
+    }
+
+    /// Registers a callee preserves.
+    pub fn callee_saved(self) -> &'static [Register] {
+        match self {
+            Self::SysV64 => &CALLEE_SAVED,
+            Self::Win64 => &CALLEE_SAVED_WIN64,
+            Self::I386 => &CALLEE_SAVED32,
+        }
+    }
+}
 
 /// Registers a call may change.
 const CALLER_SAVED: [Register; 9] = [
@@ -41,6 +96,29 @@ const CALLER_SAVED: [Register; 9] = [
     Register::R9,
     Register::R10,
     Register::R11,
+];
+
+/// Microsoft x64 registers a call may change.
+const CALLER_SAVED_WIN64: [Register; 7] = [
+    Register::RAX,
+    Register::RCX,
+    Register::RDX,
+    Register::R8,
+    Register::R9,
+    Register::R10,
+    Register::R11,
+];
+
+/// Microsoft x64 registers a callee preserves.
+pub const CALLEE_SAVED_WIN64: [Register; 8] = [
+    Register::RBX,
+    Register::RBP,
+    Register::RDI,
+    Register::RSI,
+    Register::R12,
+    Register::R13,
+    Register::R14,
+    Register::R15,
 ];
 
 /// i386 registers a call may change.
@@ -263,32 +341,42 @@ struct State {
 }
 
 impl State {
-    fn entry(bits: u32, regparm: bool) -> Self {
+    fn entry(convention: Convention, regparm: bool) -> Self {
         let mut state = Self::default();
         state.set(Register::RSP, Some(Origin::Stack(0)));
-        if bits == 32 {
-            // Arguments past the registers sit above the return address.
-            let mut first = 0;
-            if regparm {
-                for (position, register) in ARGUMENTS32.iter().enumerate() {
+        match convention {
+            Convention::I386 => {
+                // Arguments past the registers sit above the return address.
+                let mut first = 0;
+                if regparm {
+                    for (position, register) in ARGUMENTS32.iter().enumerate() {
+                        state.set(*register, Some(Origin::Argument(position as u8)));
+                    }
+                    first = ARGUMENTS32.len() as u8;
+                }
+                for position in first..STACK_ARGUMENTS {
+                    let slot = 4 + 4 * i64::from(position - first);
+                    state.slots.push((slot, 4, Origin::Argument(position)));
+                }
+            }
+            Convention::SysV64 | Convention::Win64 => {
+                let registers = convention.argument_registers();
+                for (position, register) in registers.iter().enumerate() {
                     state.set(*register, Some(Origin::Argument(position as u8)));
                 }
-                first = ARGUMENTS32.len() as u8;
+                // Arguments past the registers sit above the return address,
+                // and on Win64 above the register home area too.
+                let first = registers.len() as u8;
+                let base = if convention == Convention::Win64 {
+                    WIN64_STACK_ARGUMENTS
+                } else {
+                    8
+                };
+                for position in first..STACK_ARGUMENTS {
+                    let slot = base + 8 * i64::from(position - first);
+                    state.slots.push((slot, 8, Origin::Argument(position)));
+                }
             }
-            for position in first..STACK_ARGUMENTS {
-                let slot = 4 + 4 * i64::from(position - first);
-                state.slots.push((slot, 4, Origin::Argument(position)));
-            }
-            return state;
-        }
-        for (position, register) in ARGUMENTS.iter().enumerate() {
-            state.set(*register, Some(Origin::Argument(position as u8)));
-        }
-        // Arguments past the sixth sit above the return address.
-        for position in 6..STACK_ARGUMENTS {
-            state
-                .slots
-                .push((8 * i64::from(position - 5), 8, Origin::Argument(position)));
         }
         state
     }
@@ -497,9 +585,10 @@ fn transfer(
     instruction: &Instruction,
     factory: &mut InstructionInfoFactory,
     mut state: State,
-    bits: u32,
+    convention: Convention,
     code: &[u8],
 ) -> State {
+    let bits = convention.bits();
     let mnemonic = instruction.mnemonic();
     let op0 = instruction.op0_kind();
     let op1 = instruction.op1_kind();
@@ -677,12 +766,7 @@ fn transfer(
     }
 
     if is_call {
-        let clobbered: &[Register] = if bits == 32 {
-            &CALLER_SAVED32
-        } else {
-            &CALLER_SAVED
-        };
-        for &register in clobbered {
+        for &register in convention.caller_saved() {
             state.set(register, None);
         }
         state.set(
@@ -693,7 +777,7 @@ fn transfer(
     state
 }
 
-/// Decode `len` bytes of `bits`-bit code from the function entry at `entry`
+/// Decode `len` bytes of `convention` code from the function entry at `entry`
 /// and work out, for every instruction, the provenance of each register and
 /// stack slot and whether a path from the entry reaches it.
 ///
@@ -701,7 +785,8 @@ fn transfer(
 /// onto a `push rbp`, this function's own included, is a tail call, and a
 /// call or padding never falls through onto one. A call clobbers the caller-saved
 /// registers and leaves its result in `rax`.
-pub fn trace(code: &[u8], entry: usize, len: usize, bits: u32) -> Vec<Step> {
+pub fn trace(code: &[u8], entry: usize, len: usize, convention: Convention) -> Vec<Step> {
+    let bits = convention.bits();
     let Some(window) = code.get(entry..) else {
         return Vec::new();
     };
@@ -716,13 +801,16 @@ pub fn trace(code: &[u8], entry: usize, len: usize, bits: u32) -> Vec<Step> {
         instructions.push(instruction);
     }
 
-    let entry_state = State::entry(bits, bits == 32 && is_regparm(code, entry));
+    let entry_state = State::entry(
+        convention,
+        convention == Convention::I386 && is_regparm(code, entry),
+    );
     // A call whose fall-through meets a branch with another stack pointer
     // does not return: flow again without its fall-through until none is
     // left.
     let mut no_return = Vec::new();
     let states = loop {
-        let (states, found) = flow(&instructions, code, bits, &entry_state, &no_return);
+        let (states, found) = flow(&instructions, code, convention, &entry_state, &no_return);
         if found.is_empty() || no_return.len() > 16 {
             break states;
         }
@@ -756,7 +844,7 @@ pub fn trace(code: &[u8], entry: usize, len: usize, bits: u32) -> Vec<Step> {
 fn flow(
     instructions: &[Instruction],
     code: &[u8],
-    bits: u32,
+    convention: Convention,
     entry: &State,
     no_return: &[usize],
 ) -> (Vec<Option<State>>, Vec<usize>) {
@@ -780,7 +868,7 @@ fn flow(
             continue;
         };
         let instruction = instructions[position];
-        let after = transfer(&instruction, &mut factory, before, bits, code);
+        let after = transfer(&instruction, &mut factory, before, convention, code);
         let call = instruction.mnemonic() == Mnemonic::Call;
         let mut successors = [None, None];
         match instruction.flow_control() {
@@ -857,8 +945,8 @@ fn flow(
 }
 
 /// The steps a path from the entry reaches.
-pub fn reachable(code: &[u8], entry: usize, len: usize, bits: u32) -> Vec<Step> {
-    let mut steps = trace(code, entry, len, bits);
+pub fn reachable(code: &[u8], entry: usize, len: usize, convention: Convention) -> Vec<Step> {
+    let mut steps = trace(code, entry, len, convention);
     steps.retain(|step| step.reachable);
     steps
 }
@@ -889,7 +977,7 @@ mod tests {
             a.pop(rbp)?;
             a.ret()
         });
-        let steps = reachable(&code, 0, code.len(), 64);
+        let steps = reachable(&code, 0, code.len(), Convention::SysV64);
         let store = steps
             .iter()
             .find(|step| {
@@ -918,7 +1006,7 @@ mod tests {
             a.set_label(&mut join)?;
             a.ret()
         });
-        let steps = reachable(&code, 0, code.len(), 64);
+        let steps = reachable(&code, 0, code.len(), Convention::SysV64);
         let ret = steps.last().unwrap();
         assert_eq!(ret.origin(Register::RAX), None);
         assert_eq!(ret.origin(Register::RCX), Some(Origin::Argument(0)));
@@ -934,7 +1022,7 @@ mod tests {
             a.push(rbp)?;
             a.ret()
         });
-        let steps = trace(&code, 0, code.len(), 64);
+        let steps = trace(&code, 0, code.len(), Convention::SysV64);
         assert!(steps.iter().skip(1).all(|step| !step.reachable));
     }
 
@@ -948,7 +1036,7 @@ mod tests {
             a.pop(rbp)?;
             a.ret()
         });
-        let steps = reachable(&code, 0, code.len(), 64);
+        let steps = reachable(&code, 0, code.len(), Convention::SysV64);
         let ret = steps.last().unwrap();
         assert_eq!(ret.origin(Register::RAX), Some(Origin::Argument(6)));
         assert_eq!(ret.origin(Register::RCX), Some(Origin::Argument(7)));
@@ -964,7 +1052,7 @@ mod tests {
             a.pop(rbp)?;
             a.ret()
         });
-        let steps = reachable(&code, 0, code.len(), 64);
+        let steps = reachable(&code, 0, code.len(), Convention::SysV64);
         let compare = steps
             .iter()
             .find(|step| step.instruction.mnemonic() == Mnemonic::Cmp)
@@ -981,7 +1069,7 @@ mod tests {
             a.pop(rbp)?;
             a.ret()
         });
-        let steps = trace(&code, 0, code.len(), 64);
+        let steps = trace(&code, 0, code.len(), Convention::SysV64);
         assert!(steps.iter().skip(1).all(|step| !step.reachable));
     }
 
@@ -1000,7 +1088,7 @@ mod tests {
             a.xor(eax, eax)?;
             a.ret()
         });
-        let steps = trace(&code, 0, code.len(), 64);
+        let steps = trace(&code, 0, code.len(), Convention::SysV64);
         let copy = steps
             .iter()
             .find(|step| {
@@ -1021,8 +1109,35 @@ mod tests {
             a.set_label(&mut data)?;
             a.db(b"text\0")
         });
-        let steps = reachable(&code, 0, code.len(), 64);
+        let steps = reachable(&code, 0, code.len(), Convention::SysV64);
         let data = (steps[0].instruction.len() + 1) as i64;
         assert_eq!(steps[1].origin(Register::RSI), Some(Origin::Address(data)));
+    }
+
+    #[test]
+    fn win64_arguments_arrive_in_registers_then_past_the_home_area() {
+        let code = assemble(|a| {
+            a.mov(qword_ptr(rsp + 8), rcx)?;
+            a.push(rbx)?;
+            a.sub(rsp, 0x20)?;
+            a.mov(rbx, rdx)?;
+            a.mov(rax, qword_ptr(rsp + 0x50))?;
+            a.mov(rcx, qword_ptr(rsp + 0x30))?;
+            a.call(0)?;
+            a.add(rsp, 0x20)?;
+            a.pop(rbx)?;
+            a.ret()
+        });
+        let steps = reachable(&code, 0, code.len(), Convention::Win64);
+        let load = &steps[4];
+        assert_eq!(load.origin(Register::RBX), Some(Origin::Argument(1)));
+        assert_eq!(load.memory_address(), Some(Origin::Stack(0x28)));
+        assert_eq!(load.operand(1), Some(Origin::Argument(4)));
+        // The home-area spill of argument 0 reloads as argument 0.
+        assert_eq!(steps[5].operand(1), Some(Origin::Argument(0)));
+        // rbx survives the call; rcx does not.
+        let after = &steps[7];
+        assert_eq!(after.origin(Register::RBX), Some(Origin::Argument(1)));
+        assert_eq!(after.origin(Register::RCX), None);
     }
 }

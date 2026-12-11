@@ -9,7 +9,7 @@ use super::install::{runtime_snapshot, TICKET_CACHE};
 use vapor_forge_hook_engine::original::detour_or_return;
 
 // ---------------------------------------------------------------------------
-// Detour names (used by resolve_cuser_adapter)
+// Detour names
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------

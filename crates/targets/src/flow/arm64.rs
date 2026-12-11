@@ -405,7 +405,10 @@ fn lower(step: &Step, earlier: &[Step]) -> Fact {
                 slot: target_slot(earlier, rn),
             });
         }
-        Insn::Ret => fact.ret = true,
+        Insn::Ret => {
+            fact.ret = true;
+            fact.result = step.origin(0);
+        }
         Insn::Cbz { rt, .. } => {
             fact.conditional = true;
             fact.compare = Some(Compare {

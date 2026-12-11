@@ -93,8 +93,14 @@ fn resolve_repeated_field(
 ) -> Option<usize> {
     let address =
         crate::module_targets::unix::resolve_target(registry, steamui_code, "steamui", name)?;
-    crate::module_targets::unix::check_resolved_target("steamui", steamui_code, name, address)
-        .then_some(address)
+    crate::module_targets::unix::check_resolved_target(
+        "steamui",
+        steamui_code,
+        name,
+        address,
+        registry,
+    )
+    .then_some(address)
 }
 
 /// Resolve the steamui code region from dyld.

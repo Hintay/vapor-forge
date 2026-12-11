@@ -277,8 +277,8 @@ mod x86_64 {
 
     #[test]
     fn identity_names_the_method_a_proxy_serializes() {
+        use crate::identity;
         use crate::names::PROXY_GET_STEAM_ID;
-        use crate::unix::identity;
 
         let sample = sample();
         let image = image(&sample);

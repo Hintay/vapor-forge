@@ -28,16 +28,7 @@ pub const ITANIUM: Vocabulary = Vocabulary {
 /// decoder yields a structure of several addresses or fields, never one
 /// function address.
 pub const WINDOWS: Vocabulary = Vocabulary {
-    predicates: &[
-        "depot_key_calls",
-        "grow_vector_u32",
-        "locking_account_lookup",
-        "member_copy",
-        "package_lookup",
-        "packet_init_fields",
-        "repeated_field_add",
-        "site_license_rebuild",
-    ],
+    predicates: &[VALIDATED],
     relations: &[
         API_CALL_RESULT_POSTER,
         "callee_given_this",

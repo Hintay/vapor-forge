@@ -46,12 +46,12 @@ fn load_target_registry(module: &str, code: &CodeRegion) -> Option<TargetRegistr
 fn check_hotfix(registry: &TargetRegistry, module: &str, code: &CodeRegion) -> Result<(), String> {
     for name in registry.hotfix_names(module) {
         let address = match registry.get(name) {
-            Some(entry) => resolve_pattern_entry(code, name, &entry)
+            Some(entry) => resolve_pattern_entry(code, name, &entry, registry)
                 .ok_or_else(|| format!("hotfix pattern {name:?} did not resolve uniquely"))?,
             None => located_target(registry, module, code, name)
                 .map_err(|error| format!("hotfix recipe {name:?}: {error}"))?,
         };
-        crate::module_targets::unix::check_target(module, code, name, address)
+        crate::module_targets::unix::check_target(module, code, name, address, registry)
             .map_err(|error| format!("hotfix target {name:?}: {error}"))?;
     }
     Ok(())

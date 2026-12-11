@@ -263,12 +263,12 @@ pub(crate) fn set_key_buffer_calls(
 /// so the caller does not install the hook.
 #[cfg(not(windows))]
 pub(crate) fn resolve_key_buffer_calls(code: &CodeRegion, loader: usize) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    let decoded =
-        vapor_forge_targets::depot_key_loader::arm64::decode(code.base, code.bytes, loader);
-    #[cfg(not(target_arch = "aarch64"))]
-    let decoded =
-        vapor_forge_targets::depot_key_loader::decode(usize::BITS, code.base, code.bytes, loader);
+    let decoded = vapor_forge_targets::depot_key_loader::decode_for(
+        vapor_forge_targets::scan::CodeArch::CURRENT,
+        code.base,
+        code.bytes,
+        loader,
+    );
     match decoded {
         Ok(calls) => {
             info!(
