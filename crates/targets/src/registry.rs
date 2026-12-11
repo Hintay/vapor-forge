@@ -1226,17 +1226,19 @@ mod tests {
     }
 
     #[test]
-    fn registry_finds_embedded() {
-        for architecture in [Architecture::X86, Architecture::X86_64] {
-            let reg = TargetRegistry::embedded_for_target(TableTarget {
-                architecture,
-                binary_family: SteamBinaryFamily::Ordinary,
-            });
-            let lookup = reg
-                .get("CWebSocketConnection::PostDelayedCloseWorkItem")
-                .expect("should find");
-            assert_eq!(lookup.follow(), FollowMode::None);
-            assert!(!lookup.pattern().is_empty());
+    fn shipped_tables_locate_by_recipe() {
+        for architecture in Architecture::ALL {
+            let reg = TargetRegistry::embedded_any_family(architecture);
+            let table = reg.table().expect("shipped table parses");
+            assert!(!table.entries().is_empty(), "{}", architecture.as_str());
+            for entry in table.entries() {
+                assert!(
+                    reg.get(&entry.name).is_none() && !matches!(entry.locate, Locate::Pattern),
+                    "{} {} ships a byte pattern",
+                    architecture.as_str(),
+                    entry.name
+                );
+            }
         }
     }
 
@@ -2051,7 +2053,6 @@ optional = true
     #[test]
     fn a_hotfix_entry_replaces_the_shipped_locator() {
         const OWNERSHIP: &str = "CUser::CheckAppOwnership";
-        const WORK_ITEM: &str = "CWebSocketConnection::PostDelayedCloseWorkItem";
         const INIT: &str = "CNetPacket::Init";
         let x86_64 = Architecture::X86_64;
 
@@ -2068,26 +2069,6 @@ optional = true
             syntax::parse_locate(recipe).unwrap()
         );
         assert!(registry.get(OWNERSHIP).is_none());
-
-        // A recipe in place of a pattern.
-        let registry = hotfix_for(
-            x86_64,
-            &format!(
-                "[steamclient.\"{WORK_ITEM}\"]\nlocate = {{ vtable_ref = \"CWebSocketConnectionDelayedCloseConnectionWorkItem\" }}\n"
-            ),
-        )
-        .unwrap();
-        assert!(registry.get(WORK_ITEM).is_none());
-        assert!(matches!(
-            locate_of(&registry, "steamclient", WORK_ITEM),
-            Locate::Recipe(_)
-        ));
-        let shipped = TargetRegistry::embedded_for_target(registry.target().unwrap());
-        assert!(shipped.get(WORK_ITEM).is_some());
-        assert_eq!(
-            locate_of(&shipped, "steamclient", WORK_ITEM),
-            Locate::Pattern
-        );
 
         // A pattern in place of a recipe; the recipes reading the target read
         // the address the pattern locates.
@@ -2115,9 +2096,9 @@ optional = true
     #[test]
     fn hotfix_entries_equal_to_the_shipped_ones_change_nothing() {
         let registry = hotfix_for(
-            Architecture::X86_64,
+            Architecture::X86,
             "[steamclient.\"CWebSocketConnection::PostDelayedCloseWorkItem\"]\n\
-             follow = \"none\"\npattern = \"83 7F ? 02\"\n\n\
+             locate = { vtable_ref = \"CWebSocketConnectionDelayedCloseConnectionWorkItem\", predicate = \"validated\" }\n\n\
              [steamclient.\"CNetPacket::Init\"]\n\
              locate = { string_ref = \"pubData\", predicate = \"validated\" }\n",
         )

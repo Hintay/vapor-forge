@@ -1,5 +1,7 @@
 //! x86 instruction predicates shared by the iced-based analyses.
 
+pub(crate) mod trace;
+
 use iced_x86::{Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
 /// Target of a direct near `call`.

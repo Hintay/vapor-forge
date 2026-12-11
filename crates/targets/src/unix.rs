@@ -14,6 +14,8 @@ pub mod engine_work_item_site;
 pub mod env_writer;
 pub mod http;
 pub mod identity;
+#[cfg(any(feature = "runtime-semantic", feature = "tools"))]
+pub mod proxy_abi;
 pub mod vtable_scan;
 
 use std::cell::RefCell;

@@ -20,66 +20,125 @@ enum Identity {
         interface: &'static str,
         method: &'static str,
     },
-    /// A method that opens a profiling scope named after itself, and is not
-    /// the IPC proxy wrapper of the same name.
+    /// A method that opens a profiling scope named after itself (the name may
+    /// go on with more detail), and is not
+    /// the IPC proxy wrapper of `interface` when it has one.
     Scope {
         scope: &'static str,
-        interface: &'static str,
+        interface: Option<&'static str>,
     },
     /// A function the hooks read `CSteamApp` objects around.
     SteamApp,
 }
 
-fn identity(module: &str, name: &str) -> Option<Identity> {
-    let proxy = |interface, method| Some(Identity::Proxy { interface, method });
-    match (module, name) {
-        ("steamclient", names::PROXY_GET_STEAM_ID) => proxy("IClientUser", "GetSteamID"),
-        ("steamclient", names::CONFIG_STORE_GET_UINT64) => proxy("IClientConfigStore", "GetUint64"),
-        ("steamclient", names::CONFIG_STORE_SET_UINT64) => proxy("IClientConfigStore", "SetUint64"),
-        ("steamclient", names::IS_CLOUD_ENABLED_FOR_APP) => {
-            proxy("IClientRemoteStorage", "IsCloudEnabledForApp")
-        }
-        ("steamclient", names::SET_CLOUD_ENABLED_FOR_APP) => {
-            proxy("IClientRemoteStorage", "SetCloudEnabledForApp")
-        }
-        ("steamclient", names::IS_CLOUD_ENABLED_FOR_ACCOUNT) => {
-            proxy("IClientRemoteStorage", "IsCloudEnabledForAccount")
-        }
-        ("steamclient", names::IS_APP_DLC_INSTALLED) => Some(Identity::Scope {
-            scope: "IsAppDlcInstalled",
-            interface: "IClientAppManager",
-        }),
-        (
-            "steamui",
-            names::FILL_IN_APP_OVERVIEW | names::IS_VISIBLE_IN_GAMES_LIST | names::GET_APP_BY_ID,
-        ) => Some(Identity::SteamApp),
-        _ => None,
+const fn proxy(interface: &'static str, method: &'static str) -> Identity {
+    Identity::Proxy { interface, method }
+}
+
+const fn scope(scope: &'static str) -> Identity {
+    Identity::Scope {
+        scope,
+        interface: None,
     }
+}
+
+/// Module, target and the identities its address must show.
+const IDENTITIES: &[(&str, &str, &[Identity])] = &[
+    (
+        "steamclient",
+        names::PROXY_GET_STEAM_ID,
+        &[proxy("IClientUser", "GetSteamID")],
+    ),
+    (
+        "steamclient",
+        names::CONFIG_STORE_GET_UINT64,
+        &[proxy("IClientConfigStore", "GetUint64")],
+    ),
+    (
+        "steamclient",
+        names::CONFIG_STORE_SET_UINT64,
+        &[proxy("IClientConfigStore", "SetUint64")],
+    ),
+    (
+        "steamclient",
+        names::IS_CLOUD_ENABLED_FOR_APP,
+        &[proxy("IClientRemoteStorage", "IsCloudEnabledForApp")],
+    ),
+    (
+        "steamclient",
+        names::SET_CLOUD_ENABLED_FOR_APP,
+        &[proxy("IClientRemoteStorage", "SetCloudEnabledForApp")],
+    ),
+    (
+        "steamclient",
+        names::IS_CLOUD_ENABLED_FOR_ACCOUNT,
+        &[proxy("IClientRemoteStorage", "IsCloudEnabledForAccount")],
+    ),
+    (
+        "steamclient",
+        names::IS_APP_DLC_INSTALLED,
+        &[Identity::Scope {
+            scope: "IsAppDlcInstalled",
+            interface: Some("IClientAppManager"),
+        }],
+    ),
+    (
+        "steamui",
+        names::FILL_IN_APP_OVERVIEW,
+        &[scope(names::FILL_IN_APP_OVERVIEW), Identity::SteamApp],
+    ),
+    (
+        "steamui",
+        names::IS_VISIBLE_IN_GAMES_LIST,
+        &[scope("IsVisibleInGamesList"), Identity::SteamApp],
+    ),
+    (
+        "steamui",
+        names::GET_APP_BY_ID,
+        &[scope(names::GET_APP_BY_ID), Identity::SteamApp],
+    ),
+    (
+        "steamui",
+        names::BUILD_COMPLETE,
+        &[scope(names::BUILD_COMPLETE)],
+    ),
+];
+
+fn identity(module: &str, name: &str) -> &'static [Identity] {
+    IDENTITIES
+        .iter()
+        .find(|&&(table_module, target, _)| table_module == module && target == name)
+        .map_or(&[], |&(_, _, identities)| identities)
 }
 
 /// Whether target `name` of `module` has an identity check.
 pub fn applies(module: &str, name: &str) -> bool {
-    identity(module, name).is_some()
+    !identity(module, name).is_empty()
 }
 
 /// Check the identity of target `name` of `module` at image address
 /// `address`; the result describes what was found. Targets without an
 /// identity check pass.
 pub fn check(image: &Image, module: &str, name: &str, address: u64) -> Result<String, String> {
-    match identity(module, name) {
-        None => Ok(String::new()),
-        Some(Identity::Proxy { interface, method }) => {
-            match image.decode_wrapper(address, interface) {
-                Some((found, _)) if found == method => {
-                    Ok(format!("serializes {interface}::{method}"))
+    let found = identity(module, name)
+        .iter()
+        .map(|identity| check_one(image, identity, address))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(found.join(", "))
+}
+
+fn check_one(image: &Image, identity: &Identity, address: u64) -> Result<String, String> {
+    match *identity {
+        Identity::Proxy { interface, method } => match image.decode_wrapper(address, interface) {
+            Some((found, _)) if found == method => Ok(format!("serializes {interface}::{method}")),
+            Some((found, _)) => Err(format!("serializes {interface}::{found}, not {method}")),
+            None => Err(format!("is not an {interface} proxy wrapper")),
+        },
+        Identity::Scope { scope, interface } => {
+            if let Some(interface) = interface {
+                if image.decode_wrapper(address, interface).is_some() {
+                    return Err(format!("is the {interface} proxy wrapper"));
                 }
-                Some((found, _)) => Err(format!("serializes {interface}::{found}, not {method}")),
-                None => Err(format!("is not an {interface} proxy wrapper")),
-            }
-        }
-        Some(Identity::Scope { scope, interface }) => {
-            if image.decode_wrapper(address, interface).is_some() {
-                return Err(format!("is the {interface} proxy wrapper"));
             }
             if loads_string(image, address, scope) {
                 Ok(format!("opens the {scope} scope"))
@@ -87,13 +146,13 @@ pub fn check(image: &Image, module: &str, name: &str, address: u64) -> Result<St
                 Err(format!("does not open the {scope} scope"))
             }
         }
-        Some(Identity::SteamApp) => {
+        Identity::SteamApp => {
             steam_app::check_layout(image).map(|()| "CSteamApp field offsets".to_owned())
         }
     }
 }
 
-/// Whether the function at `address` loads the string `text`.
+/// Whether the function at `address` loads a string starting with `text`.
 fn loads_string(image: &Image, address: u64, text: &str) -> bool {
     let end = image
         .function_end(address)
@@ -102,7 +161,7 @@ fn loads_string(image: &Image, address: u64, text: &str) -> bool {
     let mut found = false;
     image.walk(address, end, STRING_INSTRUCTIONS, |event| {
         if let Event::Load { target, .. } = event {
-            found = image.string_at(target, text.len()) == Some(text);
+            found = image.read(target, text.len()) == Some(text.as_bytes());
         }
         !found
     });

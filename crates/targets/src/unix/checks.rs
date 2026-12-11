@@ -6,14 +6,14 @@
 
 #[macro_use]
 mod ipc;
-pub mod arm64;
-pub mod x86;
+mod flow;
 
 use std::borrow::Cow;
 
+use crate::flow::{Arm64, X86, X86_64};
 use crate::registry::Architecture;
 use crate::scan::{group_variants, PatternRef};
-use x86::Isa;
+use flow::Platform;
 
 /// Body check of one pattern entry.
 pub struct BodyCheck {
@@ -137,10 +137,10 @@ impl Evidence {
 /// its targets are checked by [`crate::windows`].
 pub fn table(module: &str, platform: Architecture) -> &'static [BodyCheck] {
     match platform {
-        Architecture::X86 => x86::table(module, Isa::X86),
-        Architecture::X86_64 => x86::table(module, Isa::X86_64),
-        Architecture::MacosArm64 => arm64::table(module, arm64::Platform::Macos),
-        Architecture::LinuxArm64 => arm64::table(module, arm64::Platform::Linux),
+        Architecture::X86 => flow::table::<X86>(module, Platform::Linux),
+        Architecture::X86_64 => flow::table::<X86_64>(module, Platform::Linux),
+        Architecture::MacosArm64 => flow::table::<Arm64>(module, Platform::Macos),
+        Architecture::LinuxArm64 => flow::table::<Arm64>(module, Platform::Linux),
         Architecture::Win64 => &[],
     }
 }
@@ -177,19 +177,11 @@ pub fn check(
     code: &[u8],
     offset: usize,
 ) -> Result<(), String> {
-    match platform {
-        Architecture::X86 => x86::check(module, Isa::X86, name, code, offset),
-        Architecture::X86_64 => x86::check(module, Isa::X86_64, name, code, offset),
-        _ => check_registered(table(module, platform), name, code, offset),
-    }
+    check_registered(table(module, platform), name, code, offset)
 }
 
 pub fn has_check(module: &str, platform: Architecture, name: &str) -> bool {
-    match platform {
-        Architecture::X86 => x86::has_check(module, Isa::X86, name),
-        Architecture::X86_64 => x86::has_check(module, Isa::X86_64, name),
-        _ => find(module, platform, name).is_some(),
-    }
+    find(module, platform, name).is_some()
 }
 
 /// Report every pattern group of `module` that has no check.

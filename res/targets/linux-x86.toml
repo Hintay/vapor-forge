@@ -91,8 +91,7 @@ locate = { string_ref = "Failed to create first worker thread in AddWorkItem()" 
 
 # Read, not hooked.
 [steamclient."CWebSocketConnection::PostDelayedCloseWorkItem"]
-follow = "none"
-pattern = "83 7E ? 02 75 ? 80 BE ? ? 00 00 00"
+locate = { vtable_ref = "CWebSocketConnectionDelayedCloseConnectionWorkItem", predicate = "validated" }
 
 [steamclient."CHTTPRequestJob::Start"]
 locate = { string_ref = ["threaded work (proxy/dns)", "checking cache"] }

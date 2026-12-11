@@ -22,200 +22,108 @@ const ARM64_LOOKUP_WINDOW: usize = 0x100;
 /// Bytes read from a config-store wrapper for its ABI.
 const CONFIG_STORE_WINDOW: usize = 0x240;
 
-/// A steamclient check list for one x86 bitness, followed by the IPC
-/// wrappers and interface methods.
-macro_rules! with_ipc_checks_x86 {
-    ($bits:literal; $($check:expr),* $(,)?) => {
-        &[
-            $($check,)*
-            BodyCheck::new(
-                "IClientUserMap::GetSteamID",
-                |code, offset| $crate::unix::checks::ipc::proxy_wrapper_x86($bits, code, offset),
-                "this + method hash + serializing call",
-            ),
-            BodyCheck::new(
-                "IClientConfigStoreMap::GetUint64",
-                |code, offset| {
-                    $crate::unix::checks::ipc::config_store_x86(
-                        $bits,
-                        code,
-                        offset,
-                        $crate::unix::vtable_scan::ConfigStoreUint64Method::Get,
-                    )
-                },
-                "store/key/value arguments + uint64 serialization",
-            ),
-            BodyCheck::new(
-                "IClientConfigStoreMap::SetUint64",
-                |code, offset| {
-                    $crate::unix::checks::ipc::config_store_x86(
-                        $bits,
-                        code,
-                        offset,
-                        $crate::unix::vtable_scan::ConfigStoreUint64Method::Set,
-                    )
-                },
-                "store/key/value arguments + uint64 serialization",
-            ),
-            BodyCheck::new(
-                "IClientRemoteStorageMap::IsCloudEnabledForApp",
-                |code, offset| $crate::unix::checks::ipc::proxy_wrapper_x86($bits, code, offset),
-                "this + method hash + serializing call",
-            ),
-            BodyCheck::new(
-                "IClientRemoteStorageMap::SetCloudEnabledForApp",
-                |code, offset| $crate::unix::checks::ipc::proxy_wrapper_x86($bits, code, offset),
-                "this + method hash + serializing call",
-            ),
-            BodyCheck::new(
-                "IClientRemoteStorageMap::IsCloudEnabledForAccount",
-                |code, offset| $crate::unix::checks::ipc::proxy_wrapper_x86($bits, code, offset),
-                "this + method hash + serializing call",
-            ),
-            BodyCheck::new(
-                "IClientAppManager::IsAppDlcInstalled",
-                |code, offset| $crate::unix::checks::ipc::dlc_installed_x86($bits, code, offset),
-                "reads the app and DLC ids",
-            ),
-            BodyCheck::new(
-                "IClientAppManager::BIsDlcEnabled",
-                |code, offset| $crate::unix::checks::ipc::dlc_enabled_x86($bits, code, offset),
-                "clears the out flag + compares the app and DLC ids",
-            ),
-            BodyCheck::new(
-                "CSteamEngine::GetAppID",
-                |code, offset| $crate::unix::checks::ipc::member_lookup_x86($bits, code, offset),
-                "leaf pipe lookup through this, -1 for a free slot",
-            ),
-            BodyCheck::new(
-                "CUser::GetSteamID",
-                |code, offset| $crate::unix::checks::ipc::get_steam_id_x86($bits, code, offset),
-                "member copy + return",
-            ),
-            BodyCheck::new(
-                "IClientUser::RequiresLegacyCDKey",
-                |code, offset| $crate::unix::checks::ipc::requires_legacy_cdkey_x86($bits, code, offset),
-                "clears the has-key flag",
-            ),
-            BodyCheck::new(
-                "IClientUser::GetAppOwnershipTicketExtendedData",
-                |code, offset| $crate::unix::checks::ipc::ticket_ext_data_x86($bits, code, offset),
-                "ticket lookup + size check",
-            ),
-            BodyCheck::new(
-                "IClientUser::BUpdateAppOwnershipTicket",
-                |code, offset| $crate::unix::checks::ipc::update_ticket_x86($bits, code, offset),
-                "stale flag + logon state + unset request",
-            ),
-            BodyCheck::new(
-                "IClientUser::GetEncryptedAppTicket",
-                |code, offset| $crate::unix::checks::ipc::get_encrypted_ticket_x86($bits, code, offset),
-                "encrypted-ticket map lookup",
-            ),
-            BodyCheck::new(
-                "CUser::IsUserSubscribedAppInTicket",
-                |code, offset| $crate::unix::checks::ipc::ticket_check_x86($bits, code, offset),
-                "status filter + license results",
-            ),
-        ]
-    };
+/// The IPC wrapper and interface method checks of one architecture.
+pub(crate) trait Ipc {
+    fn proxy_wrapper(code: &[u8], offset: usize) -> Option<Evidence>;
+    fn config_store(
+        code: &[u8],
+        offset: usize,
+        method: ConfigStoreUint64Method,
+    ) -> Option<Evidence>;
+    fn dlc_installed(code: &[u8], offset: usize) -> Option<Evidence>;
+    fn dlc_enabled(code: &[u8], offset: usize) -> Option<Evidence>;
+    fn member_lookup(code: &[u8], offset: usize) -> Option<Evidence>;
+    fn requires_legacy_cdkey(code: &[u8], offset: usize) -> Option<Evidence>;
 }
 
-/// An arm64 steamclient check list, followed by the IPC wrappers and
-/// interface methods.
-macro_rules! with_ipc_checks_arm64 {
-    ($($check:expr),* $(,)?) => {
-        &[
-            $($check,)*
-            BodyCheck::new(
-                "IClientUserMap::GetSteamID",
-                $crate::unix::checks::ipc::proxy_wrapper_arm64,
-                "this + method hash + serializing call",
-            ),
-            BodyCheck::new(
-                "IClientConfigStoreMap::GetUint64",
-                |code, offset| {
-                    $crate::unix::checks::ipc::config_store_arm64(
-                        code,
-                        offset,
-                        $crate::unix::vtable_scan::ConfigStoreUint64Method::Get,
-                    )
-                },
-                "store/key/value arguments + uint64 serialization",
-            ),
-            BodyCheck::new(
-                "IClientConfigStoreMap::SetUint64",
-                |code, offset| {
-                    $crate::unix::checks::ipc::config_store_arm64(
-                        code,
-                        offset,
-                        $crate::unix::vtable_scan::ConfigStoreUint64Method::Set,
-                    )
-                },
-                "store/key/value arguments + uint64 serialization",
-            ),
-            BodyCheck::new(
-                "IClientRemoteStorageMap::IsCloudEnabledForApp",
-                $crate::unix::checks::ipc::proxy_wrapper_arm64,
-                "this + method hash + serializing call",
-            ),
-            BodyCheck::new(
-                "IClientRemoteStorageMap::SetCloudEnabledForApp",
-                $crate::unix::checks::ipc::proxy_wrapper_arm64,
-                "this + method hash + serializing call",
-            ),
-            BodyCheck::new(
-                "IClientRemoteStorageMap::IsCloudEnabledForAccount",
-                $crate::unix::checks::ipc::proxy_wrapper_arm64,
-                "this + method hash + serializing call",
-            ),
-            BodyCheck::new(
-                "IClientAppManager::IsAppDlcInstalled",
-                $crate::unix::checks::ipc::dlc_installed_arm64,
-                "reads the app and DLC ids",
-            ),
-            BodyCheck::new(
-                "IClientAppManager::BIsDlcEnabled",
-                $crate::unix::checks::ipc::dlc_enabled_arm64,
-                "clears the out flag + compares the app and DLC ids",
-            ),
-            BodyCheck::new(
-                "CSteamEngine::GetAppID",
-                $crate::unix::checks::ipc::member_lookup_arm64,
-                "leaf pipe lookup through this, -1 for a free slot",
-            ),
-            BodyCheck::new(
-                "CUser::GetSteamID",
-                $crate::unix::checks::ipc::get_steam_id_arm64,
-                "member copy + return",
-            ),
-            BodyCheck::new(
-                "IClientUser::RequiresLegacyCDKey",
-                $crate::unix::checks::ipc::requires_legacy_cdkey_arm64,
-                "clears the has-key flag",
-            ),
-            BodyCheck::new(
-                "IClientUser::GetAppOwnershipTicketExtendedData",
-                $crate::unix::checks::ipc::ticket_ext_data_arm64,
-                "keeps the buffer and out-parameters",
-            ),
-            BodyCheck::new(
-                "IClientUser::BUpdateAppOwnershipTicket",
-                $crate::unix::checks::ipc::update_ticket_arm64,
-                "keeps the app + tests the stale flag",
-            ),
-            BodyCheck::new(
-                "IClientUser::GetEncryptedAppTicket",
-                $crate::unix::checks::ipc::get_encrypted_ticket_arm64,
-                "null check + keeps the arguments",
-            ),
-            BodyCheck::new(
-                "CUser::IsUserSubscribedAppInTicket",
-                $crate::unix::checks::ipc::ticket_check_arm64,
-                "status filter + license results",
-            ),
-        ]
-    };
+impl Ipc for crate::flow::Arm64 {
+    fn proxy_wrapper(code: &[u8], offset: usize) -> Option<Evidence> {
+        proxy_wrapper_arm64(code, offset)
+    }
+
+    fn config_store(
+        code: &[u8],
+        offset: usize,
+        method: ConfigStoreUint64Method,
+    ) -> Option<Evidence> {
+        config_store_arm64(code, offset, method)
+    }
+
+    fn dlc_installed(code: &[u8], offset: usize) -> Option<Evidence> {
+        dlc_installed_arm64(code, offset)
+    }
+
+    fn dlc_enabled(code: &[u8], offset: usize) -> Option<Evidence> {
+        dlc_enabled_arm64(code, offset)
+    }
+
+    fn member_lookup(code: &[u8], offset: usize) -> Option<Evidence> {
+        member_lookup_arm64(code, offset)
+    }
+
+    fn requires_legacy_cdkey(code: &[u8], offset: usize) -> Option<Evidence> {
+        requires_legacy_cdkey_arm64(code, offset)
+    }
+}
+
+impl Ipc for crate::flow::X86_64 {
+    fn proxy_wrapper(code: &[u8], offset: usize) -> Option<Evidence> {
+        proxy_wrapper_x86(64, code, offset)
+    }
+
+    fn config_store(
+        code: &[u8],
+        offset: usize,
+        method: ConfigStoreUint64Method,
+    ) -> Option<Evidence> {
+        config_store_x86(64, code, offset, method)
+    }
+
+    fn dlc_installed(code: &[u8], offset: usize) -> Option<Evidence> {
+        dlc_installed_x86(64, code, offset)
+    }
+
+    fn dlc_enabled(code: &[u8], offset: usize) -> Option<Evidence> {
+        dlc_enabled_x86(64, code, offset)
+    }
+
+    fn member_lookup(code: &[u8], offset: usize) -> Option<Evidence> {
+        member_lookup_x86(64, code, offset)
+    }
+
+    fn requires_legacy_cdkey(code: &[u8], offset: usize) -> Option<Evidence> {
+        requires_legacy_cdkey_x86(64, code, offset)
+    }
+}
+
+impl Ipc for crate::flow::X86 {
+    fn proxy_wrapper(code: &[u8], offset: usize) -> Option<Evidence> {
+        proxy_wrapper_x86(32, code, offset)
+    }
+
+    fn config_store(
+        code: &[u8],
+        offset: usize,
+        method: ConfigStoreUint64Method,
+    ) -> Option<Evidence> {
+        config_store_x86(32, code, offset, method)
+    }
+
+    fn dlc_installed(code: &[u8], offset: usize) -> Option<Evidence> {
+        dlc_installed_x86(32, code, offset)
+    }
+
+    fn dlc_enabled(code: &[u8], offset: usize) -> Option<Evidence> {
+        dlc_enabled_x86(32, code, offset)
+    }
+
+    fn member_lookup(code: &[u8], offset: usize) -> Option<Evidence> {
+        member_lookup_x86(32, code, offset)
+    }
+
+    fn requires_legacy_cdkey(code: &[u8], offset: usize) -> Option<Evidence> {
+        requires_legacy_cdkey_x86(32, code, offset)
+    }
 }
 
 /// A proxy wrapper reads `this` (the IPC object) and, before it returns,
@@ -631,17 +539,6 @@ pub(crate) fn member_lookup_arm64(code: &[u8], offset: usize) -> Option<Evidence
     ]))
 }
 
-/// `CUser::GetSteamID` copies the account's CSteamID member and returns it.
-pub(crate) fn get_steam_id_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
-    let shape = crate::unix::cuser_adapter::validate_get_steam_id(code, offset, bits);
-    Some(Evidence::required([("member copy and return", shape)]))
-}
-
-pub(crate) fn get_steam_id_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
-    let shape = crate::unix::cuser_adapter::arm64::validate_get_steam_id(code, offset);
-    Some(Evidence::required([("member copy and return", shape)]))
-}
-
 /// `CUser::RequiresLegacyCDKey(this, app, has_key)` clears `*has_key` before
 /// it can return.
 pub(crate) fn requires_legacy_cdkey_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
@@ -652,54 +549,6 @@ pub(crate) fn requires_legacy_cdkey_x86(bits: u32, code: &[u8], offset: usize) -
 pub(crate) fn requires_legacy_cdkey_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
     let clears = crate::unix::cuser_adapter::arm64::validate_requires_legacy_cdkey(code, offset);
     Some(Evidence::required([("has-key flag cleared", clears)]))
-}
-
-/// The ticket functions of `CUser`'s `IClientUser` implementation, checked
-/// whichever `this` they receive.
-pub(crate) fn ticket_ext_data_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
-    let shape = crate::unix::cuser_adapter::validate_ticket_ext_data(code, offset, bits);
-    Some(Evidence::required([("ticket lookup + size check", shape)]))
-}
-
-pub(crate) fn ticket_ext_data_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
-    let shape = crate::unix::cuser_adapter::arm64::validate_ticket_ext_data(code, offset);
-    Some(Evidence::required([("ticket lookup + size check", shape)]))
-}
-
-pub(crate) fn update_ticket_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
-    let shape = crate::unix::cuser_adapter::validate_update_ticket(code, offset, bits);
-    Some(Evidence::required([("update ticket shape", shape)]))
-}
-
-pub(crate) fn update_ticket_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
-    let shape = crate::unix::cuser_adapter::arm64::validate_update_ticket(code, offset);
-    Some(Evidence::required([("update ticket shape", shape)]))
-}
-
-pub(crate) fn get_encrypted_ticket_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
-    let shape = crate::unix::cuser_adapter::validate_get_encrypted_ticket(code, offset, bits);
-    Some(Evidence::required([("encrypted-ticket lookup", shape)]))
-}
-
-pub(crate) fn get_encrypted_ticket_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
-    let shape = crate::unix::cuser_adapter::arm64::validate_get_encrypted_ticket(code, offset);
-    Some(Evidence::required([("encrypted-ticket lookup", shape)]))
-}
-
-pub(crate) fn ticket_check_x86(bits: u32, code: &[u8], offset: usize) -> Option<Evidence> {
-    let shape = crate::unix::cuser_adapter::validate_ticket_check(code, offset, bits);
-    Some(Evidence::required([(
-        "status filter and license results",
-        shape,
-    )]))
-}
-
-pub(crate) fn ticket_check_arm64(code: &[u8], offset: usize) -> Option<Evidence> {
-    let shape = crate::unix::cuser_adapter::arm64::validate_ticket_check(code, offset);
-    Some(Evidence::required([(
-        "status filter and license results",
-        shape,
-    )]))
 }
 
 #[cfg(test)]

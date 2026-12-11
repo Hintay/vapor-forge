@@ -826,25 +826,7 @@ pub fn decode(word: u32, pc: i64) -> Insn {
 /// image's relocations.
 pub type GotReader<'a> = &'a dyn Fn(usize) -> Option<usize>;
 
-/// Where a register's value came from, as far as straight-line copies show.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Origin {
-    /// The value of argument register `x<n>` at function entry.
-    Argument(u8),
-    Constant(u64),
-    /// The value returned by the call at this byte offset.
-    Returned(usize),
-    /// Entry argument `x<n>` plus a constant: a pointer into the argument.
-    ArgumentPlus(u8, u64),
-    /// `sp + offset`: the address of a stack slot.
-    Stack(i64),
-    /// An image offset formed by ADRP and later immediate adds: the address
-    /// of a string, a global or a code location in the traced image.
-    Address(i64),
-    /// A pointer-sized value loaded from entry argument `x<n>` plus an
-    /// offset: a field of the argument's object.
-    Field(u8, u64),
-}
+pub use crate::flow::Origin;
 
 /// One decoded instruction with the register provenance in effect before it.
 #[derive(Clone, Debug)]
@@ -1149,7 +1131,7 @@ fn transfer(word: u32, insn: Insn, mut state: Provenance, offset: usize) -> Prov
             rt,
             rn,
             offset,
-            size: 8,
+            size: 4 | 8,
             simd: false,
             ..
         } => Some((

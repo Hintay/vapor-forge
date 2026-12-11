@@ -87,10 +87,8 @@ locate = { callee_of = "CCMConnection::RecvPkt", depth = 3, predicate = "validat
 [steamclient."CWorkThreadPool::AddWorkItem"]
 locate = { string_ref = "Failed to create first worker thread in AddWorkItem()" }
 
-# Read, not hooked.
 [steamclient."CWebSocketConnection::PostDelayedCloseWorkItem"]
-follow = "none"
-pattern = "83 7F ? 02"
+locate = { vtable_ref = "CWebSocketConnectionDelayedCloseConnectionWorkItem", predicate = "validated" }
 
 [steamclient."CHTTPRequestJob::Start"]
 locate = { string_ref = ["threaded work (proxy/dns)", "checking cache"] }

@@ -17,6 +17,7 @@ mod code_search;
 pub mod depot_key_loader;
 pub mod elf;
 pub mod elf_module;
+pub mod flow;
 pub mod function_starts;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod image;

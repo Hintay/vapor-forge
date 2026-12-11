@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use serde_json::json;
-use vapor_forge_targets::unix::vtable_scan::{scan_file, DEFAULT_INTERFACES};
+use vapor_forge_targets::unix::vtable_scan::{scan_image, DEFAULT_INTERFACES};
 
 fn main() {
     if let Err(error) = run() {
@@ -28,14 +28,18 @@ fn run() -> Result<(), String> {
             }
             continue;
         }
-        let report = scan_file(path, interfaces.as_deref())?;
+        let image = vapor_forge_targets::image::Image::parse(&bytes)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let report = scan_image(&image, &path.display().to_string(), interfaces.as_deref());
         if report
             .interfaces
             .iter()
             .any(|interface| interface.name == "IClientConfigStore")
         {
-            vapor_forge_targets::unix::vtable_scan::validate_config_store_uint64_abi(path, &report)
-                .map_err(|error| format!("{}: {error}", path.display()))?;
+            vapor_forge_targets::unix::vtable_scan::validate_config_store_uint64_abi(
+                &image, &report,
+            )
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         }
         reports.push(report);
     }
@@ -541,10 +545,11 @@ fn config_store_summary(
         .iter()
         .any(|interface| interface.name == "IClientConfigStore")
         .then(|| {
-            vapor_forge_targets::unix::vtable_scan::validate_config_store_uint64_abi(
-                &PathBuf::from(&report.path),
-                report,
-            )
-            .expect("config-store semantics were validated before reporting")
+            let data = std::fs::read(PathBuf::from(&report.path))
+                .expect("the scanned file is still readable");
+            let image = vapor_forge_targets::image::Image::parse(&data)
+                .expect("the scanned file still parses");
+            vapor_forge_targets::unix::vtable_scan::validate_config_store_uint64_abi(&image, report)
+                .expect("config-store semantics were validated before reporting")
         })
 }

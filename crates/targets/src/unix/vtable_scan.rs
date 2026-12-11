@@ -129,13 +129,21 @@ impl ConfigStoreUint64AbiEvidence {
 /// class the image names.
 #[cfg(any(feature = "tools", feature = "runtime-semantic"))]
 pub fn scan_file(path: &Path, interfaces: Option<&[String]>) -> Result<VtableScanReport, String> {
-    use crate::image::Image;
-
     let data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let image = Image::parse(&data)?;
+    let image = crate::image::Image::parse(&data)?;
+    Ok(scan_image(&image, &path.display().to_string(), interfaces))
+}
+
+/// [`scan_file`] for an image already parsed; `path` only labels the report.
+#[cfg(any(feature = "tools", feature = "runtime-semantic"))]
+pub fn scan_image(
+    image: &crate::image::Image<'_>,
+    path: &str,
+    interfaces: Option<&[String]>,
+) -> VtableScanReport {
     let names = match interfaces {
         Some(names) => names.to_vec(),
-        None => proxy_interfaces(&image),
+        None => proxy_interfaces(image),
     };
     let mut found = Vec::new();
     for name in names {
@@ -172,12 +180,12 @@ pub fn scan_file(path: &Path, interfaces: Option<&[String]>) -> Result<VtableSca
         });
     }
     found.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(VtableScanReport {
-        path: path.display().to_string(),
+    VtableScanReport {
+        path: path.to_owned(),
         format: image.format_label(),
         candidate_count: found.len(),
         interfaces: found,
-    })
+    }
 }
 
 /// Interfaces with an Itanium-named proxy class, `<len>IClient<Name>Map`.
@@ -410,11 +418,9 @@ pub fn config_store_uint64_wrapper_evidence(
 
 #[cfg(any(feature = "tools", feature = "runtime-semantic"))]
 pub fn validate_config_store_uint64_abi(
-    path: &Path,
+    image: &crate::image::Image<'_>,
     report: &VtableScanReport,
 ) -> Result<ConfigStoreUint64AbiSummary, String> {
-    let data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let image = crate::image::Image::parse(&data)?;
     let interface = report
         .interfaces
         .iter()

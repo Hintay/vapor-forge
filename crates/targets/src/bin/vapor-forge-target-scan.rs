@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use vapor_forge_targets::elf::{ElfImage, ExecutableSegment};
+use vapor_forge_targets::elf::ElfImage;
 use vapor_forge_targets::image::Image;
 use vapor_forge_targets::macho::is_macho;
 use vapor_forge_targets::recipe::{Locate, Table};
@@ -11,19 +11,11 @@ use vapor_forge_targets::registry::{
     RuntimePatternEntry, SteamBinaryFamily, TableTarget, TargetRegistry,
 };
 use vapor_forge_targets::scan::{
-    scan_code, CodeView, ModuleScanReport, PatternRef, PatternScanEntry,
+    scan_code, CodeArch, CodeView, ModuleScanReport, PatternRef, PatternScanEntry,
 };
 use vapor_forge_targets::unix;
-use vapor_forge_targets::unix::checks::{
-    self, scan_coverage,
-    x86::report::{
-        scan_config_store_uint64_wrapper_abi, scan_cuser_stats_adapters,
-        scan_steamclient32_layouts, scan_steamclient64_layouts, scan_steamui32_layouts,
-        scan_steamui64_layouts, scan_user_stats_wrapper_abi,
-    },
-    x86::Isa,
-};
-use vapor_forge_targets::unix::vtable_scan::{self, ElfClass};
+use vapor_forge_targets::unix::checks::{self, scan_coverage};
+use vapor_forge_targets::unix::proxy_abi;
 
 fn main() {
     if let Err(error) = run() {
@@ -356,56 +348,7 @@ fn scan_module(module: &str, path: &Path, patterns: &PatternSet) -> Result<bool,
             path.display()
         ));
     }
-    if is_macho(&data) || ElfImage::parse(&data).is_ok_and(|image| image.is_aarch64()) {
-        return scan_arm64_module(module, path, &data, patterns);
-    }
-    let segment = executable_segment(&data)?;
-    let variants = patterns.module_variants(module)?;
-
-    println!(
-        "{}: {} source={} text_file_off=0x{:x} text_vaddr=0x{:x} text_size=0x{:x}",
-        module,
-        path.display(),
-        patterns.source,
-        segment.file_offset,
-        segment.vaddr,
-        segment.bytes.len()
-    );
-
-    let code = CodeView::from_file(&data)?;
-    let (platform, isa) = match segment.elf_class {
-        ElfClass::Elf64 => (Architecture::X86_64, Isa::X86_64),
-        ElfClass::Elf32 => (Architecture::X86, Isa::X86),
-    };
-    let report = resolve_and_report(module, path, &data, &code, platform, &variants, patterns)?;
-    let mut failed = report.failure_count() > 0;
-    failed |= scan_identity(module, &data, &code, &report)?;
-    let resolved: HashMap<_, _> = resolved_targets(&report).collect();
-
-    if module == "steamclient" {
-        failed |= scan_engine_work_item_layout(&data, &segment);
-        failed |= scan_public_wrapper_collisions(path, segment.vaddr, &resolved);
-        if isa == Isa::X86_64 {
-            failed |= scan_appinfo_lookup(&data, &segment);
-        }
-        failed |= match isa {
-            Isa::X86_64 => scan_steamclient64_layouts(segment.bytes, segment.vaddr, &resolved),
-            Isa::X86 => scan_steamclient32_layouts(segment.bytes, segment.vaddr, &resolved),
-        };
-        failed |= scan_config_store_uint64_wrapper_abi(path);
-        failed |= scan_user_stats_wrapper_abi(path, &data);
-        failed |= scan_cuser_stats_adapters(path, segment.bytes, segment.vaddr, isa);
-    } else if module == "steamui" {
-        failed |= match isa {
-            Isa::X86_64 => scan_steamui64_layouts(segment.bytes, segment.vaddr, &resolved),
-            Isa::X86 => scan_steamui32_layouts(segment.bytes, segment.vaddr, &resolved),
-        };
-    }
-    failed |= scan_coverage(module, platform, &variants);
-    failed |= scan_recipe_coverage(module, platform, patterns);
-    println!();
-
-    Ok(failed)
+    scan_recipe_module(module, path, &data, patterns)
 }
 
 /// Resolve every pattern group and every recipe of `module` against the
@@ -701,20 +644,20 @@ fn scan_pe_module(
     Ok(failed)
 }
 
-/// Resolve every pattern against an arm64 library (the arm64 slice of a
-/// Mach-O file, or an AArch64 ELF) and check each resolved body with its
-/// arm64 check.
-fn scan_arm64_module(
+/// Resolve every target of a Mach-O library or an ELF and check each
+/// resolved body with the check of its platform.
+fn scan_recipe_module(
     module: &str,
     path: &Path,
     data: &[u8],
     patterns: &PatternSet,
 ) -> Result<bool, String> {
     let code = CodeView::from_file(data)?;
-    let platform = if is_macho(data) {
-        Architecture::MacosArm64
-    } else {
-        Architecture::LinuxArm64
+    let platform = match (is_macho(data), code.arch) {
+        (true, _) => Architecture::MacosArm64,
+        (false, CodeArch::X86_64) => Architecture::X86_64,
+        (false, CodeArch::X86) => Architecture::X86,
+        (false, _) => Architecture::LinuxArm64,
     };
     let variants = patterns.module_variants(module)?;
     println!(
@@ -774,20 +717,25 @@ fn scan_arm64_module(
         }
     }
     let resolved_at = |name: &str| target(name).map(|offset| offset + code.vaddr as usize);
-    // GOT entries resolve through the image's RELATIVE relocations; Mach-O
-    // code reaches its globals directly.
-    let relocations = if is_macho(data) {
-        HashMap::new()
-    } else {
-        ElfImage::parse(data)?.relative_relocations()?
-    };
-    let got = |entry: usize| {
-        relocations
-            .get(&(entry as u64 + code.vaddr))
-            .and_then(|&target| usize::try_from(target.checked_sub(code.vaddr)?).ok())
-    };
     if module == "steamclient" {
-        failed |= scan_arm64_steamclient_layouts(&code, &resolved_at, &got);
+        failed |= scan_proxy_abi(data, code.vaddr, resolved.iter().copied());
+        if code.arch == CodeArch::Arm64 {
+            // GOT entries resolve through the image's RELATIVE relocations;
+            // Mach-O code reaches its globals directly.
+            let relocations = if is_macho(data) {
+                HashMap::new()
+            } else {
+                ElfImage::parse(data)?.relative_relocations()?
+            };
+            let got = |entry: usize| {
+                relocations
+                    .get(&(entry as u64 + code.vaddr))
+                    .and_then(|&target| usize::try_from(target.checked_sub(code.vaddr)?).ok())
+            };
+            failed |= scan_arm64_steamclient_layouts(data, &code, &resolved_at, &got);
+        } else {
+            failed |= scan_x86_steamclient_layouts(data, &code, &resolved_at);
+        }
     }
     failed |= scan_coverage(module, platform, &variants);
     failed |= scan_recipe_coverage(module, platform, patterns);
@@ -799,6 +747,7 @@ fn scan_arm64_module(
 /// the resolved functions and the image. `resolved_at` gives an address in
 /// the image's address space.
 fn scan_arm64_steamclient_layouts(
+    data: &[u8],
     code: &CodeView<'_>,
     resolved_at: &dyn Fn(&str) -> Option<usize>,
     got: vapor_forge_targets::arm64::GotReader<'_>,
@@ -895,6 +844,14 @@ fn scan_arm64_steamclient_layouts(
             .map_err(str::to_owned),
     );
     report(
+        "CUserStats current IPC AppID resolver",
+        current_app_adapter(data, code).and_then(|offset| {
+            current_app_site(vapor_forge_targets::unix::current_app::arm64::resolve(
+                bytes, code.vaddr, offset, got,
+            ))
+        }),
+    );
+    report(
         "CHTTPRequestJob request layout",
         http::arm64::decode_request64(bytes)
             .map(|(request, job)| {
@@ -913,396 +870,236 @@ fn scan_arm64_steamclient_layouts(
     failed
 }
 
-fn scan_engine_work_item_layout(data: &[u8], segment: &ExecutableSegment<'_>) -> bool {
-    let label = "CSteamEngine work-item queue and allocator";
-    let result = vapor_forge_targets::unix::engine_work_item_site::discover(
-        u32::from(segment.elf_class.bits()),
-        segment.vaddr as usize,
-        segment.bytes,
-    );
-    let discovered = match result {
-        Ok(discovered) => discovered,
-        Err(error) => {
-            println!("  FAIL {label:<58} required ({error})");
-            return true;
-        }
-    };
-    let site = discovered.site;
-    let image = match ElfImage::parse(data) {
-        Ok(image) => image,
-        Err(error) => {
-            println!("  FAIL {label:<58} required ({error})");
-            return true;
-        }
-    };
-    if !image.in_module(site.engine_slot as u64)
-        || image.in_text(site.engine_slot as u64)
-        || !image.in_text(site.grow as u64)
-        || !image.in_text(site.allocate as u64)
-    {
-        println!(
-            "  FAIL {label:<58} required (decoded addresses have invalid segment permissions)"
-        );
-        return true;
-    }
-    println!(
-        "  OK   {label:<58} engine=0x{:x} mutex=0x{:x} queue=0x{:x} item_size={} allocate=0x{:x} grow=0x{:x} producers={}",
-        site.engine_slot,
-        site.mutex_offset,
-        site.queue_offset,
-        site.item_size,
-        site.allocate,
-        site.grow,
-        discovered.agreeing_producers
-    );
-    false
-}
-
-/// The app-info cache read through `MarkUnknownEntries`, as the 64-bit
-/// runtime reads it, on the engine slot the work-item queue uses.
-fn scan_appinfo_lookup(data: &[u8], segment: &ExecutableSegment<'_>) -> bool {
-    let label = "app-info lookup (MarkUnknownEntries)";
-    let located = Image::parse(data)
-        .and_then(|image| vapor_forge_targets::appinfo_cache::locate_by_scopes(&image));
-    let lookup = match located {
-        Ok(lookup) => lookup,
-        Err(error) => {
-            println!("  FAIL {label:<58} required ({error})");
-            return true;
-        }
-    };
-    let engine = vapor_forge_targets::unix::engine_work_item_site::discover(
-        u32::from(segment.elf_class.bits()),
-        segment.vaddr as usize,
-        segment.bytes,
-    )
-    .map(|discovered| discovered.site.engine_slot);
-    if engine.ok() != lookup.engine_slot {
-        println!("  FAIL {label:<58} required (the cache is not on the work-item engine slot)");
-        return true;
-    }
-    println!(
-        "  OK   {label:<58} lookup=0x{:x} cache=0x{:x} flag=0x{:x} tree={:?}",
-        lookup.get_app_info, lookup.cache_offset, lookup.unknown_flag, lookup.tree
-    );
-    false
-}
-
-fn scan_public_wrapper_collisions(
-    path: &Path,
-    text_vaddr: u64,
-    resolved: &HashMap<&str, usize>,
+/// Decode the x86 steamclient layouts exactly as the runtime of the same
+/// width does.
+fn scan_x86_steamclient_layouts(
+    data: &[u8],
+    code: &CodeView<'_>,
+    resolved_at: &dyn Fn(&str) -> Option<usize>,
 ) -> bool {
-    let interfaces = vtable_scan::DEFAULT_INTERFACES
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect::<Vec<_>>();
-    let report = match vtable_scan::scan_file(path, Some(&interfaces)) {
-        Ok(report) => report,
+    use vapor_forge_targets::unix::{engine_work_item_site, env_writer, http};
+    use vapor_forge_targets::{appinfo_cache, depot_key_loader, work_item_site};
+    let base = code.vaddr as usize;
+    let bytes = code.bytes;
+    let bits = u32::from(code.arch.bits());
+    let mut failed = false;
+    let mut report = |label: &str, result: Result<String, String>| match result {
+        Ok(detail) => println!("  OK   {label:<58} {detail}"),
         Err(error) => {
-            println!("  WARN {:<58} {}", "IClient public wrapper check", error);
-            return false;
+            failed = true;
+            println!("  FAIL {label:<58} required ({error})");
         }
     };
 
-    let mut failed = false;
-    let mut implementation_required = 0usize;
-    for (&entry_name, &target_offset) in resolved {
-        if !requires_interface_implementation(entry_name) {
-            continue;
-        }
-        let Some(method_name) = entry_name.rsplit("::").next() else {
-            continue;
-        };
-        let target_va = text_vaddr + target_offset as u64;
-        for iface in &report.interfaces {
-            if !iface.name.starts_with("IClient") {
-                continue;
-            }
-            for method in &iface.methods {
-                if method.name == method_name && method.func_va == target_va {
-                    println!(
-                        "  FAIL {:<58} va=0x{:x} matches public {}::{} slot {}",
-                        entry_name, target_va, iface.name, method.name, method.slot
-                    );
-                    print_possible_implementations(path, &iface.name, method.slot);
-                    failed = true;
-                    implementation_required += 1;
-                }
-            }
-        }
-    }
-
-    if !failed {
-        println!(
-            "  OK   {:<58} blocked={}",
-            "IClient public wrapper check", implementation_required
+    if let (Some(site), Some(add_work_item)) = (
+        resolved_at("CWebSocketConnection::PostDelayedCloseWorkItem"),
+        resolved_at("CWorkThreadPool::AddWorkItem"),
+    ) {
+        report(
+            "CWebSocketConnection::PostDelayedCloseWorkItem item",
+            work_item_site::decode(bits, base, bytes, site)
+                .map_err(str::to_owned)
+                .and_then(|decoded| {
+                    if decoded.add_work_item == add_work_item {
+                        Ok(format!(
+                            "pool=0x{:x} timer_vtable=0x{:x} size=0x{:x} vptrs={:x?} refs=0x{:x} sentinels={:x?}",
+                            decoded.pool_slot,
+                            decoded.timer_vtable,
+                            decoded.item_size,
+                            decoded.timer_vptr_offsets,
+                            decoded.refcount_offset,
+                            decoded.sentinel_offsets
+                        ))
+                    } else {
+                        Err("enqueue call to the resolved AddWorkItem".to_owned())
+                    }
+                }),
         );
     }
-
+    if let Some(writer) = resolved_at("SetEnvString") {
+        report(
+            "SetEnvString parameters",
+            env_writer::decode_abi(bits, bytes, writer - base)
+                .map(|abi| format!("{abi:?}"))
+                .ok_or_else(|| "neither three nor five parameters".to_owned()),
+        );
+    }
+    if let Some(loader) = resolved_at("LoadDepotDecryptionKey") {
+        report(
+            "LoadDepotDecryptionKey key buffer calls",
+            depot_key_loader::decode(bits, base, bytes, loader)
+                .map(|calls| {
+                    format!(
+                        "ensure_capacity=0x{:x} seek_put=0x{:x}",
+                        calls.ensure_capacity, calls.seek_put
+                    )
+                })
+                .map_err(str::to_owned),
+        );
+    }
+    let engine = engine_work_item_site::discover(bits, base, bytes);
+    // 32-bit builds reach the lookup from the license cache rebuild
+    // `RemoveSiteLicenses` ends with, as their runtime does.
+    let lookup = if bits == 32 {
+        resolved_at("CUser::RemoveSiteLicenses")
+            .ok_or_else(|| "RemoveSiteLicenses is unresolved".to_owned())
+            .and_then(|remove| {
+                appinfo_cache::decode(bits, base, bytes, remove).map_err(str::to_owned)
+            })
+    } else {
+        Image::parse(data).and_then(|image| appinfo_cache::locate_by_scopes(&image))
+    };
+    report(
+        "app-info lookup (MarkUnknownEntries)",
+        lookup.and_then(|lookup| {
+            // As at runtime: a lookup that names its engine slot must name
+            // the work-item engine's; PIC code reaches it through a register
+            // and names none.
+            let engine_slot = engine
+                .as_ref()
+                .map_err(|&error| error.to_owned())?
+                .site
+                .engine_slot;
+            if lookup.engine_slot.is_some_and(|slot| slot != engine_slot) {
+                return Err("the cache is not on the work-item engine slot".to_owned());
+            }
+            Ok(format!(
+                "lookup=0x{:x} cache=0x{:x} flag=0x{:x} tree={:?}",
+                lookup.get_app_info, lookup.cache_offset, lookup.unknown_flag, lookup.tree
+            ))
+        }),
+    );
+    report(
+        "CSteamEngine work-item queue and allocator",
+        engine
+            .map(|discovered| {
+                let site = discovered.site;
+                format!(
+                    "engine=0x{:x} mutex=0x{:x} queue=0x{:x} grow=0x{:x} alloc=0x{:x} producers={}",
+                    site.engine_slot,
+                    site.mutex_offset,
+                    site.queue_offset,
+                    site.grow,
+                    site.allocate,
+                    discovered.agreeing_producers
+                )
+            })
+            .map_err(str::to_owned),
+    );
+    report(
+        "CUserStats current IPC AppID resolver",
+        current_app_adapter(data, code).and_then(|offset| {
+            current_app_site(vapor_forge_targets::unix::current_app::resolve(
+                bytes, code.vaddr, offset, bits,
+            ))
+        }),
+    );
+    let request = if bits == 32 {
+        http::decode_request32(bytes).map(|request| {
+            (
+                request.host,
+                request.path,
+                request.body_data,
+                request.body_size,
+                request.download_handler,
+            )
+        })
+    } else {
+        http::decode_request64(bytes).map(|request| {
+            (
+                request.host,
+                request.path,
+                request.body_data,
+                request.body_size,
+                request.download_handler,
+            )
+        })
+    };
+    report(
+        "CHTTPRequestJob request layout",
+        request
+            .map(|(host, path, body_data, body_size, handler)| {
+                format!(
+                    "host=0x{host:x} path=0x{path:x} body=0x{body_data:x}/0x{body_size:x} handler=0x{handler:x}"
+                )
+            })
+            .map_err(str::to_owned),
+    );
     failed
 }
 
-fn print_possible_implementations(path: &Path, interface_name: &str, slot: usize) {
-    let candidates = match discover_possible_implementations(path, interface_name, slot) {
-        Ok(candidates) => candidates,
+/// Offset in `code` of the `CUserStats::IndicateAchievementProgress` adapter,
+/// whose fallback to the calling pipe's AppID the runtime resolver reads.
+fn current_app_adapter(data: &[u8], code: &CodeView<'_>) -> Result<usize, String> {
+    let (function, _) = Image::parse(data)?.implementation(
+        "CUserStats",
+        "IClientUserStats",
+        "IndicateAchievementProgress",
+    )?;
+    function
+        .checked_sub(code.vaddr)
+        .and_then(|offset| usize::try_from(offset).ok())
+        .ok_or_else(|| format!("adapter 0x{function:x} is outside the code"))
+}
+
+fn current_app_site(
+    site: Option<vapor_forge_targets::unix::current_app::CurrentAppSite>,
+) -> Result<String, String> {
+    site.map(|site| {
+        format!(
+            "engine-slot=0x{:x} helper=+0x{:x}",
+            site.engine_slot, site.helper
+        )
+    })
+    .ok_or_else(|| "no unique validated helper site".to_owned())
+}
+
+/// The IPC calling conventions the runtime assumes, read from the proxy
+/// wrappers, and no `IClient*` target resolved to its public wrapper.
+/// `resolved` gives code offsets from `code_vaddr`.
+fn scan_proxy_abi<'n>(
+    data: &[u8],
+    code_vaddr: u64,
+    resolved: impl Iterator<Item = (&'n str, usize)>,
+) -> bool {
+    let image = match Image::parse(data) {
+        Ok(image) => image,
         Err(error) => {
-            println!("       possible implementations: unavailable ({})", error);
-            return;
+            println!("  FAIL {:<58} required ({error})", "IPC proxy wrappers");
+            return true;
         }
     };
-
-    if candidates.is_empty() {
-        println!("       possible implementations: none found by slot");
-        return;
-    }
-
-    for candidate in candidates.into_iter().take(8) {
-        if candidate.func_va == candidate.resolved_va {
-            println!(
-                "       possible implementation: {} slot {} func=0x{:x}",
-                candidate.class_name, candidate.slot, candidate.func_va
-            );
-        } else {
-            println!(
-                "       possible implementation: {} slot {} func=0x{:x} -> 0x{:x}",
-                candidate.class_name, candidate.slot, candidate.func_va, candidate.resolved_va
-            );
+    let mut failed = false;
+    let mut report = |label: &str, result: Result<String, String>| match result {
+        Ok(detail) => println!("  OK   {label:<58} {detail}"),
+        Err(error) => {
+            failed = true;
+            println!("  FAIL {label:<58} required ({error})");
         }
+    };
+    report(
+        "IClientConfigStore uint64 wrapper ABI",
+        proxy_abi::config_store_uint64(&image),
+    );
+    report(
+        "IClientUserStats wrapper CGameID ABI",
+        proxy_abi::user_stats_calls(&image),
+    );
+    let resolved = resolved
+        .map(|(name, offset)| (name, code_vaddr + offset as u64))
+        .collect::<Vec<_>>();
+    let collisions = proxy_abi::public_wrapper_collisions(&image, &resolved);
+    for (target, interface, slot) in &collisions {
+        let method = target.rsplit("::").next().unwrap_or(target);
+        println!(
+            "  FAIL {target:<58} is the public {interface}::{method} wrapper (slot {slot}); \
+             find the implementation with vapor-forge-image-query --impl CLASS:{interface}::{method}"
+        );
     }
-}
-
-#[derive(Clone, Debug)]
-struct ImplementationCandidate {
-    class_name: String,
-    slot: usize,
-    func_va: u64,
-    resolved_va: u64,
-    rank: usize,
-}
-
-fn discover_possible_implementations(
-    path: &Path,
-    interface_name: &str,
-    slot: usize,
-) -> Result<Vec<ImplementationCandidate>, String> {
-    let data = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let image = ElfImage::parse(&data)?;
-    let mut candidates = Vec::new();
-
-    for (vtable_va, slots) in find_diagnostic_vtables(&image) {
-        if slot >= slots.len() {
-            continue;
-        }
-        let Some(class_name) = diagnostic_typeinfo_name(&image, vtable_va) else {
-            continue;
-        };
-        if class_name.starts_with("IClient") {
-            continue;
-        }
-
-        let func_va = slots[slot];
-        let resolved_va = follow_diagnostic_thunk(&image, func_va).unwrap_or(func_va);
-        candidates.push(ImplementationCandidate {
-            rank: implementation_candidate_rank(interface_name, &class_name),
-            class_name,
-            slot,
-            func_va,
-            resolved_va,
-        });
+    if collisions.is_empty() {
+        report("IClient public wrapper check", Ok("none".to_owned()));
     }
-
-    candidates.sort_by(|a, b| {
-        a.rank
-            .cmp(&b.rank)
-            .then_with(|| a.class_name.cmp(&b.class_name))
-            .then_with(|| a.func_va.cmp(&b.func_va))
-    });
-    candidates.dedup_by(|a, b| {
-        a.class_name == b.class_name && a.func_va == b.func_va && a.resolved_va == b.resolved_va
-    });
-    Ok(candidates)
-}
-
-fn implementation_candidate_rank(interface_name: &str, class_name: &str) -> usize {
-    let wanted = interface_name.trim_start_matches("IClient");
-    if class_name == format!("C{wanted}") {
-        return 0;
-    }
-    if class_name.contains(wanted) {
-        return 1;
-    }
-    match interface_name {
-        "IClientUser" if class_name == "CUser" => 0,
-        "IClientRemoteStorage" if class_name.contains("RemoteStorage") => 0,
-        "IClientApps" if class_name.contains("Apps") => 0,
-        "IClientAppManager" if class_name.contains("AppManager") => 0,
-        _ => 10,
-    }
-}
-
-fn follow_diagnostic_thunk(image: &ElfImage<'_>, func_va: u64) -> Option<u64> {
-    match image.class {
-        ElfClass::Elf64 => follow_diagnostic_thunk_x64(image, func_va),
-        ElfClass::Elf32 => follow_diagnostic_thunk_x86(image, func_va),
-    }
-}
-
-fn follow_diagnostic_thunk_x64(image: &ElfImage<'_>, func_va: u64) -> Option<u64> {
-    if image.read_u8_va(func_va) == Some(0xe9) {
-        return relative_target(image, func_va, 1, 5);
-    }
-    if image.read_u8_va(func_va) == Some(0x48)
-        && image.read_u8_va(func_va + 1) == Some(0x81)
-        && image
-            .read_u8_va(func_va + 2)
-            .is_some_and(|modrm| modrm & 0xf8 == 0xe8)
-        && image.read_u8_va(func_va + 7) == Some(0xe9)
-    {
-        return relative_target(image, func_va + 7, 1, 5);
-    }
-    if image.read_u8_va(func_va) == Some(0x48)
-        && image.read_u8_va(func_va + 1) == Some(0x83)
-        && image
-            .read_u8_va(func_va + 2)
-            .is_some_and(|modrm| modrm & 0xf8 == 0xe8)
-        && image.read_u8_va(func_va + 4) == Some(0xe9)
-    {
-        return relative_target(image, func_va + 4, 1, 5);
-    }
-    None
-}
-
-fn follow_diagnostic_thunk_x86(image: &ElfImage<'_>, func_va: u64) -> Option<u64> {
-    if image.read_u8_va(func_va) == Some(0xe9) {
-        return relative_target(image, func_va, 1, 5);
-    }
-    if image.read_u8_va(func_va) == Some(0x81)
-        && image
-            .read_u8_va(func_va + 1)
-            .is_some_and(|modrm| modrm & 0xf8 == 0xe8)
-        && image.read_u8_va(func_va + 6) == Some(0xe9)
-    {
-        return relative_target(image, func_va + 6, 1, 5);
-    }
-    if image.read_u8_va(func_va) == Some(0x83)
-        && image
-            .read_u8_va(func_va + 1)
-            .is_some_and(|modrm| modrm & 0xf8 == 0xe8)
-        && image.read_u8_va(func_va + 3) == Some(0xe9)
-    {
-        return relative_target(image, func_va + 3, 1, 5);
-    }
-    None
-}
-
-fn relative_target(
-    image: &ElfImage<'_>,
-    instr_va: u64,
-    disp_offset: u64,
-    instr_len: u64,
-) -> Option<u64> {
-    let disp = image.read_i32_va(instr_va + disp_offset)?;
-    let target = instr_va
-        .wrapping_add(instr_len)
-        .wrapping_add_signed(disp as i64);
-    image.in_text(target).then_some(target)
-}
-
-fn find_diagnostic_vtables(image: &ElfImage<'_>) -> Vec<(u64, Vec<u64>)> {
-    let word = image.word_size() as u64;
-    let mut out = Vec::new();
-
-    for load in &image.loads {
-        if load.is_executable() {
-            continue;
-        }
-        let mut p = load.vaddr + 2 * word;
-        let end = load.vaddr + load.filesz;
-        while p + word <= end {
-            let Some(method0_raw) = image.read_word_va(p) else {
-                break;
-            };
-            if !image.in_text(method0_raw) {
-                p += word;
-                continue;
-            }
-
-            let ti = image.read_word_va(p - word).unwrap_or(0);
-            if ti == 0 || !image.in_module(ti) {
-                p += word;
-                continue;
-            }
-
-            let mut slots = Vec::with_capacity(64);
-            slots.push(method0_raw);
-            let mut q = p + word;
-            while q + word <= end {
-                let Some(raw) = image.read_word_va(q) else {
-                    break;
-                };
-                if !image.in_text(raw) {
-                    break;
-                }
-                slots.push(raw);
-                if slots.len() >= 250 {
-                    break;
-                }
-                q += word;
-            }
-
-            if slots.len() >= 3 {
-                out.push((p, slots));
-            }
-            p += word;
-        }
-    }
-
-    out
-}
-
-fn diagnostic_typeinfo_name(image: &ElfImage<'_>, vtable_va: u64) -> Option<String> {
-    let word = image.word_size() as u64;
-    let ti = image.read_word_va(vtable_va.checked_sub(word)?)?;
-    if !image.in_module(ti) {
-        return None;
-    }
-    let name_va = image.read_word_va(ti.checked_add(word)?)?;
-    if !image.in_module(name_va) {
-        return None;
-    }
-    let name = image.read_cstring(name_va, 96);
-    let (digits, body) = split_decimal_prefix(&name)?;
-    if body.len() != digits {
-        return None;
-    }
-    Some(body.trim_end_matches("Map").to_owned())
-}
-
-fn split_decimal_prefix(text: &str) -> Option<(usize, &str)> {
-    let split = text
-        .as_bytes()
-        .iter()
-        .position(|byte| !byte.is_ascii_digit())?;
-    if split == 0 {
-        return None;
-    }
-    let value = text[..split].parse().ok()?;
-    Some((value, &text[split..]))
-}
-
-/// Interface wrappers are only meaningful through the implementation they
-/// forward to.
-/// An `IClient*` target must be the implementation, except an
-/// `IClient*Map::` target, which names the IPC proxy wrapper on purpose.
-fn requires_interface_implementation(name: &str) -> bool {
-    name.split("::")
-        .next()
-        .is_some_and(|class| class.starts_with("IClient") && !class.ends_with("Map"))
-}
-
-fn executable_segment(data: &[u8]) -> Result<ExecutableSegment<'_>, String> {
-    ElfImage::parse(data)?.largest_executable_segment()
+    failed || !collisions.is_empty()
 }
 
 #[cfg(test)]
