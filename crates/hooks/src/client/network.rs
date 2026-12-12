@@ -244,7 +244,6 @@ fn resolve_work_item_site(targets: &RegistryTargets<'_>, add_work_item: Option<u
                 .iter()
                 .any(|range| (range.base.0..range.end.0).contains(&address))
     };
-    #[cfg(target_arch = "aarch64")]
     let got = crate::module_targets::unix::got_reader(code, vapor_forge_memory::STEAMCLIENT_MODULE);
     let mut accepted = candidates.iter().filter_map(|&site| {
         let offset = site.checked_sub(code.base)?;
@@ -259,14 +258,14 @@ fn resolve_work_item_site(targets: &RegistryTargets<'_>, add_work_item: Option<u
             offset,
         )
         .ok()?;
-        #[cfg(target_arch = "aarch64")]
-        let decoded =
-            vapor_forge_targets::work_item_site::arm64::decode(code.base, code.bytes, site, &got)
-                .ok()?;
-        #[cfg(not(target_arch = "aarch64"))]
-        let decoded =
-            vapor_forge_targets::work_item_site::decode(usize::BITS, code.base, code.bytes, site)
-                .ok()?;
+        let decoded = vapor_forge_targets::work_item_site::decode_for(
+            vapor_forge_targets::scan::CodeArch::CURRENT,
+            code.base,
+            code.bytes,
+            site,
+            &got,
+        )
+        .ok()?;
         (decoded.add_work_item == add_work_item
             && is_data(decoded.pool_slot)
             && is_data(decoded.timer_vtable))

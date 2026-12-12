@@ -631,14 +631,36 @@ fn scan_pe_module(
                 targets
                     .cloud_http
                     .as_ref()
-                    .map(|http| format!("start=0x{:x}", http.start)),
+                    .map(|http| {
+                        format!(
+                            "start=0x{:x} host=0x{:x} path=0x{:x} body=0x{:x}/0x{:x} handler=0x{:x} job.request=0x{:x} job.response=0x{:x} status=0x{:x}",
+                            http.start,
+                            http.host,
+                            http.path,
+                            http.body_data,
+                            http.body_size,
+                            http.download_handler,
+                            http.job_request,
+                            http.job_response,
+                            http.response_status
+                        )
+                    }),
             );
             report(
                 "native delivery",
                 targets.native_delivery.as_ref().map(|delivery| {
+                    let site = &delivery.work_item_site;
                     format!(
-                        "alloc=0x{:x} release=0x{:x}",
-                        delivery.packet_alloc, delivery.packet_release
+                        "alloc=0x{:x} release=0x{:x} pool=0x{:x} timer_vtable=0x{:x} size=0x{:x} vptrs={:x?} refs=0x{:x} sentinels={:x?} add=0x{:x}",
+                        delivery.packet_alloc,
+                        delivery.packet_release,
+                        site.pool_slot,
+                        site.timer_vtable,
+                        site.item_size,
+                        site.timer_vptr_offsets,
+                        site.refcount_offset,
+                        site.sentinel_offsets,
+                        site.add_work_item
                     )
                 }),
             );
@@ -788,7 +810,7 @@ fn scan_arm64_steamclient_layouts(
     ) {
         report(
             "CWebSocketConnection::PostDelayedCloseWorkItem item",
-            work_item_site::arm64::decode(base, bytes, site, got)
+            work_item_site::decode_for(CodeArch::Arm64, base, bytes, site, got)
                 .map_err(str::to_owned)
                 .and_then(|decoded| {
                     if decoded.add_work_item == add_work_item {
@@ -870,11 +892,11 @@ fn scan_arm64_steamclient_layouts(
     );
     report(
         "CHTTPRequestJob request layout",
-        http::arm64::decode_request64(bytes)
-            .map(|(request, job)| {
+        http::decode_for(CodeArch::Arm64, bytes, &code.function_starts)
+            .map(|request| {
                 format!(
                     "job.request=0x{:x} host=0x{:x} path=0x{:x} body=0x{:x}/0x{:x} handler=0x{:x}",
-                    job.request,
+                    request.job_request,
                     request.host,
                     request.path,
                     request.body_data,
@@ -914,7 +936,7 @@ fn scan_x86_steamclient_layouts(
     ) {
         report(
             "CWebSocketConnection::PostDelayedCloseWorkItem item",
-            work_item_site::decode(bits, base, bytes, site)
+            work_item_site::decode_for(x86_arch(bits), base, bytes, site, &|_| None)
                 .map_err(str::to_owned)
                 .and_then(|decoded| {
                     if decoded.add_work_item == add_work_item {
@@ -1011,33 +1033,18 @@ fn scan_x86_steamclient_layouts(
             ))
         }),
     );
-    let request = if bits == 32 {
-        http::decode_request32(bytes).map(|request| {
-            (
-                request.host,
-                request.path,
-                request.body_data,
-                request.body_size,
-                request.download_handler,
-            )
-        })
-    } else {
-        http::decode_request64(bytes).map(|request| {
-            (
-                request.host,
-                request.path,
-                request.body_data,
-                request.body_size,
-                request.download_handler,
-            )
-        })
-    };
     report(
         "CHTTPRequestJob request layout",
-        request
-            .map(|(host, path, body_data, body_size, handler)| {
+        http::decode_for(x86_arch(bits), bytes, &code.function_starts)
+            .map(|request| {
                 format!(
-                    "host=0x{host:x} path=0x{path:x} body=0x{body_data:x}/0x{body_size:x} handler=0x{handler:x}"
+                    "job.request=0x{:x} host=0x{:x} path=0x{:x} body=0x{:x}/0x{:x} handler=0x{:x}",
+                    request.job_request,
+                    request.host,
+                    request.path,
+                    request.body_data,
+                    request.body_size,
+                    request.download_handler
                 )
             })
             .map_err(str::to_owned),

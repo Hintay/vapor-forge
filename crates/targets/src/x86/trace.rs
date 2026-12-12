@@ -451,12 +451,18 @@ fn loaded(state: &State, instruction: &Instruction, size: usize) -> Option<Origi
         return None;
     }
     let displacement = instruction.memory_displacement64();
+    if instruction.memory_base() == Register::RIP {
+        return Some(Origin::Global(displacement as i64));
+    }
     match state.get(instruction.memory_base()) {
+        Some(Origin::Address(address)) => {
+            Some(Origin::Global(address.wrapping_add(displacement as i64)))
+        }
         Some(Origin::Argument(argument)) => Some(Origin::Field(argument, displacement)),
         Some(Origin::ArgumentPlus(argument, base)) => {
             Some(Origin::Field(argument, base.wrapping_add(displacement)))
         }
-        _ => None,
+        _ => Some(Origin::Loaded(instruction.ip() as usize)),
     }
 }
 

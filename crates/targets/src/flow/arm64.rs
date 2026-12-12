@@ -1,5 +1,7 @@
 //! Lowering of traced AArch64 code.
 
+use std::ops::Range;
+
 use super::{
     same_constant, Access, AccessKind, Against, Arith, Call, Compare, Fact, Float, Index, Isa, Op,
     Origin, Reg, Value,
@@ -14,6 +16,10 @@ const LINK: Reg = 30;
 const CALLEE_SAVED: std::ops::RangeInclusive<Reg> = 19..=28;
 /// Instructions searched back from a `blr` for the load of its target.
 const SLOT_LOOKBACK: usize = 12;
+
+/// Instructions searched before a slot load for the load of the called
+/// object.
+const SLOT_LOAD_LOOKBACK: usize = 12;
 
 impl Isa for Arm64 {
     const ALIGN: usize = 4;
@@ -41,6 +47,49 @@ impl Isa for Arm64 {
             let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
             arm64::branch_imm26_target(word, index as i64 * 4) == Some(offset as i64)
         })
+    }
+
+    /// `ldr xD, [xC, #slot]`, the load of the slot a `blr` then calls,
+    /// after `ldr xC, [xA]` reads the vtable of an object that
+    /// `ldr xA, [x, #field]` read from `this_field`.
+    fn slot_calls(code: &[u8], slots: &[i64], this_field: Range<i64>) -> Vec<usize> {
+        let words: Vec<u32> = code
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+            .collect();
+        // An unsigned-offset 64-bit `ldr`: destination, base and byte offset.
+        let load = |word: u32| {
+            (word & 0xFFC0_0000 == 0xF940_0000).then(|| {
+                (
+                    word & 0x1F,
+                    (word >> 5) & 0x1F,
+                    i64::from((word >> 10) & 0xFFF) * 8,
+                )
+            })
+        };
+        (0..words.len())
+            .filter(|&index| {
+                let Some((_, vtable, slot)) = load(words[index]) else {
+                    return false;
+                };
+                if !slots.contains(&slot) {
+                    return false;
+                }
+                let earlier = &words[index.saturating_sub(SLOT_LOAD_LOOKBACK)..index];
+                earlier.iter().enumerate().any(|(at, &word)| {
+                    let Some((destination, object, 0)) = load(word) else {
+                        return false;
+                    };
+                    destination == vtable
+                        && earlier[..at].iter().any(|&word| {
+                            load(word).is_some_and(|(loaded, _, field)| {
+                                loaded == object && this_field.contains(&field)
+                            })
+                        })
+                })
+            })
+            .map(|index| index * 4)
+            .collect()
     }
 
     fn mentions_constant(code: &[u8], entry: usize, len: usize, value: u64) -> bool {
@@ -113,6 +162,14 @@ fn access(
         float,
         value: data,
         stack: (rn == ZR_OR_SP).then_some(displacement),
+    }
+}
+
+/// SIMD register `n`, numbered past the general registers.
+fn vector(register: Reg) -> Value {
+    Value {
+        register: Some(32 + register),
+        origin: None,
     }
 }
 
@@ -253,7 +310,7 @@ fn lower(step: &Step, earlier: &[Step]) -> Fact {
             simd,
             ..
         } => {
-            let data = if simd { Value::default() } else { loaded(rt) };
+            let data = if simd { vector(rt) } else { loaded(rt) };
             fact.accesses
                 .push(access(step, AccessKind::Load, rn, offset, size, simd, data));
         }
@@ -274,11 +331,7 @@ fn lower(step: &Step, earlier: &[Step]) -> Fact {
             size,
             simd,
         } => {
-            let data = if simd {
-                Value::default()
-            } else {
-                stored(step, rt)
-            };
+            let data = if simd { vector(rt) } else { stored(step, rt) };
             fact.accesses.push(access(
                 step,
                 AccessKind::Store,

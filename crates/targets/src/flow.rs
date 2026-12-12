@@ -6,6 +6,8 @@
 //! provenance of every value involved. Queries over a [`Body`] of facts
 //! then read the same on every architecture that lowers into them.
 
+use std::ops::Range;
+
 mod arm64;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 mod x86;
@@ -31,6 +33,12 @@ pub enum Origin {
     /// A 4-byte or pointer-sized value loaded from entry argument `n` plus
     /// an offset: a field of the argument's object.
     Field(u8, u64),
+    /// A 4-byte or pointer-sized value loaded from an image offset: a global
+    /// variable, or the GOT entry that points at one.
+    Global(i64),
+    /// A 4-byte or pointer-sized value read by the load at this code offset,
+    /// through a base no other origin describes.
+    Loaded(usize),
 }
 
 impl Origin {
@@ -506,6 +514,13 @@ pub trait Isa: 'static {
     /// [`Body::has_constant`] needs, without tracing, so a check can turn
     /// down most candidates cheaply.
     fn mentions_constant(code: &[u8], entry: usize, len: usize, value: u64) -> bool;
+
+    /// Offsets in `code` at or just before an indirect call through one of
+    /// the vtable slot offsets `slots`, shortly after a pointer load from a
+    /// displacement in `this_field`: the object whose vtable is called, read
+    /// from a field. Found from the bytes alone, as where a decoder that
+    /// looks for such calls starts tracing.
+    fn slot_calls(code: &[u8], slots: &[i64], this_field: Range<i64>) -> Vec<usize>;
 }
 
 /// The facts a function entry reaches within a window.

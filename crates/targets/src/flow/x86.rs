@@ -1,6 +1,8 @@
 //! Lowering of traced x86 code: x86_64 System V and Microsoft, and i386
 //! with cdecl or GCC's regparm(3) for local functions.
 
+use std::ops::Range;
+
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
 use super::{
@@ -44,6 +46,10 @@ impl Isa for X86_64 {
     fn mentions_constant(code: &[u8], entry: usize, len: usize, value: u64) -> bool {
         mentions_constant(64, code, entry, len, value)
     }
+
+    fn slot_calls(code: &[u8], slots: &[i64], this_field: Range<i64>) -> Vec<usize> {
+        slot_calls(code, slots, this_field)
+    }
 }
 
 impl Isa for Win64 {
@@ -66,6 +72,10 @@ impl Isa for Win64 {
 
     fn mentions_constant(code: &[u8], entry: usize, len: usize, value: u64) -> bool {
         mentions_constant(64, code, entry, len, value)
+    }
+
+    fn slot_calls(code: &[u8], slots: &[i64], this_field: Range<i64>) -> Vec<usize> {
+        slot_calls(code, slots, this_field)
     }
 }
 
@@ -95,6 +105,61 @@ impl Isa for X86 {
     fn mentions_constant(code: &[u8], entry: usize, len: usize, value: u64) -> bool {
         mentions_constant(32, code, entry, len, value)
     }
+
+    fn slot_calls(code: &[u8], slots: &[i64], this_field: Range<i64>) -> Vec<usize> {
+        slot_calls(code, slots, this_field)
+    }
+}
+
+/// Bytes searched before a slot call for the load of the called object.
+const SLOT_LOAD_LOOKBACK: usize = 0x30;
+
+/// `call [C + disp8]` with a displacement in `slots` (`FF /2` with a
+/// one-byte displacement and no SIB byte), after `mov C, [A]` reads the
+/// vtable of an object that `mov A, [B + disp32]` read from `this_field`.
+/// Registers are compared by their low three bits.
+fn slot_calls(code: &[u8], slots: &[i64], this_field: Range<i64>) -> Vec<usize> {
+    let displacements: Vec<u8> = slots
+        .iter()
+        .filter_map(|&slot| u8::try_from(slot).ok().filter(|&slot| slot < 0x80))
+        .collect();
+    // `mov r, [base + disp]` with the ModRM `mode`: destination and base.
+    let load = |bytes: &[u8], mode: u8| {
+        (bytes.len() >= 2
+            && bytes[0] == 0x8B
+            && bytes[1] & 0xC0 == mode
+            && !matches!(bytes[1] & 0x07, 0x04 | 0x05))
+        .then(|| ((bytes[1] >> 3) & 0x07, bytes[1] & 0x07))
+    };
+    let loads_object = |at: usize, vtable: u8| {
+        let window = &code[at.saturating_sub(SLOT_LOAD_LOOKBACK)..at];
+        (0..window.len()).any(|read| {
+            load(&window[read..], 0x00).is_some_and(|(destination, object)| {
+                destination == vtable
+                    && (0..read).any(|field| {
+                        let bytes = &window[field..read];
+                        load(bytes, 0x80).is_some_and(|(loaded, _)| loaded == object)
+                            && bytes.len() >= 6
+                            && this_field.contains(&i64::from(i32::from_le_bytes([
+                                bytes[2], bytes[3], bytes[4], bytes[5],
+                            ])))
+                    })
+            })
+        })
+    };
+    // Search for the rarer displacement byte, then check the two bytes
+    // before it.
+    let mut calls: Vec<usize> = displacements
+        .iter()
+        .flat_map(|&disp| memchr::memchr_iter(disp, code))
+        .filter_map(|disp| disp.checked_sub(2))
+        .filter(|&at| {
+            matches!(code[at..at + 2], [0xFF, modrm]
+                if modrm & 0xF8 == 0x50 && modrm != 0x54 && loads_object(at, modrm & 0x07))
+        })
+        .collect();
+    calls.sort_unstable();
+    calls
 }
 
 /// Lowering gives a fact a constant only from an immediate operand.

@@ -1,9 +1,9 @@
 //! Detour on `CHTTPRequestJob::Start` that short-circuits cloud transfers whose
 //! target is the process-local sentinel authority.
 //!
-//! The request tail is decoded from Steam's streaming consumers (and, on
-//! x86_64, its constructor). A local transfer is admitted only when its live
-//! fields agree with an unconsumed transfer contract.
+//! The request tail is decoded from Steam's streaming consumers. A local
+//! transfer is admitted only when its live fields agree with an unconsumed
+//! transfer contract.
 //!
 //! Start's second argument is a `CHTTPRequestHandle` (typeinfo confirmed), and
 //! the handle owns both the request and a `CHTTPResponse`. On i686 the request
@@ -78,72 +78,39 @@ pub(crate) fn set_windows_layout(http: &vapor_forge_targets::windows::CloudHttp,
 
 static HTTP_LAYOUT: std::sync::OnceLock<HttpLayout> = std::sync::OnceLock::new();
 
-/// The request handle's request and response pointers move between macOS
-/// builds, so the consumers that read them report their offsets too.
-#[cfg(target_arch = "aarch64")]
-fn decode_layout(code: &[u8]) -> Result<HttpLayout, &'static str> {
-    let (request, job) = vapor_forge_targets::unix::http::arm64::decode_request64(code)?;
-    info!(?request, ?job, "cloud-http: decoded request layout");
-    Ok(HttpLayout {
-        request_host: request.host,
-        request_path: request.path,
-        request_body_data: request.body_data,
-        request_body_size: request.body_size,
-        request_download_handler: request.download_handler,
-        job_complete: 0x22,
-        job_success: 0x23,
-        job_request: job.request,
-        job_response: job.response,
-        response_status: 0x0c,
-        download_body_vtable: 0x38,
-    })
-}
+/// The handle's completion flags, the response status and the handler's body
+/// slot, which no build has moved.
+#[cfg(all(not(windows), target_pointer_width = "64"))]
+const FIXED: (usize, usize, usize, usize) = (0x22, 0x23, 0x0c, 0x38);
+#[cfg(all(not(windows), target_pointer_width = "32"))]
+const FIXED: (usize, usize, usize, usize) = (0x16, 0x17, 0x08, 0x1c);
 
-#[cfg(all(
-    target_pointer_width = "64",
-    not(target_arch = "aarch64"),
-    not(windows)
-))]
-fn decode_layout(code: &[u8]) -> Result<HttpLayout, &'static str> {
-    let request = vapor_forge_targets::unix::http::decode_request64(code)?;
+#[cfg(not(windows))]
+fn decode_layout(code: &crate::module_targets::CodeRegion) -> Result<HttpLayout, &'static str> {
+    use vapor_forge_targets::scan::CodeArch;
+    let starts = crate::module_targets::unix::function_starts_of(code);
+    let request =
+        vapor_forge_targets::unix::http::decode_for(CodeArch::CURRENT, code.bytes, &starts)?;
     info!(?request, "cloud-http: decoded request layout");
+    let (job_complete, job_success, response_status, download_body_vtable) = FIXED;
     Ok(HttpLayout {
         request_host: request.host,
         request_path: request.path,
         request_body_data: request.body_data,
         request_body_size: request.body_size,
         request_download_handler: request.download_handler,
-        job_complete: 0x22,
-        job_success: 0x23,
-        job_request: 0x68,
-        job_response: 0x70,
-        response_status: 0x0c,
-        download_body_vtable: 0x38,
-    })
-}
-
-#[cfg(target_pointer_width = "32")]
-fn decode_layout(code: &[u8]) -> Result<HttpLayout, &'static str> {
-    let request = vapor_forge_targets::unix::http::decode_request32(code)?;
-    info!(?request, "cloud-http: decoded request layout");
-    Ok(HttpLayout {
-        request_host: request.host,
-        request_path: request.path,
-        request_body_data: request.body_data,
-        request_body_size: request.body_size,
-        request_download_handler: request.download_handler,
-        job_complete: 0x16,
-        job_success: 0x17,
-        job_request: 0x50,
-        job_response: 0x54,
-        response_status: 0x08,
-        download_body_vtable: 0x1c,
+        job_complete,
+        job_success,
+        job_request: request.job_request,
+        job_response: request.job_response,
+        response_status,
+        download_body_vtable,
     })
 }
 
 #[cfg(not(windows))]
 pub(crate) fn resolve_layout(code: &crate::module_targets::CodeRegion) {
-    match decode_layout(code.bytes) {
+    match decode_layout(code) {
         Ok(layout) => {
             let _ = HTTP_LAYOUT.set(layout);
         }

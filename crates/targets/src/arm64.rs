@@ -1130,18 +1130,24 @@ fn transfer(word: u32, insn: Insn, mut state: Provenance, offset: usize) -> Prov
         Insn::Load {
             rt,
             rn,
-            offset,
+            offset: displacement,
             size: 4 | 8,
             simd: false,
             ..
         } => Some((
             rt,
             match registers[usize::from(rn)] {
-                Some(Origin::Argument(argument)) => Some(Origin::Field(argument, offset as u64)),
-                Some(Origin::ArgumentPlus(argument, base)) => {
-                    Some(Origin::Field(argument, base.wrapping_add(offset as u64)))
+                Some(Origin::Address(address)) => {
+                    Some(Origin::Global(address.wrapping_add(displacement)))
                 }
-                _ => None,
+                Some(Origin::Argument(argument)) => {
+                    Some(Origin::Field(argument, displacement as u64))
+                }
+                Some(Origin::ArgumentPlus(argument, base)) => Some(Origin::Field(
+                    argument,
+                    base.wrapping_add(displacement as u64),
+                )),
+                _ => Some(Origin::Loaded(offset)),
             },
         )),
         Insn::AddImm {

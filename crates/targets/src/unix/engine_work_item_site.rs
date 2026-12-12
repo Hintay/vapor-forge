@@ -11,7 +11,6 @@ use std::collections::{HashMap, HashSet};
 
 use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind, Register};
 
-use crate::work_item_site::{add_x86_displacement, find_pic_anchor};
 use crate::x86::near_call_target;
 
 const FORWARD_WINDOW: usize = 0x180;
@@ -402,6 +401,86 @@ fn resolve_global_memory(
         anchor,
         instruction.memory_displacement32() as i32,
     ))
+}
+
+/// Bytes searched backwards for the i686 PIC anchor. The `get_pc_thunk` call
+/// sits in the prologue, a few instructions before any pattern can match.
+const PIC_LOOKBACK: usize = 0x100;
+/// Bytes searched forwards for the i686 PIC anchor when the site is the
+/// function entry, which puts the prologue's `get_pc_thunk` call after it.
+const PIC_LOOKAHEAD: usize = 0x40;
+
+/// The i686 `call __x86.get_pc_thunk.<reg>` / `add <reg>, imm32` prologue pair
+/// that establishes the GOT-relative base every global reference is taken from.
+/// The nearest pair before the site is taken; a site at the function entry has
+/// its pair just after it, in the prologue.
+fn find_pic_anchor(code_base: usize, code: &[u8], site_offset: usize) -> Option<(Register, usize)> {
+    let start = site_offset.saturating_sub(PIC_LOOKBACK);
+    let end = site_offset.saturating_add(PIC_LOOKAHEAD).min(code.len());
+    (start..site_offset)
+        .rev()
+        .chain(site_offset..end)
+        .find_map(|call_offset| pic_anchor_at(code_base, code, call_offset))
+}
+
+/// The anchor pair when its call starts at `call_offset`.
+fn pic_anchor_at(code_base: usize, code: &[u8], call_offset: usize) -> Option<(Register, usize)> {
+    if code.get(call_offset) != Some(&0xe8) {
+        return None;
+    }
+    let relative = read_i32(code, call_offset + 1)?;
+    let after_call = (code_base as u32)
+        .wrapping_add(call_offset as u32)
+        .wrapping_add(5);
+    let thunk_offset = (after_call.wrapping_add(relative as u32) as usize)
+        .checked_sub(code_base)
+        .filter(|offset| *offset < code.len())?;
+    let thunk = code.get(thunk_offset..thunk_offset + 4)?;
+    // mov <reg>, [esp] ; ret
+    if thunk[0] != 0x8b || thunk[1] & 0xc7 != 0x04 || thunk[2] != 0x24 || thunk[3] != 0xc3 {
+        return None;
+    }
+    let register_code = (thunk[1] >> 3) & 7;
+    let add_offset = call_offset + 5;
+    let immediate = if register_code == 0 && code.get(add_offset) == Some(&0x05) {
+        read_u32(code, add_offset + 1)?
+    } else if code.get(add_offset) == Some(&0x81)
+        && code.get(add_offset + 1) == Some(&(0xc0 | register_code))
+    {
+        read_u32(code, add_offset + 2)?
+    } else {
+        return None;
+    };
+    let register = x86_register(register_code)?;
+    Some((register, after_call.wrapping_add(immediate) as usize))
+}
+
+fn x86_register(code: u8) -> Option<Register> {
+    [
+        Register::EAX,
+        Register::ECX,
+        Register::EDX,
+        Register::EBX,
+        Register::ESP,
+        Register::EBP,
+        Register::ESI,
+        Register::EDI,
+    ]
+    .get(code as usize)
+    .copied()
+}
+
+fn add_x86_displacement(address: usize, displacement: i32) -> usize {
+    (address as u32).wrapping_add(displacement as u32) as usize
+}
+
+fn read_u32(code: &[u8], offset: usize) -> Option<u32> {
+    code.get(offset..offset + 4)
+        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn read_i32(code: &[u8], offset: usize) -> Option<i32> {
+    read_u32(code, offset).map(|value| value as i32)
 }
 
 /// arm64 form of [`discover`]. A producer allocates the 0x28-byte item with

@@ -26,7 +26,6 @@ pub(crate) const PLATFORM: Architecture = match Architecture::current() {
 /// an entry's offset from `code.base`, the offset of the global it points to.
 /// The entry must be an aligned slot in the module's data and point back
 /// into the module.
-#[cfg(target_arch = "aarch64")]
 pub(crate) fn got_reader(code: &CodeRegion, module: &str) -> impl Fn(usize) -> Option<usize> {
     let ranges = vapor_forge_memory::find_proc_self_module_data(module, MAX_GOT_MAPPINGS)
         .unwrap_or_default();
@@ -50,7 +49,6 @@ pub(crate) fn got_reader(code: &CodeRegion, module: &str) -> impl Fn(usize) -> O
 }
 
 /// Mappings read when collecting a module's data ranges for GOT reads.
-#[cfg(target_arch = "aarch64")]
 const MAX_GOT_MAPPINGS: usize = 64;
 
 pub(crate) fn check_resolved_target(

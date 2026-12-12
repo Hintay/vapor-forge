@@ -1249,9 +1249,13 @@ impl Analysis<'_> {
             self.functions_referencing(&[delayed_close.vtable_rva]),
             "delayed-close posts",
         )?;
-        let decoded =
-            work_item_site::decode_msvc(self.text.base as usize, self.text.bytes, site as usize)
-                .map_err(|error| format!("work item post: {error}"))?;
+        let decoded = work_item_site::decode::<Win64>(
+            self.text.base as usize,
+            self.text.bytes,
+            site as usize,
+            &|_| None,
+        )
+        .map_err(|error| format!("work item post: {error}"))?;
         let add_work_item = u32::try_from(decoded.add_work_item).map_err(|_| "AddWorkItem RVA")?;
         if !self
             .functions_loading(ADD_WORK_ITEM_ASSERT)
