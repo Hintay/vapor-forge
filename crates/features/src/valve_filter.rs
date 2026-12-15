@@ -9,9 +9,9 @@ use vapor_forge_config::{AppId, RuntimeConfig};
 use vapor_forge_steam_protocol::{
     app_id_from_game_id, assemble_raw, legacy_store_user_stats_game_id, service_method_app_id,
     CMsgClientGamesPlayed, CMsgClientSharedLibraryStopPlaying, CMsgProtoBufHeader,
-    ClientStatsUpdated, ClientStoreUserStats2Request, ClientStoreUserStatsResponse,
-    EMSG_SERVICE_METHOD_RESPONSE, EMSG_STATS_UPDATED, EMSG_STORE_USERSTATS, EMSG_STORE_USERSTATS2,
-    EMSG_STORE_USERSTATS_RESPONSE, ERESULT_OK, K_MSG_HDR_PROTO_FLAG,
+    ClientStoreUserStats2Request, ClientStoreUserStatsResponse, EMSG_SERVICE_METHOD_RESPONSE,
+    EMSG_STORE_USERSTATS, EMSG_STORE_USERSTATS2, EMSG_STORE_USERSTATS_RESPONSE, ERESULT_OK,
+    K_MSG_HDR_PROTO_FLAG,
 };
 
 pub const APP_INTERFACE_METRICS: &str = "ClientMetrics.ClientAppInterfaceStatsReport#1";
@@ -237,47 +237,36 @@ pub fn store_stats_action_with_ownership(
     }
 }
 
-/// Build a terminal response for an intercepted StoreStats request.
+/// Build a terminal response for an intercepted StoreStats request. Steam's
+/// store job reads the reply to either request as
+/// `CMsgClientStoreUserStatsResponse`.
 pub fn store_stats_response(
     emsg: u32,
     header_bytes: &[u8],
     body: &[u8],
     eresult: i32,
 ) -> Option<Vec<u8>> {
-    match emsg {
-        EMSG_STORE_USERSTATS => {
-            let game_id = legacy_store_user_stats_game_id(body)?;
-            let response = ClientStoreUserStatsResponse {
-                game_id: Some(game_id),
-                eresult: Some(eresult),
-                crc_stats: None,
-                stats_failed_validation: Vec::new(),
-                stats_out_of_date: Some(false),
-            };
-            Some(emsg_response_with_result(
-                EMSG_STORE_USERSTATS_RESPONSE,
-                header_bytes,
-                response.encode_to_vec(),
-                eresult,
-            ))
-        }
+    let (game_id, crc_stats) = match emsg {
+        EMSG_STORE_USERSTATS => (legacy_store_user_stats_game_id(body)?, None),
         EMSG_STORE_USERSTATS2 => {
             let request = ClientStoreUserStats2Request::decode(body).ok()?;
-            let response = ClientStatsUpdated {
-                steam_id: request.settee_steam_id.or(request.settor_steam_id),
-                game_id: request.game_id,
-                crc_stats: request.crc_stats,
-                updated_stats: request.stats,
-            };
-            Some(emsg_response_with_result(
-                EMSG_STATS_UPDATED,
-                header_bytes,
-                response.encode_to_vec(),
-                eresult,
-            ))
+            (request.game_id?, request.crc_stats)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    let response = ClientStoreUserStatsResponse {
+        game_id: Some(game_id),
+        eresult: Some(eresult),
+        crc_stats,
+        stats_failed_validation: Vec::new(),
+        stats_out_of_date: Some(false),
+    };
+    Some(emsg_response_with_result(
+        EMSG_STORE_USERSTATS_RESPONSE,
+        header_bytes,
+        response.encode_to_vec(),
+        eresult,
+    ))
 }
 
 pub fn service_response(header_bytes: &[u8], body: Vec<u8>, eresult: i32) -> Vec<u8> {
@@ -467,14 +456,15 @@ mod tests {
         .expect("response should be built");
         let (emsg, header, body) = vapor_forge_steam_protocol::unpack_raw(&packet).unwrap();
 
-        assert_eq!(emsg, EMSG_STATS_UPDATED | K_MSG_HDR_PROTO_FLAG);
+        assert_eq!(emsg, EMSG_STORE_USERSTATS_RESPONSE | K_MSG_HDR_PROTO_FLAG);
         assert_eq!(
             CMsgProtoBufHeader::decode(header).unwrap().eresult,
             Some(ERESULT_INVALID_PARAM)
         );
-        let response = ClientStatsUpdated::decode(body).unwrap();
-        assert_eq!(response.steam_id, Some(11));
+        let response = ClientStoreUserStatsResponse::decode(body).unwrap();
         assert_eq!(response.game_id, Some(736_262));
+        assert_eq!(response.eresult, Some(ERESULT_INVALID_PARAM));
+        assert_eq!(response.crc_stats, Some(19));
     }
 
     #[test]

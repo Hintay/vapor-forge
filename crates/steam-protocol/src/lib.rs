@@ -1552,7 +1552,7 @@ pub struct StoreUserStatsEntry {
     pub stat_value: Option<u32>,
 }
 
-/// EMsg 821 local acknowledgement for EMsg 820.
+/// EMsg 821, the reply to EMsg 820 and EMsg 5466.
 #[derive(Clone, prost::Message)]
 pub struct ClientStoreUserStatsResponse {
     #[prost(fixed64, optional, tag = "1")]
@@ -1592,7 +1592,7 @@ pub struct ClientStoreUserStats2Request {
     pub stats: Vec<StoreUserStatsEntry>,
 }
 
-/// EMsg 5467 local acknowledgement for EMsg 5466.
+/// EMsg 5467, stats the server changed for a game.
 #[derive(Clone, prost::Message)]
 pub struct ClientStatsUpdated {
     #[prost(fixed64, optional, tag = "1")]
