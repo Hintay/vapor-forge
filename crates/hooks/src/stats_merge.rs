@@ -27,7 +27,9 @@ pub(crate) fn merge_service_stats_response(
     backend: Option<&AppStatsResult>,
 ) -> Option<Vec<u8>> {
     let app_id = request.appid.filter(|app_id| *app_id != 0)?;
-    donor.schema = (request.sha_schema != donor.sha_schema).then(|| full_schema.to_vec());
+    // An app without a schema gets none: Steam fails to parse an empty one.
+    donor.schema = (!full_schema.is_empty() && request.sha_schema != donor.sha_schema)
+        .then(|| full_schema.to_vec());
     donor.stats.clear();
     donor.crc_stats = None;
     donor.crc_schema = None;
@@ -66,7 +68,7 @@ pub(crate) fn merge_legacy_stats_response(
     let game_id = request.game_id?;
     let app_id = app_id_from_game_id(game_id)?;
     donor.game_id = Some(game_id);
-    donor.schema = Some(full_schema.to_vec());
+    donor.schema = (!full_schema.is_empty()).then(|| full_schema.to_vec());
     donor.stats.clear();
     donor.achievement_blocks.clear();
     donor.crc_stats = None;
@@ -935,6 +937,33 @@ mod tests {
         .unwrap();
         assert_eq!(repeat.crc_stats, Some(expected));
         assert!(repeat.stats.is_empty());
+    }
+
+    #[test]
+    fn responses_for_an_app_without_a_schema_carry_none() {
+        let service = PlayerGetUserStatsRequest {
+            appid: Some(480),
+            sha_schema: Some(vec![1]),
+            ..Default::default()
+        };
+        let mut donor = donor_service_response(&[]);
+        donor.sha_schema = None;
+        donor.schema = None;
+        let body = merge_service_stats_response(&service, donor, &[], None).unwrap();
+        let response = PlayerGetUserStatsResponse::decode(body.as_slice()).unwrap();
+        assert_eq!(response.schema, None);
+        assert!(response.stats.is_empty());
+
+        let legacy = ClientGetUserStatsRequest {
+            game_id: Some(480),
+            ..Default::default()
+        };
+        let mut donor = donor_legacy_response(&[]);
+        donor.schema = None;
+        let body = merge_legacy_stats_response(&legacy, donor, &[], None).unwrap();
+        let response = ClientGetUserStatsResponse::decode(body.as_slice()).unwrap();
+        assert_eq!(response.schema, None);
+        assert!(response.stats.is_empty());
     }
 
     #[test]

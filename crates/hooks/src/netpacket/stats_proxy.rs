@@ -600,6 +600,27 @@ fn inject_merged_stats_response(
     app_id: u32,
     response_generation: u64,
 ) {
+    inject_stats_response(
+        kind,
+        donor,
+        full_schema,
+        backend,
+        app_id,
+        response_generation,
+        ERESULT_OK,
+    );
+}
+
+/// [`inject_merged_stats_response`] with the result a service reply carries.
+fn inject_stats_response(
+    kind: PendingStatsRequestKind,
+    donor: DonorStatsResponse,
+    full_schema: &[u8],
+    backend: Option<&AppStatsResult>,
+    app_id: u32,
+    response_generation: u64,
+    service_eresult: i32,
+) {
     let packet = match (kind, donor) {
         (
             PendingStatsRequestKind::Service {
@@ -624,7 +645,7 @@ fn inject_merged_stats_response(
                 );
                 return;
             };
-            valve_filter::service_response(&header_bytes, body, ERESULT_OK)
+            valve_filter::service_response(&header_bytes, body, service_eresult)
         }
         (
             PendingStatsRequestKind::Legacy {
@@ -1188,13 +1209,15 @@ pub(super) fn handle_proxy_service_stats_response(
         // baseline snapshot does not poll an empty stats map.
         crate::client::achievement::note_schema_unavailable(app_id);
         warn!(app_id, "netpacket: donor stats response omitted schema");
-        inject_merged_stats_response(
+        // Answer as Valve did, which is what Steam gets for such an app.
+        inject_stats_response(
             kind,
             DonorStatsResponse::Service(donor),
             &[],
             None,
             app_id,
             response_generation,
+            hdr.eresult.unwrap_or(ERESULT_OK),
         );
         return Some(RecvFrameDecision::Drop);
     };
