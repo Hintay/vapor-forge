@@ -86,7 +86,7 @@ locate = { impl = { class = "CSteamEngine", interface = "IClientUtils", method =
 locate = { string_ref = "callback->m_pRegisteredWithMgr == nullptr", predicate = "validated" }
 
 [steamclient."CUserInterface::Init"]
-locate = { calls = [{ vtable_ref = "IClientUserMap" }, { vtable_ref = "IClientUserStatsMap" }, { vtable_ref = "IClientConfigStoreMap" }] }
+locate = { calls = [{ vtable_ref = "IClientUserMap", reads_args = [1] }, { vtable_ref = "IClientUserStatsMap", reads_args = [1] }, { vtable_ref = "IClientConfigStoreMap", reads_args = [1] }] }
 
 [steamclient."CUserInterface::~CUserInterface"]
 locate = { string_ref = "m_cRefCount == 0" }
