@@ -216,7 +216,10 @@ jobs:
             cargo install cargo-zigbuild --locked --force --version "${CARGO_ZIGBUILD_VERSION}"
           fi
 
-      # The arm64 build compiles its C dependencies with Zig as the cross compiler.
+      # The arm64 build compiles its C dependencies with Zig as the cross
+      # compiler. LuaJIT's build also strips its own command-line executable,
+      # which the host strip cannot read and the library does not use, so that
+      # step is skipped.
       - name: Clippy (i686 + x86_64 + aarch64)
         env:
           CFLAGS_aarch64_unknown_linux_gnu: -DLUAJIT_NO_UNWIND
@@ -225,7 +228,7 @@ jobs:
           cargo clippy -p vapor-forge-audit-loader --target i686-unknown-linux-gnu --locked -- -D warnings
           cargo clippy -p vapor-forge-audit-loader --target x86_64-unknown-linux-gnu --locked -- -D warnings
           cargo clippy -p vapor-forge-proton-inject --target x86_64-unknown-linux-gnu --locked -- -D warnings
-          cargo-zigbuild clippy -p vapor-forge-audit-loader --target "aarch64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked -- -D warnings
+          TARGET_STRIP=true cargo-zigbuild clippy -p vapor-forge-audit-loader --target "aarch64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked -- -D warnings
 
       - name: Build release
         env:
@@ -239,7 +242,7 @@ jobs:
           cargo zigbuild --release -p vapor-forge-audit-loader --target "i686-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
           cargo zigbuild --release -p vapor-forge-audit-loader --target "x86_64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
           cargo zigbuild --release -p vapor-forge-proton-inject --target "x86_64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
-          cargo zigbuild --release -p vapor-forge-audit-loader --target "aarch64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
+          TARGET_STRIP=true cargo zigbuild --release -p vapor-forge-audit-loader --target "aarch64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
 
       - name: Verify glibc baseline
         run: |
