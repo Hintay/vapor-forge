@@ -7,10 +7,11 @@ Yet another mod for the Steam client, built with Rust. It runs inside the Linux 
 | Platform | Steam client | Status |
 | --- | --- | --- |
 | Linux | 32-bit and 64-bit native client | Supported |
+| Linux | arm64 client | Beta |
 | Windows | 64-bit client | Beta |
 | macOS | Apple silicon (arm64) and Intel (x86_64) | Beta |
 
-Beta platforms have every feature below except Proton injection, which is Linux only. They have had less testing than Linux, so expect rough edges and report problems in [Issues](https://github.com/Hintay/vapor-forge/issues).
+Beta platforms have every feature below except Proton injection, which is x86 Linux only. They have had less testing than Linux, so expect rough edges and report problems in [Issues](https://github.com/Hintay/vapor-forge/issues).
 
 ## Features
 
@@ -48,7 +49,7 @@ Then restart Steam. On a Steam Deck, run these commands in Konsole in Desktop Mo
 
 The installer only writes to your home directory, so it needs no root access and survives SteamOS updates. It:
 
-- copies the libraries to `~/.local/share/vapor-forge/{i686,x86_64}/`
+- copies the libraries to `~/.local/share/vapor-forge/{i686,x86_64}/`, or to `aarch64/` on an arm64 machine
 - adds a systemd user drop-in that sets `LD_AUDIT` for `steam-launcher.service` (Steam Deck Gaming Mode) and for `app-steam@autostart.service` (Steam started at login in a desktop session)
 - if `~/.env.steam` exists (for example from the [Decky Env Editor](https://github.com/Hintay/decky-launcher-env) plugin), adds the libraries to its `LD_AUDIT` line, because that file overrides the drop-in. Other entries on the line are kept.
 - writes `~/.local/share/applications/steam.desktop`, a copy of the system Steam launcher with `LD_AUDIT` added, so Steam started from the application menu loads Vapor Forge too. If another Steam mod already owns that file, the installer leaves it and writes `vapor-forge.desktop` instead. That entry loads only Vapor Forge; if the other launcher sets `LD_AUDIT`, the installer prints the entries it left out so you can add one back yourself if you know it is safe.

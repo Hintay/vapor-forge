@@ -30,12 +30,21 @@ DESKTOP_MARK=X-Vapor-Forge-Override=true
 # they are.
 COMPANION_DESKTOP=$DATA_HOME/applications/vapor-forge.desktop
 COMPANION_MARK=X-Vapor-Forge-Companion=true
-LIBS=(libvapor_forge.so libvapor_forge_proton_inject.so)
-ARCHES=(i686 x86_64)
-
-# The loader skips the entry whose ELF class does not match the process, so
-# listing both covers the 32-bit and the 64-bit Steam client.
-LD_AUDIT_VALUE=$LIB_DIR/i686/libvapor_forge.so:$LIB_DIR/x86_64/libvapor_forge.so
+case "$(uname -m)" in
+aarch64 | arm64)
+	# The arm64 client runs no Proton games, so it has no injection helper.
+	LIBS=(libvapor_forge.so)
+	ARCHES=(aarch64)
+	LD_AUDIT_VALUE=$LIB_DIR/aarch64/libvapor_forge.so
+	;;
+*)
+	LIBS=(libvapor_forge.so libvapor_forge_proton_inject.so)
+	ARCHES=(i686 x86_64)
+	# The loader skips the entry whose ELF class does not match the process,
+	# so listing both covers the 32-bit and the 64-bit Steam client.
+	LD_AUDIT_VALUE=$LIB_DIR/i686/libvapor_forge.so:$LIB_DIR/x86_64/libvapor_forge.so
+	;;
+esac
 
 reload_units() {
 	if command -v systemctl >/dev/null 2>&1; then
