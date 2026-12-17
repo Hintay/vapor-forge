@@ -376,7 +376,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      # The release notes read the history back to the previous tag.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: actions/download-artifact@v8
         with:
@@ -428,6 +431,32 @@ jobs:
           openssl pkeyutl -sign -rawin -inkey "$key" \
             -in updater/vapor-forge-manifest.toml -out updater/vapor-forge-manifest.toml.sig
 
+      # The notes cover the changes since the previous tag; a full release
+      # looks past pre-release tags to the last full release.
+      - name: Release notes range
+        id: notes
+        run: |
+          set -eu
+          case "$GITHUB_REF_NAME" in
+          *-*)
+            previous="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^")"
+            echo "args=--strip header -- ${previous}..${GITHUB_REF_NAME}" >>"$GITHUB_OUTPUT"
+            ;;
+          *)
+            previous="$(git describe --tags --abbrev=0 --exclude '*-*' "${GITHUB_REF_NAME}^")"
+            echo "args=--strip header --ignore-tags '.*-.*' -- ${previous}..${GITHUB_REF_NAME}" >>"$GITHUB_OUTPUT"
+            ;;
+          esac
+
+      - name: Release notes
+        uses: orhun/git-cliff-action@v4
+        with:
+          version: v2.14.2
+          config: cliff.toml
+          args: ${{ steps.notes.outputs.args }}
+        env:
+          OUTPUT: RELEASE_NOTES.md
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
@@ -437,5 +466,5 @@ jobs:
             vapor-forge-*-macos.zip
             vapor-forge-*-windows-x64.zip
             updater/*
-          generate_release_notes: true
+          body_path: RELEASE_NOTES.md
           draft: true
