@@ -17,6 +17,7 @@ use vapor_forge_targets::scan::{
 };
 use vapor_forge_targets::unix;
 use vapor_forge_targets::unix::proxy_abi;
+use vapor_forge_targets::user_stats_abi;
 
 fn main() {
     if let Err(error) = run() {
@@ -620,6 +621,13 @@ fn scan_pe_module(
                 }),
             );
             report(
+                "IClientUserStats game argument",
+                targets
+                    .user_stats_game_id
+                    .as_ref()
+                    .map(|argument| argument.declaration().to_owned()),
+            );
+            report(
                 "app-info lookup",
                 targets
                     .app_info
@@ -1106,8 +1114,8 @@ fn scan_proxy_abi<'n>(
         proxy_abi::config_store_uint64(&image),
     );
     report(
-        "IClientUserStats wrapper CGameID ABI",
-        proxy_abi::user_stats_calls(&image),
+        "IClientUserStats game argument",
+        user_stats_abi::decode(&image).map(|argument| argument.declaration().to_owned()),
     );
     let resolved = resolved
         .map(|(name, offset)| (name, code_vaddr + offset as u64))

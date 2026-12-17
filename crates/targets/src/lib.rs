@@ -34,6 +34,8 @@ pub mod steam_app;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod unix;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
+pub mod user_stats_abi;
+#[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod windows;
 #[cfg(any(feature = "runtime-semantic", feature = "tools"))]
 pub mod work_item_site;

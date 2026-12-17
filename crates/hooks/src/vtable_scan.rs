@@ -8,12 +8,16 @@ use std::collections::HashMap;
 use std::sync::Once;
 use std::sync::OnceLock;
 
+use vapor_forge_targets::user_stats_abi::GameIdArgument;
+
 #[cfg(not(windows))]
 use tracing::{debug, info, warn};
 
 #[cfg(not(windows))]
 static SCAN_ONCE: Once = Once::new();
 static SCAN_RESULT: OnceLock<ScanResult> = OnceLock::new();
+/// How the `IClientUserStats` methods take the game.
+static USER_STATS_GAME_ID: OnceLock<GameIdArgument> = OnceLock::new();
 
 #[derive(Clone, Debug)]
 pub struct Method {
@@ -63,7 +67,10 @@ pub fn find_interface(iface: &str) -> Option<&'static Interface> {
     Some(&result.interfaces[idx])
 }
 
-#[cfg(not(windows))]
+pub fn user_stats_game_id() -> Option<GameIdArgument> {
+    USER_STATS_GAME_ID.get().copied()
+}
+
 pub fn slots_of(iface: &str, method: &str) -> Vec<usize> {
     let Some(result) = SCAN_RESULT.get() else {
         return Vec::new();
@@ -90,9 +97,17 @@ pub fn method_address(class: &str, slot: usize) -> Option<usize> {
 }
 
 /// Interfaces located in steamclient64.dll: name and IPC proxy vtable, with
-/// the slots of their named methods.
+/// the slots of their named methods, and how `IClientUserStats` takes the
+/// game.
 #[cfg(windows)]
-pub fn install_windows(interfaces: &[(&str, usize)], methods: &[(&str, Vec<(String, usize)>)]) {
+pub fn install_windows(
+    interfaces: &[(&str, usize)],
+    methods: &[(&str, Vec<(String, usize)>)],
+    user_stats_game_id: Option<GameIdArgument>,
+) {
+    if let Some(argument) = user_stats_game_id {
+        let _ = USER_STATS_GAME_ID.set(argument);
+    }
     let interfaces: Vec<Interface> = interfaces
         .iter()
         .map(|&(name, vtable_va)| Interface {
@@ -220,6 +235,12 @@ fn do_scan() {
             });
         }
     }
+    match vapor_forge_targets::user_stats_abi::decode(&image) {
+        Ok(argument) => {
+            let _ = USER_STATS_GAME_ID.set(argument);
+        }
+        Err(error) => warn!(%error, "vtable-scan: the IClientUserStats game argument is unknown"),
+    }
     drop(image);
 
     let by_name = interfaces
@@ -236,6 +257,9 @@ fn do_scan() {
         found = interfaces.len(),
         expected = SCANNED_INTERFACES.len() + SLOT_CLASSES.len(),
         func_hashes = func_hash_count,
+        user_stats_game = USER_STATS_GAME_ID
+            .get()
+            .map(|argument| argument.declaration()),
         elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
         "vtable-scan complete"
     );

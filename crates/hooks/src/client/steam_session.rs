@@ -12,6 +12,7 @@ use super::user_stats::{
 };
 use std::ffi::CStr;
 use vapor_forge_features::playtime::{PlaytimeGame, PlaytimeSnapshot};
+use vapor_forge_targets::user_stats_abi::GameIdArgument;
 
 #[cfg(target_os = "linux")]
 const TIER0_SONAME: &CStr = c"libtier0_s.so";
@@ -45,18 +46,21 @@ type ThreadSetDebugNameFn = unsafe extern "C" fn(*const c_char);
 // ingest side. See docs/developer/steam-playtime-source-analysis.md.
 type BGetAppMinutesPlayedFn = unsafe extern "C" fn(*mut c_void, u32, *mut i32, *mut i32) -> bool;
 type GetAppLastPlayedTimeFn = unsafe extern "C" fn(*mut c_void, u32) -> u32;
-type GetNumStatsFn = unsafe extern "C" fn(*mut c_void, *const u64) -> u32;
-type GetStatNameFn = unsafe extern "C" fn(*mut c_void, *const u64, u32) -> *const c_char;
-type GetStatTypeFn = unsafe extern "C" fn(*mut c_void, *const u64, *const c_char) -> i32;
-type GetStatIntFn = unsafe extern "C" fn(*mut c_void, *const u64, *const c_char, *mut i32) -> bool;
-type GetStatFloatFn =
-    unsafe extern "C" fn(*mut c_void, *const u64, *const c_char, *mut f32) -> bool;
-type GetNumAchievementsFn = unsafe extern "C" fn(*mut c_void, *const u64) -> u32;
-type GetAchievementNameFn = unsafe extern "C" fn(*mut c_void, *const u64, u32) -> *const c_char;
-/// Slot 22. It names the user and returns the completion handle.
-type RequestUserStatsFn = unsafe extern "C" fn(*mut c_void, u64, *const u64) -> u64;
+/// The game argument of the `IClientUserStats` methods, one machine word in
+/// either form: the address of a 64-bit game ID where they take
+/// `const CGameID&`, or the app ID where they take `AppId_t`.
+type GameArg = usize;
+type GetNumStatsFn = unsafe extern "C" fn(*mut c_void, GameArg) -> u32;
+type GetStatNameFn = unsafe extern "C" fn(*mut c_void, GameArg, u32) -> *const c_char;
+type GetStatTypeFn = unsafe extern "C" fn(*mut c_void, GameArg, *const c_char) -> i32;
+type GetStatIntFn = unsafe extern "C" fn(*mut c_void, GameArg, *const c_char, *mut i32) -> bool;
+type GetStatFloatFn = unsafe extern "C" fn(*mut c_void, GameArg, *const c_char, *mut f32) -> bool;
+type GetNumAchievementsFn = unsafe extern "C" fn(*mut c_void, GameArg) -> u32;
+type GetAchievementNameFn = unsafe extern "C" fn(*mut c_void, GameArg, u32) -> *const c_char;
+/// It names the user and returns the completion handle.
+type RequestUserStatsFn = unsafe extern "C" fn(*mut c_void, u64, GameArg) -> u64;
 type GetAchievementFn =
-    unsafe extern "C" fn(*mut c_void, *const u64, *const c_char, *mut bool, *mut u32) -> bool;
+    unsafe extern "C" fn(*mut c_void, GameArg, *const c_char, *mut bool, *mut u32) -> bool;
 
 /// What one `RequestUserStats` probe observed.
 #[cfg(any(debug_assertions, test))]
@@ -67,57 +71,74 @@ pub(crate) struct UserStatsProbe {
     pub(crate) samples: Vec<String>,
 }
 
-/// Slot layout of Steam's `IClientUserStats` interface vtable.
-///
-/// Slot 6 is `DeprecatedPublic_RequestCurrentStats`, which sits between
-/// `RequestCurrentStats` and `GetStat(int32)`. Omitting it shifted every later
-/// accessor down by one: `get_stat_int` reached
-/// `DeprecatedPublic_RequestCurrentStats`, which ignores the trailing arguments
-/// and leaves the output untouched, so every integer stat read back as zero, and
-/// `get_stat_float` reached `GetStat(int32)`, which writes an `i32` bit pattern
-/// into an `f32`. The padding run happened to keep `get_achievement` correct.
-///
-/// Slots below were read off the live interface vtable, whose entries name
-/// themselves: 0 GetNumStats, 1 GetStatName, 2 GetStatType,
-/// 3 GetNumAchievements, 4 GetAchievementName, 5 RequestCurrentStats,
-/// 6 DeprecatedPublic_RequestCurrentStats, 7 GetStat(int32), 8 GetStat(float),
-/// 9 SetStat(int32), 10 SetStat(float), 11 UpdateAvgRateStat, 12 GetAchievement,
-/// 13 SetAchievement, 14 ClearAchievement, 15 GetAchievementProgress,
-/// 16 StoreStats, 17 GetAchievementIcon, 18 BGetAchievementIconURL,
-/// 19 GetAchievementDisplayAttribute, 20 IndicateAchievementProgress,
-/// 21 SetMaxStatsLoaded, 22 RequestUserStats.
-///
-/// The same order was independently recovered from the 64-bit build, where the
-/// interface vtable sits at 0x2b0a2b8 and its 55 method-name strings form a closed
-/// block, so no slot in this range is unaccounted for.
-#[repr(C)]
-struct ClientUserStatsVTable {
+/// The `IClientUserStats` methods the session calls, read by name from the
+/// live proxy vtable: their slots move between client builds.
+#[derive(Clone, Copy)]
+struct UserStatsMethods {
     get_num_stats: GetNumStatsFn,
     get_stat_name: GetStatNameFn,
     get_stat_type: GetStatTypeFn,
     get_num_achievements: GetNumAchievementsFn,
     get_achievement_name: GetAchievementNameFn,
-    /// `RequestCurrentStats`. Slot 22 is used because it returns a handle.
-    _request_current_stats: usize,
-    _deprecated_request_current_stats: usize,
-    /// `GetStat(int32*)` then `GetStat(float*)`; MSVC lays out the overloads
-    /// in reverse order.
-    #[cfg(not(windows))]
     get_stat_int: GetStatIntFn,
     get_stat_float: GetStatFloatFn,
-    #[cfg(windows)]
-    get_stat_int: GetStatIntFn,
-    /// `SetStat(int32)`, `SetStat(float)`, `UpdateAvgRateStat`. Average-rate
-    /// stats have their own setter here, so a float setter alone cannot cover
-    /// them.
-    _setters_9_11: [usize; 3],
     get_achievement: GetAchievementFn,
-    /// 13 SetAchievement, 14 ClearAchievement, 15 GetAchievementProgress,
-    /// 16 StoreStats, 17 GetAchievementIcon, 18 BGetAchievementIconURL,
-    /// 19 GetAchievementDisplayAttribute, 20 IndicateAchievementProgress,
-    /// 21 SetMaxStatsLoaded.
-    _slots_13_21: [usize; 9],
     request_user_stats: RequestUserStatsFn,
+}
+
+impl UserStatsMethods {
+    /// Read every method from the vtable of `stats`, the live proxy.
+    ///
+    /// # Safety
+    ///
+    /// `stats` must be the live `IClientUserStats` proxy the scanned layout
+    /// describes.
+    unsafe fn read(stats: *mut c_void) -> Result<Self, &'static str> {
+        let slot = |slot: usize| -> Result<usize, &'static str> {
+            // SAFETY: the slot comes from the scanned layout of this proxy.
+            unsafe { super::install::read_vtable_slot(stats, slot) }
+                .filter(|&address| address != 0)
+                .ok_or("IClientUserStats vtable slot is empty")
+        };
+        let address = |name: &str| {
+            crate::vtable_scan::slot_of("IClientUserStats", name)
+                .ok_or("IClientUserStats method is not in the scanned layout")
+                .and_then(slot)
+        };
+        // `GetStat(int32*)` and `GetStat(float*)` share a name; MSVC lays the
+        // overloads out in reverse declaration order.
+        let get_stat = crate::vtable_scan::slots_of("IClientUserStats", "GetStat");
+        let &[first, second] = get_stat.as_slice() else {
+            return Err("IClientUserStats GetStat overloads are not two");
+        };
+        #[cfg(not(windows))]
+        let (int_slot, float_slot) = (first, second);
+        #[cfg(windows)]
+        let (int_slot, float_slot) = (second, first);
+        // SAFETY: each address is the proxy method of that name, and the
+        // function types declare its ABI with the game as one word.
+        unsafe {
+            Ok(Self {
+                get_num_stats: std::mem::transmute::<usize, GetNumStatsFn>(address("GetNumStats")?),
+                get_stat_name: std::mem::transmute::<usize, GetStatNameFn>(address("GetStatName")?),
+                get_stat_type: std::mem::transmute::<usize, GetStatTypeFn>(address("GetStatType")?),
+                get_num_achievements: std::mem::transmute::<usize, GetNumAchievementsFn>(address(
+                    "GetNumAchievements",
+                )?),
+                get_achievement_name: std::mem::transmute::<usize, GetAchievementNameFn>(address(
+                    "GetAchievementName",
+                )?),
+                get_stat_int: std::mem::transmute::<usize, GetStatIntFn>(slot(int_slot)?),
+                get_stat_float: std::mem::transmute::<usize, GetStatFloatFn>(slot(float_slot)?),
+                get_achievement: std::mem::transmute::<usize, GetAchievementFn>(address(
+                    "GetAchievement",
+                )?),
+                request_user_stats: std::mem::transmute::<usize, RequestUserStatsFn>(address(
+                    "RequestUserStats",
+                )?),
+            })
+        }
+    }
 }
 
 struct SteamThreadContext {
@@ -189,7 +210,8 @@ pub(super) struct SteamUserStatsSession {
     captured: CapturedInterfaces,
     client_user: *mut c_void,
     stats: *mut c_void,
-    stats_vtable: *const ClientUserStatsVTable,
+    methods: UserStatsMethods,
+    game_id_argument: GameIdArgument,
 }
 
 impl SteamUserStatsSession {
@@ -202,19 +224,30 @@ impl SteamUserStatsSession {
         if captured.stats.is_null() {
             return Err("IClientUserStats context unavailable");
         }
-        let stats_vtable = super::steam_context::checked_call(captured, || {
-            // SAFETY: owner discovery captured this live IClientUserStats wrapper.
-            unsafe { object_vtable::<ClientUserStatsVTable>(captured.stats) }
-        })?
-        .ok_or("IClientUserStats vtable is unavailable")?;
+        let game_id_argument = crate::vtable_scan::user_stats_game_id()
+            .ok_or("IClientUserStats game argument is unknown")?;
+        let methods = super::steam_context::checked_call(captured, || {
+            // SAFETY: owner discovery captured this live IClientUserStats proxy.
+            unsafe { UserStatsMethods::read(captured.stats) }
+        })??;
         let session = Self {
             captured,
             client_user: captured.user,
             stats: captured.stats,
-            stats_vtable,
+            methods,
+            game_id_argument,
         };
         callback_notify::activate_session(captured.revision);
         Ok(session)
+    }
+
+    /// The game argument for `app_id`, with `game_id` holding its 64-bit
+    /// game ID for as long as the argument is used.
+    fn game_arg(&self, app_id: u32, game_id: &u64) -> GameArg {
+        match self.game_id_argument {
+            GameIdArgument::Reference => std::ptr::from_ref(game_id) as GameArg,
+            GameIdArgument::AppId => app_id as GameArg,
+        }
     }
 
     fn refresh_identity(&self) -> Result<u64, &'static str> {
@@ -313,9 +346,10 @@ impl SteamUserStatsSession {
             return Err("RequestUserStats issue window could not be registered");
         }
         let game_id = u64::from(app_id);
+        let game = self.game_arg(app_id, &game_id);
         let call = match self.checked_call(|| {
             // SAFETY: session construction validated the typed stats vtable.
-            unsafe { ((*self.stats_vtable).request_user_stats)(self.stats, steam_id64, &game_id) }
+            unsafe { (self.methods.request_user_stats)(self.stats, steam_id64, game) }
         }) {
             Ok(call) => call,
             Err(error) => {
@@ -339,13 +373,14 @@ impl SteamUserStatsSession {
     /// A single immediate read. Zero counts are not a completion signal.
     pub(super) fn stats_counts(&self, app_id: u32) -> Result<(u32, u32), &'static str> {
         let game_id = u64::from(app_id);
+        let game = self.game_arg(app_id, &game_id);
         let stat_count = self.checked_call(|| {
             // SAFETY: session construction validated the typed stats vtable.
-            unsafe { ((*self.stats_vtable).get_num_stats)(self.stats, &game_id) }
+            unsafe { (self.methods.get_num_stats)(self.stats, game) }
         })?;
         let achievement_count = self.checked_call(|| {
             // SAFETY: session construction validated the typed stats vtable.
-            unsafe { ((*self.stats_vtable).get_num_achievements)(self.stats, &game_id) }
+            unsafe { (self.methods.get_num_achievements)(self.stats, game) }
         })?;
         if stat_count > MAX_STATS || achievement_count > MAX_ACHIEVEMENTS {
             return Err("stats map count is invalid");
@@ -386,6 +421,7 @@ impl SteamUserStatsSession {
             return Err("achievement count is invalid");
         }
         let game_id = u64::from(app_id);
+        let game = self.game_arg(app_id, &game_id);
         let snapshot = self.checked_call(|| {
             let mut achievements = Vec::with_capacity(layout.achievements.len());
             for achievement in &layout.achievements {
@@ -394,9 +430,9 @@ impl SteamUserStatsSession {
                 // SAFETY: the layout owns a NUL-terminated key for the duration
                 // of this call and both output pointers reference live locals.
                 let got_achievement = unsafe {
-                    ((*self.stats_vtable).get_achievement)(
+                    (self.methods.get_achievement)(
                         self.stats,
-                        &game_id,
+                        game,
                         achievement.c_key.as_ptr(),
                         &mut unlocked,
                         &mut unlock_time,
@@ -418,9 +454,7 @@ impl SteamUserStatsSession {
                 let kind = match stat.kind {
                     SnapshotStatKind::Dynamic => {
                         // SAFETY: the layout-owned key and game id remain live.
-                        match unsafe {
-                            ((*self.stats_vtable).get_stat_type)(self.stats, &game_id, key_ptr)
-                        } {
+                        match unsafe { (self.methods.get_stat_type)(self.stats, game, key_ptr) } {
                             1 => SnapshotStatKind::Int,
                             2 => SnapshotStatKind::Float,
                             3 => SnapshotStatKind::AverageRate,
@@ -435,9 +469,7 @@ impl SteamUserStatsSession {
                         // SAFETY: output points to a live i32 and the layout owns
                         // the key for the complete guarded snapshot.
                         let got_stat = unsafe {
-                            ((*self.stats_vtable).get_stat_int)(
-                                self.stats, &game_id, key_ptr, &mut value,
-                            )
+                            (self.methods.get_stat_int)(self.stats, game, key_ptr, &mut value)
                         };
                         if !got_stat {
                             return Err("GetStat(int32) failed");
@@ -449,9 +481,7 @@ impl SteamUserStatsSession {
                         // SAFETY: output points to a live f32 and the layout owns
                         // the key for the complete guarded snapshot.
                         let got_stat = unsafe {
-                            ((*self.stats_vtable).get_stat_float)(
-                                self.stats, &game_id, key_ptr, &mut value,
-                            )
+                            (self.methods.get_stat_float)(self.stats, game, key_ptr, &mut value)
                         };
                         if !got_stat {
                             return Err("GetStat(float) failed");
@@ -493,6 +523,7 @@ impl SteamUserStatsSession {
         app_id: u32,
     ) -> Result<AchievementSnapshot, &'static str> {
         let game_id = u64::from(app_id);
+        let game = self.game_arg(app_id, &game_id);
         let (stat_count, achievement_count) = self.stats_counts(app_id)?;
         if achievement_count > MAX_ACHIEVEMENTS {
             return Err("achievement count is invalid");
@@ -503,9 +534,8 @@ impl SteamUserStatsSession {
             let (key_ptr, key) = self
                 .checked_call(|| {
                     // SAFETY: index is below the count reported by this stats map.
-                    let key_ptr = unsafe {
-                        ((*self.stats_vtable).get_achievement_name)(self.stats, &game_id, index)
-                    };
+                    let key_ptr =
+                        unsafe { (self.methods.get_achievement_name)(self.stats, game, index) };
                     bounded_key(key_ptr).map(|key| (key_ptr, key))
                 })?
                 .ok_or("achievement name is invalid")?;
@@ -514,9 +544,9 @@ impl SteamUserStatsSession {
             let got_achievement = self.checked_call(|| {
                 // SAFETY: all pointers reference live local values for this call.
                 unsafe {
-                    ((*self.stats_vtable).get_achievement)(
+                    (self.methods.get_achievement)(
                         self.stats,
-                        &game_id,
+                        game,
                         key_ptr,
                         &mut unlocked,
                         &mut unlock_time,
@@ -537,15 +567,13 @@ impl SteamUserStatsSession {
             let (key_ptr, key) = self
                 .checked_call(|| {
                     // SAFETY: index is below Steam's reported stat count.
-                    let key_ptr = unsafe {
-                        ((*self.stats_vtable).get_stat_name)(self.stats, &game_id, index)
-                    };
+                    let key_ptr = unsafe { (self.methods.get_stat_name)(self.stats, game, index) };
                     bounded_key(key_ptr).map(|key| (key_ptr, key))
                 })?
                 .ok_or("stat name is invalid")?;
             let stat_type = self.checked_call(|| {
                 // SAFETY: key is owned by Steam and valid for this call.
-                unsafe { ((*self.stats_vtable).get_stat_type)(self.stats, &game_id, key_ptr) }
+                unsafe { (self.methods.get_stat_type)(self.stats, game, key_ptr) }
             })?;
             let (value_type, value) = match stat_type {
                 1 => {
@@ -553,9 +581,7 @@ impl SteamUserStatsSession {
                     let got_stat = self.checked_call(|| {
                         // SAFETY: output points to a live i32 and the key/game are valid.
                         unsafe {
-                            ((*self.stats_vtable).get_stat_int)(
-                                self.stats, &game_id, key_ptr, &mut value,
-                            )
+                            (self.methods.get_stat_int)(self.stats, game, key_ptr, &mut value)
                         }
                     })?;
                     if !got_stat {
@@ -568,9 +594,7 @@ impl SteamUserStatsSession {
                     let got_stat = self.checked_call(|| {
                         // SAFETY: output points to a live f32 and the key/game are valid.
                         unsafe {
-                            ((*self.stats_vtable).get_stat_float)(
-                                self.stats, &game_id, key_ptr, &mut value,
-                            )
+                            (self.methods.get_stat_float)(self.stats, game, key_ptr, &mut value)
                         }
                     })?;
                     if !got_stat {
@@ -611,13 +635,14 @@ impl SteamUserStatsSession {
         result: i32,
     ) -> Result<UserStatsProbe, &'static str> {
         let game_id = u64::from(app_id);
+        let game = self.game_arg(app_id, &game_id);
         let (stat_count, achievement_count) = self.stats_counts(app_id)?;
         let mut samples = vec![format!(
             "api_call result {result} via SetAPICallResult event"
         )];
         if achievement_count > 0 || stat_count > 0 {
-            samples.extend(self.sample_achievements(&game_id, achievement_count)?);
-            samples.extend(self.sample_stats(&game_id, stat_count)?);
+            samples.extend(self.sample_achievements(game, achievement_count)?);
+            samples.extend(self.sample_stats(game, stat_count)?);
         }
         Ok(UserStatsProbe {
             api_call: call,
@@ -634,16 +659,15 @@ impl SteamUserStatsSession {
     /// map or left it alone.
     ///
     #[cfg(any(debug_assertions, test))]
-    fn sample_achievements(&self, game_id: &u64, count: u32) -> Result<Vec<String>, &'static str> {
+    fn sample_achievements(&self, game: GameArg, count: u32) -> Result<Vec<String>, &'static str> {
         const MAX: usize = 8;
         let mut out = Vec::new();
         let mut unlocked_total = 0;
         for index in 0..count {
             let key_and_ptr = self.checked_call(|| {
                 // SAFETY: index is below the count this map reported.
-                let key_ptr = unsafe {
-                    ((*self.stats_vtable).get_achievement_name)(self.stats, game_id, index)
-                };
+                let key_ptr =
+                    unsafe { (self.methods.get_achievement_name)(self.stats, game, index) };
                 bounded_key(key_ptr).map(|key| (key_ptr, key))
             })?;
             let Some((key_ptr, key)) = key_and_ptr else {
@@ -654,9 +678,9 @@ impl SteamUserStatsSession {
             let ok = self.checked_call(|| {
                 // SAFETY: both outputs point to live locals and the key is valid.
                 unsafe {
-                    ((*self.stats_vtable).get_achievement)(
+                    (self.methods.get_achievement)(
                         self.stats,
-                        game_id,
+                        game,
                         key_ptr,
                         &mut unlocked,
                         &mut unlock_time,
@@ -684,7 +708,7 @@ impl SteamUserStatsSession {
     /// seeing whether the values are plausible is the only way to settle it.
     ///
     #[cfg(any(debug_assertions, test))]
-    fn sample_stats(&self, game_id: &u64, stat_count: u32) -> Result<Vec<String>, &'static str> {
+    fn sample_stats(&self, game: GameArg, stat_count: u32) -> Result<Vec<String>, &'static str> {
         const PER_BUCKET: usize = 3;
         let mut by_type = std::collections::BTreeMap::<i32, u32>::new();
         let mut nonzero_int = Vec::new();
@@ -693,8 +717,7 @@ impl SteamUserStatsSession {
         for index in 0..stat_count {
             let key_and_ptr = self.checked_call(|| {
                 // SAFETY: index is below the count this map reported.
-                let key_ptr =
-                    unsafe { ((*self.stats_vtable).get_stat_name)(self.stats, game_id, index) };
+                let key_ptr = unsafe { (self.methods.get_stat_name)(self.stats, game, index) };
                 bounded_key(key_ptr).map(|key| (key_ptr, key))
             })?;
             let Some((key_ptr, key)) = key_and_ptr else {
@@ -702,7 +725,7 @@ impl SteamUserStatsSession {
             };
             let stat_type = self.checked_call(|| {
                 // SAFETY: key_ptr is owned by Steam and valid for this call.
-                unsafe { ((*self.stats_vtable).get_stat_type)(self.stats, game_id, key_ptr) }
+                unsafe { (self.methods.get_stat_type)(self.stats, game, key_ptr) }
             })?;
             *by_type.entry(stat_type).or_default() += 1;
             match stat_type {
@@ -711,9 +734,7 @@ impl SteamUserStatsSession {
                     let ok = self.checked_call(|| {
                         // SAFETY: output points to a live i32 and the key is valid.
                         unsafe {
-                            ((*self.stats_vtable).get_stat_int)(
-                                self.stats, game_id, key_ptr, &mut value,
-                            )
+                            (self.methods.get_stat_int)(self.stats, game, key_ptr, &mut value)
                         }
                     })?;
                     let line = format!("int[{index}] {key} ok={ok} value={value}");
@@ -730,9 +751,7 @@ impl SteamUserStatsSession {
                     let ok = self.checked_call(|| {
                         // SAFETY: output points to a live f32 and the key is valid.
                         unsafe {
-                            ((*self.stats_vtable).get_stat_float)(
-                                self.stats, game_id, key_ptr, &mut value,
-                            )
+                            (self.methods.get_stat_float)(self.stats, game, key_ptr, &mut value)
                         }
                     })?;
                     floats.push(format!(
@@ -793,15 +812,6 @@ impl Drop for SteamUserStatsSession {
     }
 }
 
-unsafe fn object_vtable<T>(object: *mut c_void) -> Option<*const T> {
-    if object.is_null() {
-        return None;
-    }
-    // SAFETY: caller guarantees object is a live C++ interface object.
-    let vtable = unsafe { object.cast::<*const T>().read() };
-    (!vtable.is_null()).then_some(vtable)
-}
-
 fn bounded_key(key: *const c_char) -> Option<String> {
     if key.is_null() {
         return None;
@@ -837,78 +847,4 @@ unsafe fn thread_set_debug_name_fn(address: *mut c_void) -> Option<ThreadSetDebu
         // SAFETY: caller resolved ThreadSetDebugName.
         unsafe { std::mem::transmute::<*mut c_void, ThreadSetDebugNameFn>(address) }
     })
-}
-
-#[cfg(test)]
-mod client_user_stats_vtable_layout {
-    use super::ClientUserStatsVTable;
-
-    // Slot numbers were read off the live IClientUserStats vtable. A field added
-    // or removed above one of these shifts every later accessor onto a different
-    // Steam method, and the failure is silent: the wrong method commonly returns
-    // success while leaving the output buffer untouched.
-    #[test]
-    fn matches_the_live_interface_slots() {
-        let slot = |offset: usize| offset / std::mem::size_of::<usize>();
-        assert_eq!(
-            slot(std::mem::offset_of!(ClientUserStatsVTable, get_num_stats)),
-            0
-        );
-        assert_eq!(
-            slot(std::mem::offset_of!(ClientUserStatsVTable, get_stat_name)),
-            1
-        );
-        assert_eq!(
-            slot(std::mem::offset_of!(ClientUserStatsVTable, get_stat_type)),
-            2
-        );
-        assert_eq!(
-            slot(std::mem::offset_of!(
-                ClientUserStatsVTable,
-                get_num_achievements
-            )),
-            3
-        );
-        assert_eq!(
-            slot(std::mem::offset_of!(
-                ClientUserStatsVTable,
-                get_achievement_name
-            )),
-            4
-        );
-        // Slot 5 is RequestCurrentStats and slot 6 is
-        // DeprecatedPublic_RequestCurrentStats. Neither is callable from here, but
-        // both still have to occupy their slot or every accessor below shifts.
-        assert_eq!(
-            slot(std::mem::offset_of!(
-                ClientUserStatsVTable,
-                _request_current_stats
-            )),
-            5
-        );
-        // MSVC lays out the two GetStat overloads in reverse order.
-        let (int_slot, float_slot) = if cfg!(windows) { (8, 7) } else { (7, 8) };
-        assert_eq!(
-            slot(std::mem::offset_of!(ClientUserStatsVTable, get_stat_int)),
-            int_slot
-        );
-        assert_eq!(
-            slot(std::mem::offset_of!(ClientUserStatsVTable, get_stat_float)),
-            float_slot
-        );
-        // Slots 9 to 11 are SetStat(int32), SetStat(float), UpdateAvgRateStat.
-        assert_eq!(
-            slot(std::mem::offset_of!(ClientUserStatsVTable, get_achievement)),
-            12
-        );
-        // Slots 13 to 21 are the achievement setters, StoreStats, the icon and
-        // display accessors, and SetMaxStatsLoaded.
-        assert_eq!(
-            slot(std::mem::offset_of!(
-                ClientUserStatsVTable,
-                request_user_stats
-            )),
-            22
-        );
-    }
 }

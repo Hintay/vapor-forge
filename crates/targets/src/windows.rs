@@ -84,6 +84,8 @@ pub struct WindowsTargets {
     pub proxy_vtables: Result<ProxyVtables, String>,
     /// `(name, slot)` of every named method of those three interfaces.
     pub proxy_methods: Vec<(&'static str, Vec<(String, usize)>)>,
+    /// How the `IClientUserStats` methods take the game.
+    pub user_stats_game_id: Result<crate::user_stats_abi::GameIdArgument, String>,
     pub native_delivery: Result<NativeDelivery, String>,
     pub cloud_http: Result<CloudHttp, String>,
     /// The app-info cache: `rebuild` and `get_app_info` are RVAs of
@@ -328,6 +330,7 @@ impl<'a> Analysis<'a> {
                 .decoder(names::PROXY_VTABLES, "proxy_vtables")
                 .and_then(|_| self.proxy_vtables()),
             proxy_methods: self.proxy_methods(),
+            user_stats_game_id: crate::user_stats_abi::decode(&self.image),
             native_delivery: located
                 .decoder(names::NATIVE_DELIVERY, "native_delivery")
                 .and_then(|inputs| self.native_delivery(inputs[0])),

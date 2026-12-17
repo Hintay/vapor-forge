@@ -222,7 +222,11 @@ pub(super) fn install_steamclient() {
                 ("IClientConfigStore", base + vtables.config_store as usize),
             ],
             &targets.proxy_methods,
+            targets.user_stats_game_id.as_ref().ok().copied(),
         );
+        if let Err(error) = &targets.user_stats_game_id {
+            warn!(%error, "hook-install: the IClientUserStats game argument is unknown");
+        }
     }
     let http_start = match &targets.cloud_http {
         Ok(http) => {
