@@ -556,8 +556,8 @@ fn stats_response_linux(target: DebugTarget, args: &str, json_mode: bool) -> Str
     }
 
     match args.split_whitespace().collect::<Vec<_>>().as_slice() {
-        // Slot 22 RequestUserStats, the entry the Steam UI uses. Reports whether
-        // Steam's stats map ended up populated, which slot 5 RequestCurrentStats
+        // RequestUserStats, the entry the Steam UI uses. Reports whether
+        // Steam's stats map ended up populated, which RequestCurrentStats
         // does not achieve on this engine pipe.
         ["request", app_id] => match parse_u32_arg(app_id) {
             Ok(app_id) => match crate::client::user_stats::request_user_stats(app_id) {

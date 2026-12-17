@@ -69,5 +69,4 @@ pub const NATIVE_DELIVERY: &str = "NativeDelivery";
 pub const CLOUD_HTTP: &str = "CloudHttp";
 pub const APP_INFO: &str = "AppInfoLookup";
 pub const CURRENT_APP: &str = "CurrentApp";
-pub const PROXY_VTABLES: &str = "ProxyVtables";
 pub const HTML_WINDOW: &str = "CHTMLWindow";

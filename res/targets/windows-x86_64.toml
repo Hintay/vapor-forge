@@ -117,9 +117,6 @@ locate = { impl = { class = "CSteamEngine", interface = "IClientUtils", method =
 [steamclient."CurrentApp"]
 locate = { decoder = "current_app" }
 
-[steamclient."ProxyVtables"]
-locate = { decoder = "proxy_vtables" }
-
 [steamclient."IClientUserMap::GetSteamID"]
 locate = { proxy_method = { interface = "IClientUser", method = "GetSteamID" } }
 

@@ -27,7 +27,7 @@ pub(crate) fn resolve(code: &CodeRegion) {
         );
         return;
     }
-    let Some(stats_adapter) = crate::vtable_scan::method_address("CUserStats", slots[0]) else {
+    let Some(stats_adapter) = crate::vtable_scan::user_stats_slot(slots[0]) else {
         error!("current IPC AppID resolver source was not found");
         return;
     };

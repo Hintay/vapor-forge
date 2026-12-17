@@ -108,11 +108,8 @@ pub(super) fn install_steamclient() {
     };
     let _ = CODE_RANGE.set((code.base, code.base + code.bytes.len()));
 
-    let targets = match Analysis::new(&image) {
-        Ok(analysis) => {
-            let registry = registry("steamclient", &analysis);
-            analysis.resolve(&registry)
-        }
+    let analysis = match Analysis::new(&image) {
+        Ok(analysis) => analysis,
         Err(error) => {
             error!(%error, "hook-install: steamclient64.dll targets did not resolve");
             super::disable_hook_batch_capabilities(
@@ -122,6 +119,9 @@ pub(super) fn install_steamclient() {
             return;
         }
     };
+    crate::vtable_scan::install(analysis.image(), base as u64);
+    let registry = registry("steamclient", &analysis);
+    let targets = analysis.resolve(&registry);
     report_targets(&targets);
     let module = PeTargets {
         base,
@@ -214,20 +214,6 @@ pub(super) fn install_steamclient() {
             base + site.helper as usize,
         );
     }
-    if let Ok(vtables) = &targets.proxy_vtables {
-        crate::vtable_scan::install_windows(
-            &[
-                ("IClientUser", base + vtables.user as usize),
-                ("IClientUserStats", base + vtables.stats as usize),
-                ("IClientConfigStore", base + vtables.config_store as usize),
-            ],
-            &targets.proxy_methods,
-            targets.user_stats_game_id.as_ref().ok().copied(),
-        );
-        if let Err(error) = &targets.user_stats_game_id {
-            warn!(%error, "hook-install: the IClientUserStats game argument is unknown");
-        }
-    }
     let http_start = match &targets.cloud_http {
         Ok(http) => {
             cloud_http::set_windows_layout(http, base);
@@ -249,7 +235,9 @@ pub(super) fn install_steamclient() {
         PlatformDetours {
             // The proxy tables find the user's owner object, and the config
             // store reads the client ID back.
-            callback_events: targets.proxy_vtables.is_ok()
+            callback_events: ["IClientUser", "IClientUserStats", "IClientConfigStore"]
+                .into_iter()
+                .all(|name| crate::vtable_scan::find_interface(name).is_some())
                 && module.address(names::CONFIG_STORE_GET_UINT64).is_some()
                 && module.address(names::CONFIG_STORE_SET_UINT64).is_some(),
             get_pkg_info,

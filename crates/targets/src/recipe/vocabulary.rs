@@ -40,7 +40,6 @@ pub const WINDOWS: Vocabulary = Vocabulary {
         ("current_app", 0),
         ("html_window", 0),
         ("native_delivery", 1),
-        ("proxy_vtables", 0),
     ],
 };
 

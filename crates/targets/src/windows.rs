@@ -79,13 +79,6 @@ pub struct WindowsTargets {
     /// The engine global and the helper returning the AppID of the pipe whose
     /// IPC call is being served.
     pub current_app: Result<CurrentApp, String>,
-    /// Proxy vtables of `IClientUser`, `IClientUserStats` and
-    /// `IClientConfigStore`, the members `CUserInterface` owns.
-    pub proxy_vtables: Result<ProxyVtables, String>,
-    /// `(name, slot)` of every named method of those three interfaces.
-    pub proxy_methods: Vec<(&'static str, Vec<(String, usize)>)>,
-    /// How the `IClientUserStats` methods take the game.
-    pub user_stats_game_id: Result<crate::user_stats_abi::GameIdArgument, String>,
     pub native_delivery: Result<NativeDelivery, String>,
     pub cloud_http: Result<CloudHttp, String>,
     /// The app-info cache: `rebuild` and `get_app_info` are RVAs of
@@ -161,13 +154,6 @@ const ADD_WORK_ITEM_ASSERT: &str = "Failed to create first worker thread in AddW
 /// `ThreadProcess` are pure.
 const WORK_ITEM_SLOTS: usize = 8;
 const WORK_ITEM_PURE_SLOTS: [usize; 3] = [2, 3, 4];
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ProxyVtables {
-    pub user: u32,
-    pub stats: u32,
-    pub config_store: u32,
-}
 
 /// `SteamAPICallCompleted_t`, posted when an API call's result is set.
 const API_CALL_COMPLETED: u64 = 703;
@@ -270,7 +256,6 @@ impl<'a> Analysis<'a> {
     fn decode(&self, decoder: &str, inputs: &[u32]) -> Result<(), String> {
         match (decoder, inputs) {
             ("current_app", []) => self.current_app().map(drop),
-            ("proxy_vtables", []) => self.proxy_vtables().map(drop),
             ("native_delivery", &[init]) => self.native_delivery(init).map(drop),
             ("cloud_http", &[start]) => self.cloud_http(start).map(drop),
             ("app_info", &[lookup, mark]) => self.app_info(lookup, mark).map(drop),
@@ -326,11 +311,6 @@ impl<'a> Analysis<'a> {
             current_app: located
                 .decoder(names::CURRENT_APP, "current_app")
                 .and_then(|_| self.current_app()),
-            proxy_vtables: located
-                .decoder(names::PROXY_VTABLES, "proxy_vtables")
-                .and_then(|_| self.proxy_vtables()),
-            proxy_methods: self.proxy_methods(),
-            user_stats_game_id: crate::user_stats_abi::decode(&self.image),
             native_delivery: located
                 .decoder(names::NATIVE_DELIVERY, "native_delivery")
                 .and_then(|inputs| self.native_delivery(inputs[0])),
@@ -912,34 +892,6 @@ impl Analysis<'_> {
             Some(_) if sites.len() >= 2 => Err("the AppID lookups disagree".to_owned()),
             _ => Err("no repeated current-pipe AppID lookup".to_owned()),
         }
-    }
-
-    fn proxy_vtable(&self, interface: &str) -> Result<u32, String> {
-        self.layout(interface)
-            .map(|layout| layout.proxy_vtable as u32)
-    }
-
-    fn proxy_methods(&self) -> Vec<(&'static str, Vec<(String, usize)>)> {
-        ["IClientUser", "IClientUserStats", "IClientConfigStore"]
-            .into_iter()
-            .filter_map(|interface| {
-                let layout = self.layout(interface).ok()?;
-                let methods = layout
-                    .methods
-                    .iter()
-                    .map(|method| (method.name.clone(), method.slot))
-                    .collect();
-                Some((interface, methods))
-            })
-            .collect()
-    }
-
-    fn proxy_vtables(&self) -> Result<ProxyVtables, String> {
-        Ok(ProxyVtables {
-            user: self.proxy_vtable("IClientUser")?,
-            stats: self.proxy_vtable("IClientUserStats")?,
-            config_store: self.proxy_vtable("IClientConfigStore")?,
-        })
     }
 
     /// From `IClientUtils::SetAPICallResultWithoutPostingCallback` with its
@@ -1833,7 +1785,6 @@ mod tests {
             names::CLOUD_HTTP,
             names::APP_INFO,
             names::CURRENT_APP,
-            names::PROXY_VTABLES,
             "CAppInfoCache::GetOrAddAppData",
             "CPICSJobRequestProductInfoUpdate::MarkUnknownEntries",
         ]

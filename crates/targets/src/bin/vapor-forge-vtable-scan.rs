@@ -305,15 +305,6 @@ fn print_pe(
         }),
     );
     show(
-        "proxy vtables",
-        targets.proxy_vtables.as_ref().map(|v| {
-            format!(
-                "user=0x{:x} stats=0x{:x} config=0x{:x}",
-                v.user, v.stats, v.config_store
-            )
-        }),
-    );
-    show(
         "current pipe AppID",
         targets
             .current_app

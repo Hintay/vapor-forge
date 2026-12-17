@@ -611,19 +611,10 @@ fn scan_pe_module(
                     format!("engine=0x{:x} helper=0x{:x}", site.engine_slot, site.helper)
                 }),
             );
-            report(
-                "proxy vtables",
-                targets.proxy_vtables.as_ref().map(|vtables| {
-                    format!(
-                        "user=0x{:x} stats=0x{:x} config=0x{:x}",
-                        vtables.user, vtables.stats, vtables.config_store
-                    )
-                }),
-            );
+            let game_argument = user_stats_abi::decode(analysis.image());
             report(
                 "IClientUserStats game argument",
-                targets
-                    .user_stats_game_id
+                game_argument
                     .as_ref()
                     .map(|argument| argument.declaration().to_owned()),
             );
