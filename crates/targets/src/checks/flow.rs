@@ -1024,13 +1024,19 @@ fn spawn_process_evidence<I: Isa>(code: &[u8], offset: usize, p: &Context) -> Op
                 })
             })
     });
-    // The type is the top byte of the 32-bit account half, masked or
-    // shifted down.
+    // The type is the top byte of the 32-bit account half, masked, shifted
+    // down or extracted as a bitfield.
+    let type_bits = |fact: &Fact| {
+        fact.arith(Op::Shr, 24)
+            || fact.arith.is_some_and(|arith| {
+                matches!(arith.op, Op::Extract(_)) && arith.immediate == Some(24)
+            })
+    };
     let discriminator = (body
         .any(|fact| fact.arith(Op::And, 0xFF00_0000) || fact.arith(Op::Shr, 24))
         && body.has_constant(0x0200_0000))
         || body
-            .positions(|fact| fact.arith(Op::Shr, 24))
+            .positions(type_bits)
             .any(|index| body.follows(index, 3, |fact| fact.compares_constant(2)));
     let mut evidence = Evidence::required([
         ("known spawn argument layout", body.keeps(0)),

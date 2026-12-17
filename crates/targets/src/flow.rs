@@ -177,6 +177,8 @@ pub enum Op {
     Or,
     Shl,
     Shr,
+    /// `width` bits taken from the bit position in the immediate.
+    Extract(u8),
     Mul,
     /// `source + (other << n)`.
     ShiftedAdd(u8),

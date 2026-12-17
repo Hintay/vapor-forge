@@ -228,6 +228,14 @@ pub enum Insn {
         rn: u8,
         shift: u8,
     },
+    /// Unsigned bitfield extract: `width` bits from bit `lsb` (UBFM with
+    /// `immr <= imms` below the top bit).
+    Ubfx {
+        rd: u8,
+        rn: u8,
+        lsb: u8,
+        width: u8,
+    },
     Adrp {
         rd: u8,
         page: i64,
@@ -290,7 +298,9 @@ impl Insn {
             Self::StorePair { rn, writeback, .. } | Self::SimdPair { rn, writeback, .. } => {
                 [writeback.then_some(rn), None, None]
             }
-            Self::Lsr { rd, .. } | Self::Lsl { rd, .. } => [Some(rd), None, None],
+            Self::Lsr { rd, .. } | Self::Lsl { rd, .. } | Self::Ubfx { rd, .. } => {
+                [Some(rd), None, None]
+            }
             Self::CmpImm { .. }
             | Self::CmpReg { .. }
             | Self::TstImm { .. }
@@ -639,6 +649,14 @@ pub fn decode(word: u32, pc: i64) -> Insn {
                     rd,
                     rn,
                     shift: (top - imms) as u8,
+                };
+            }
+            if immr <= imms {
+                return Insn::Ubfx {
+                    rd,
+                    rn,
+                    lsb: immr as u8,
+                    width: (imms - immr + 1) as u8,
                 };
             }
         }
@@ -1370,6 +1388,16 @@ mod tests {
                 rd: 8,
                 rn: 0,
                 shift: 24
+            }
+        );
+        // ubfx w0, w21, #24, #2
+        assert_eq!(
+            decode_one(0x5318_66A0),
+            Insn::Ubfx {
+                rd: 0,
+                rn: 21,
+                lsb: 24,
+                width: 2
             }
         );
         assert_eq!(decode_one(0x3100_06FF), Insn::CmpImm { rn: 23, imm: -1 });

@@ -280,6 +280,14 @@ fn lower(step: &Step, earlier: &[Step]) -> Fact {
         Insn::Lsr { rd, rn, shift } => {
             fact.arith = arith(Op::Shr, rd, value(step, rn), Some(u64::from(shift)));
         }
+        Insn::Ubfx { rd, rn, lsb, width } => {
+            fact.arith = arith(
+                Op::Extract(width),
+                rd,
+                value(step, rn),
+                Some(u64::from(lsb)),
+            );
+        }
         Insn::Fcvt { to_single, .. } => {
             fact.float = Some(if to_single {
                 Float::Narrow
