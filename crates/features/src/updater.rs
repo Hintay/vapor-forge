@@ -109,6 +109,22 @@ pub fn prepare(tag: &str, library_dir: &Path) -> Result<Prepared, String> {
     )
 }
 
+/// Download and check release `tag` like [`prepare`], whether or not it
+/// updates this build. Debug builds use it to exercise an update in place.
+#[cfg(debug_assertions)]
+pub fn prepare_any(tag: &str, library_dir: &Path) -> Result<Prepared, String> {
+    if !plain_tag(tag) {
+        return Err(format!("release tag {tag:?} is not a plain name"));
+    }
+    prepare_with(
+        tag,
+        library_dir,
+        &public_key()?,
+        |asset, size| download(tag, asset, size),
+        |_| Ok(true),
+    )
+}
+
 /// Replace the installed files with the staged ones.
 pub fn apply(mut staged: Staged) -> Result<(), String> {
     let files = std::mem::take(&mut staged.files);

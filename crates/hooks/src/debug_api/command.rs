@@ -27,6 +27,7 @@ pub(crate) enum DebugCommand<'a> {
     NativeInjectSelf,
     Toast(ToastArgs<'a>),
     UpdateOffer(&'a str),
+    UpdateApply(&'a str),
     Unknown(&'a str),
 }
 
@@ -91,6 +92,7 @@ fn dispatch_local(target: DebugTarget, command: &str, json: bool) -> String {
             request_target_pump(DebugTarget::SteamUi);
             format!("ok offered {tag}")
         }
+        DebugCommand::UpdateApply(tag) => update_apply_response(tag),
         DebugCommand::Unknown(command) => format!("err unknown command: {command}"),
     }
 }
@@ -167,6 +169,9 @@ pub(crate) fn parse_command(command: &str) -> DebugCommand<'_> {
     }
     if let Some(tag) = trimmed.strip_prefix("update-offer ") {
         return DebugCommand::UpdateOffer(tag.trim());
+    }
+    if let Some(tag) = trimmed.strip_prefix("update-apply ") {
+        return DebugCommand::UpdateApply(tag.trim());
     }
     DebugCommand::Unknown(trimmed)
 }
@@ -259,6 +264,7 @@ fn help_response() -> String {
         "  toast [args]          queue a toast notification, optionally with --steam-url\n",
     );
     out.push_str("  update-offer TAG      offer the update to release TAG as a toast\n");
+    out.push_str("  update-apply TAG      install release TAG in place, even if it is not newer\n");
     out.push('\n');
     out.push_str("  Add --json to any command for machine-readable output.\n");
     out.push_str("  Prefix with steamui/steamclient to select target.");
@@ -1092,6 +1098,23 @@ fn log_response(level: &str, json_mode: bool) -> String {
 /// Arm a one-shot self-test of the native injection dispatch. The next inbound
 /// packet, once dispatch context is captured, is replayed through the production
 /// injection path; the result appears in the logs (native-inject: ...).
+/// Download release `tag` and replace the running installation's files, as
+/// an accepted update does, without asking whether `tag` is newer.
+fn update_apply_response(tag: &str) -> String {
+    use vapor_forge_features::updater::{self, Prepared};
+    let Some(library_dir) = crate::platform::own_library_dir() else {
+        return "err this installation's directory is unknown".to_owned();
+    };
+    match updater::prepare_any(tag, &library_dir) {
+        Ok(Prepared::Staged(staged)) => match updater::apply(staged) {
+            Ok(()) => format!("ok installed {tag} in {}", library_dir.display()),
+            Err(error) => format!("err apply: {error}"),
+        },
+        Ok(Prepared::NeedsInstaller(reason)) => format!("err needs the installer: {reason}"),
+        Err(error) => format!("err prepare: {error}"),
+    }
+}
+
 fn native_inject_response(json_mode: bool) -> String {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
