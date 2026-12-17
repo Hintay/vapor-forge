@@ -272,6 +272,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.96.0
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache cargo registry + build
         uses: actions/cache@v6
@@ -283,13 +284,15 @@ jobs:
           key: build-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: build-${{ runner.os }}-
 
-      # The launcher script bundles target/release/libvapor_forge.dylib, the
-      # host (arm64) build.
+      # The launcher script joins both builds into one universal library.
       - name: Build release
         env:
           GIT_COMMIT: ${{ needs.version.outputs.commit }}
           VAPOR_FORGE_BUILD_VERSION: ${{ needs.version.outputs.tag_version || needs.version.outputs.version }}
-        run: cargo build --release -p vapor-forge-audit-loader --locked
+        run: |
+          set -eux
+          cargo build --release -p vapor-forge-audit-loader --target aarch64-apple-darwin --locked
+          cargo build --release -p vapor-forge-audit-loader --target x86_64-apple-darwin --locked
 
       - name: Build launcher
         run: scripts/macos-build-launcher.sh
@@ -301,7 +304,7 @@ jobs:
       # modes and its ad-hoc signatures would no longer match.
       - name: Package
         env:
-          ROOT: ${{ needs.version.outputs.artifact }}-macos-arm64
+          ROOT: ${{ needs.version.outputs.artifact }}-macos
         run: |
           set -eux
           ditto "target/macos/Vapor Forge Steam.app" "dist/Vapor Forge Steam.app"
@@ -312,7 +315,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ needs.version.outputs.artifact }}-macos
-          path: ${{ needs.version.outputs.artifact }}-macos-arm64.zip
+          path: ${{ needs.version.outputs.artifact }}-macos.zip
           if-no-files-found: error
 
   build-windows:
@@ -392,7 +395,7 @@ jobs:
           chmod 755 "bundle/${root}/install.sh"
           ln -s ../x86_64/libvapor_forge_proton_inject.so "bundle/${root}/i686/libvapor_forge_proton_inject.so"
           tar -C bundle -czf "${root}-linux.tar.gz" "${root}"
-          cp "artifacts/${ARTIFACT}-macos/${ARTIFACT}-macos-arm64.zip" "${root}-macos-arm64.zip"
+          cp "artifacts/${ARTIFACT}-macos/${ARTIFACT}-macos.zip" "${root}-macos.zip"
           cp "artifacts/${ARTIFACT}-windows/${ARTIFACT}-windows-x64.zip" "${root}-windows-x64.zip"
 
       # The in-client updater replaces single files, so each one is published on
@@ -405,17 +408,17 @@ jobs:
         run: |
           set -eu
           test -n "$SIGNING_KEY"
-          unzip -q "artifacts/${ARTIFACT}-macos/${ARTIFACT}-macos-arm64.zip" -d unpack-macos
+          unzip -q "artifacts/${ARTIFACT}-macos/${ARTIFACT}-macos.zip" -d unpack-macos
           unzip -q "artifacts/${ARTIFACT}-windows/${ARTIFACT}-windows-x64.zip" -d unpack-windows
           linux="artifacts/${ARTIFACT}-linux"
-          app="unpack-macos/${ARTIFACT}-macos-arm64/Vapor Forge Steam.app"
+          app="unpack-macos/${ARTIFACT}-macos/Vapor Forge Steam.app"
           python3 scripts/release-manifest.py \
             --version "$GITHUB_REF_NAME" --commit "$GITHUB_SHA" --out updater \
             "linux:i686/libvapor_forge.so:${linux}/i686/libvapor_forge.so" \
             "linux:i686/libvapor_forge_proton_inject.so:${linux}/x86_64/libvapor_forge_proton_inject.so" \
             "linux:x86_64/libvapor_forge.so:${linux}/x86_64/libvapor_forge.so" \
             "linux:x86_64/libvapor_forge_proton_inject.so:${linux}/x86_64/libvapor_forge_proton_inject.so" \
-            "macos-arm64:Contents/Resources/libvapor_forge.dylib:${app}/Contents/Resources/libvapor_forge.dylib" \
+            "macos:Contents/Resources/libvapor_forge.dylib:${app}/Contents/Resources/libvapor_forge.dylib" \
             "windows-x86_64:version.dll:unpack-windows/${ARTIFACT}-windows-x64/version.dll"
           key="${RUNNER_TEMP}/release-signing.pem"
           trap 'rm -f "$key"' EXIT
@@ -431,7 +434,7 @@ jobs:
           name: Vapor Forge ${{ github.ref_name }}
           files: |
             vapor-forge-*-linux.tar.gz
-            vapor-forge-*-macos-arm64.zip
+            vapor-forge-*-macos.zip
             vapor-forge-*-windows-x64.zip
             updater/*
           generate_release_notes: true

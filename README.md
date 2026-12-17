@@ -8,7 +8,7 @@ Yet another mod for the Steam client, built with Rust. It runs inside the Linux 
 | --- | --- | --- |
 | Linux | 32-bit and 64-bit native client | Supported |
 | Windows | 64-bit client | Beta |
-| macOS | Apple silicon (arm64) | Beta |
+| macOS | Apple silicon (arm64) and Intel (x86_64) | Beta |
 
 Beta platforms have every feature below except Proton injection, which is Linux only. They have had less testing than Linux, so expect rough edges and report problems in [Issues](https://github.com/Hintay/vapor-forge/issues).
 
@@ -85,7 +85,7 @@ To install by hand instead, download `vapor-forge-<version>-windows-x64.zip` fro
 
 ### macOS (beta)
 
-Requires a Mac with Apple silicon, macOS 12 or later, and Steam installed and started at least once. Run the same command as on Linux:
+Requires macOS 12 or later on Apple silicon or Intel, and Steam installed and started at least once. Run the same command as on Linux:
 
 ```sh
 bash -c "$(curl -fsSL https://raw.githubusercontent.com/Hintay/vapor-forge/main/scripts/get.sh)" @ install
@@ -95,7 +95,7 @@ It installs `Vapor Forge Steam.app` to `~/Applications`, or updates the copy in 
 
 From now on, quit Steam and start it from `Vapor Forge Steam.app`, not from Steam's own app, which cannot load Vapor Forge. Opening the app once also makes it the handler for `steam://` links, and it keeps Vapor Forge loaded when Steam restarts itself after an update. The launcher writes its log to `~/Library/Logs/VaporForgeSteam.log`. Your configuration in `~/.config/vapor-forge/` is kept on uninstall.
 
-To install by hand instead, download `vapor-forge-<version>-macos-arm64.zip` from [Releases](https://github.com/Hintay/vapor-forge/releases), extract it, and move `Vapor Forge Steam.app` to `~/Applications` or `/Applications`. A browser download is quarantined and the app is not notarized, so the first time you open it macOS blocks it: open System Settings, Privacy & Security, and choose Open Anyway. The login item can then be set with:
+To install by hand instead, download `vapor-forge-<version>-macos.zip` from [Releases](https://github.com/Hintay/vapor-forge/releases), extract it, and move `Vapor Forge Steam.app` to `~/Applications` or `/Applications`. A browser download is quarantined and the app is not notarized, so the first time you open it macOS blocks it: open System Settings, Privacy & Security, and choose Open Anyway. The login item can then be set with:
 
 ```sh
 ~/Applications/Vapor\ Forge\ Steam.app/Contents/MacOS/VaporForgeSteam --login-item on
@@ -185,10 +185,11 @@ cargo build --release -p vapor-forge-win-loader --target x86_64-pc-windows-msvc
 
 ### macOS
 
-Build on an Apple silicon Mac with the Xcode command line tools. The script packages the library into `target/macos/Vapor Forge Steam.app`; `--install` also copies the app to `~/Applications`.
+Build with the Xcode command line tools and both Rust targets (`rustup target add aarch64-apple-darwin x86_64-apple-darwin`). The script joins the two builds into one universal library and packages it into `target/macos/Vapor Forge Steam.app`; `--install` also copies the app to `~/Applications`.
 
 ```sh
-cargo build --release -p vapor-forge-audit-loader
+cargo build --release -p vapor-forge-audit-loader --target aarch64-apple-darwin
+cargo build --release -p vapor-forge-audit-loader --target x86_64-apple-darwin
 scripts/macos-build-launcher.sh --install
 ```
 

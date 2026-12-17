@@ -81,13 +81,11 @@ mac_app_path() {
 
 mac_install() {
 	local login_item=$1 archive app source
-	[ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] ||
-		fail "Vapor Forge for macOS needs a Mac with Apple silicon"
 	VERSION=${VERSION:-$(latest_version)}
-	archive=vapor-forge-$VERSION-macos-arm64.zip
+	archive=vapor-forge-$VERSION-macos.zip
 	download "$archive"
 	ditto -x -k "$WORK_DIR/$archive" "$WORK_DIR"
-	source="$WORK_DIR/vapor-forge-$VERSION-macos-arm64/$MAC_APP"
+	source="$WORK_DIR/vapor-forge-$VERSION-macos/$MAC_APP"
 	[ -x "$source/$MAC_LAUNCHER" ] || fail "$archive has no $MAC_APP"
 	app=$(mac_app_path)
 	mkdir -p "$(dirname "$app")"

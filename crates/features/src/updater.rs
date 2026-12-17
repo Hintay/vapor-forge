@@ -36,7 +36,7 @@ const PLATFORM: &str = "linux";
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const PLATFORM: &str = "linux-arm64";
 #[cfg(target_os = "macos")]
-const PLATFORM: &str = "macos-arm64";
+const PLATFORM: &str = "macos";
 #[cfg(windows)]
 const PLATFORM: &str = "windows-x86_64";
 
