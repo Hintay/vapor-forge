@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, Once};
 
-use ring::rand::SecureRandom;
+use aws_lc_rs::rand::SecureRandom;
 use tracing::{debug, info, warn};
 use vapor_forge_config::{RuntimeConfig, UpdateChannel};
 use vapor_forge_targets::registry::EMBEDDED_COMMIT;
@@ -268,7 +268,7 @@ fn current_version() -> String {
 
 fn new_token() -> Option<String> {
     let mut bytes = [0u8; 32];
-    ring::rand::SystemRandom::new().fill(&mut bytes).ok()?;
+    aws_lc_rs::rand::SystemRandom::new().fill(&mut bytes).ok()?;
     Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 

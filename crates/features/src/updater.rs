@@ -259,7 +259,7 @@ fn prepare_with(
 }
 
 fn verify(key: &[u8; 32], message: &[u8], signature: &[u8]) -> Result<(), String> {
-    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, key)
         .verify(message, signature)
         .map_err(|_| "the manifest signature does not verify".to_owned())
 }
@@ -397,7 +397,7 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
     use std::collections::HashMap;
 
     struct Release {
@@ -407,7 +407,7 @@ mod tests {
 
     impl Release {
         fn new(manifest: &str, files: &[(&str, &[u8])]) -> Self {
-            let rng = ring::rand::SystemRandom::new();
+            let rng = aws_lc_rs::rand::SystemRandom::new();
             let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
             let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
             let mut assets: HashMap<String, Vec<u8>> = files
