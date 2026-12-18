@@ -94,7 +94,7 @@ impl<T: Function> GenericDetour<T> {
     /// instruction is not a branch target inside the function.
     pub unsafe fn new(target: T, detour: T) -> Result<Self, DetourError> {
         let target = target.to_ptr() as u64;
-        if target % 4 != 0 {
+        if !target.is_multiple_of(4) {
             return Err(DetourError::UnalignedTarget);
         }
         // SAFETY: caller guarantees `target` is a mapped instruction.

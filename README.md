@@ -155,7 +155,7 @@ Lua scripts can register apps, set avatars, provide stat donors, and more. Scrip
 
 ## Build
 
-- **Rust** 1.85+ (MSRV), toolchain **1.96.0** pinned in `rust-toolchain.toml`; `rustup` installs it and the targets automatically on first build.
+- **Rust** 1.88+ (MSRV), toolchain **1.96.0** pinned in `rust-toolchain.toml`; `rustup` installs it and the targets automatically on first build.
 
 ### Linux
 

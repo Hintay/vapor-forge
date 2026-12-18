@@ -534,7 +534,7 @@ pub struct Body {
 
 impl Body {
     pub fn new<I: Isa>(code: &[u8], offset: usize, len: usize) -> Option<Self> {
-        if offset % I::ALIGN != 0 || offset >= code.len() {
+        if !offset.is_multiple_of(I::ALIGN) || offset >= code.len() {
             return None;
         }
         Some(Self {

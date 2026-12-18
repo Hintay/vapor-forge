@@ -33,7 +33,7 @@ fn is_bl(insn: u32) -> bool {
 /// Follow the `B`/`BL` at `match_offset` to its target, as an offset into
 /// `haystack`.
 pub fn follow_branch(haystack: &[u8], match_offset: usize) -> Result<usize, PatternError> {
-    if match_offset % 4 != 0 {
+    if !match_offset.is_multiple_of(4) {
         return Err(PatternError::FollowUnsupportedOpcode);
     }
     let insn = word(haystack, match_offset).ok_or(PatternError::FollowOutOfBounds)?;

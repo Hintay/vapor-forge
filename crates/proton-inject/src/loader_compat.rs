@@ -606,7 +606,7 @@ fn allocate_heap_table(
     // SAFETY: the outputs are writable locals; the current process receives a new committed region.
     let status = scope
         .call_pe(|| unsafe { (api.allocate)(usize::MAX, &mut pointer, 0, &mut size, 0x3000, 4) });
-    if status < 0 || pointer == 0 || pointer % std::mem::align_of::<usize>() != 0 {
+    if status < 0 || pointer == 0 || !pointer.is_multiple_of(std::mem::align_of::<usize>()) {
         return None;
     }
     let capacity = u32::try_from(size / std::mem::size_of::<usize>()).ok()?;

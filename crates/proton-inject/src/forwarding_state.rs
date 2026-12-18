@@ -80,7 +80,7 @@ impl<'a> PeImage<'a> {
         let Some(end) = rva.checked_add(8) else {
             return false;
         };
-        rva % 8 == 0
+        rva.is_multiple_of(8)
             && self
                 .writable_data()
                 .iter()

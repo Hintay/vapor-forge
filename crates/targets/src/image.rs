@@ -606,7 +606,7 @@ impl<'a> Image<'a> {
                 continue;
             };
             let at = |offset: usize| {
-                (offset % word == 0
+                (offset.is_multiple_of(word)
                     && words
                         .get(offset..offset + word)
                         .and_then(|bytes| self.stored_pointer(bytes))

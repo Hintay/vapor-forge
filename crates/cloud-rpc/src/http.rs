@@ -438,7 +438,7 @@ pub(super) fn bytes_to_hex(bytes: &[u8]) -> String {
 }
 
 pub(super) fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, AdapterError> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err(AdapterError::Protocol("odd-length hex value".into()));
     }
     hex.as_bytes()

@@ -314,7 +314,7 @@ fn read_entry(entry: usize) -> Option<ModuleEntry> {
 fn base_name(entry: usize) -> Option<String> {
     let len = read::<u16>(entry + ENTRY_BASE_NAME)? as usize;
     let buffer = read::<usize>(entry + ENTRY_BASE_NAME + 8)?;
-    if len == 0 || len % 2 != 0 || len / 2 > MAX_NAME_CHARS || buffer == 0 {
+    if len == 0 || !len.is_multiple_of(2) || len / 2 > MAX_NAME_CHARS || buffer == 0 {
         return None;
     }
     let mut name = vec![0u16; len / 2];

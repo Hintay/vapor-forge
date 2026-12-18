@@ -54,7 +54,7 @@ resolver = "2"
 edition = "2021"
 license = "AGPL-3.0-only"
 repository = ""
-rust-version = "1.85"
+rust-version = "1.88"
 
 [workspace.dependencies]
 arc-swap = "1.9"

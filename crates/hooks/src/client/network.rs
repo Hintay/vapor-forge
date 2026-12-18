@@ -239,7 +239,7 @@ fn resolve_work_item_site(targets: &RegistryTargets<'_>, add_work_item: Option<u
     )
     .unwrap_or_default();
     let is_data = |address: usize| {
-        address % std::mem::align_of::<usize>() == 0
+        address.is_multiple_of(std::mem::align_of::<usize>())
             && data
                 .iter()
                 .any(|range| (range.base.0..range.end.0).contains(&address))
