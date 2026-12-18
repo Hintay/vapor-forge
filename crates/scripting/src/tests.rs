@@ -50,6 +50,26 @@ fn addappid_deduplicates_and_rejects_out_of_range_ids() {
 }
 
 #[test]
+fn addappid_accepts_integral_floats_only() {
+    let dir = std::env::temp_dir().join(format!("lua-addappid-float-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("a.lua"), "addappid(960 / 2)\n").unwrap();
+    std::fs::write(dir.join("b.lua"), "addappid(730.5)\n").unwrap();
+
+    let report = execute_scripts_report(&[dir.to_string_lossy().into_owned()]);
+    assert_eq!(report.state.apps, [AppId(480)].into_iter().collect());
+    let errors: Vec<_> = report
+        .files
+        .iter()
+        .filter_map(|file| file.result.as_ref().err())
+        .collect();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("arg1 must be integer"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn addappid_only_records_exact_depot_keys() {
     let dir = std::env::temp_dir().join(format!("lua-depot-key-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
@@ -78,18 +98,23 @@ fn executes_setmanifestid_script() {
         concat!(
             "setmanifestid(12345, \"9876543210\", 1024)\n",
             "SETManifestID(12346, \"9876543211\", 2048)\n",
+            "setmanifestid(12347, 9123456789012345678, 4096)\n",
         ),
     )
     .unwrap();
 
     let state = execute_scripts(&[dir.to_string_lossy().into_owned()]);
-    assert_eq!(state.manifests.len(), 2);
+    assert_eq!(state.manifests.len(), 3);
     let manifest = &state.manifests[&DepotId(12345)];
     assert_eq!(manifest.gid, ManifestId(9876543210));
     assert_eq!(manifest.size, Some(1024));
     let camel_case_manifest = &state.manifests[&DepotId(12346)];
     assert_eq!(camel_case_manifest.gid, ManifestId(9876543211));
     assert_eq!(camel_case_manifest.size, Some(2048));
+    assert_eq!(
+        state.manifests[&DepotId(12347)].gid,
+        ManifestId(9123456789012345678)
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -356,7 +381,7 @@ fn script_registry_excludes_blocking_and_escape_libraries() {
             "assert(math.floor(1.9) == 1)\n",
             "assert(string.lower(\"A\") == \"a\")\n",
             "assert(table.concat({\"a\", \"b\"}) == \"ab\")\n",
-            "assert(bit.bxor(1, 3) == 2)\n",
+            "assert(bit == nil and (1 ~ 3) == 2)\n",
             "addappid(480)\n",
         ),
     )

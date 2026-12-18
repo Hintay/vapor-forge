@@ -147,7 +147,7 @@ The token is sent to Cumulus by both the metadata adapter and Steam's HTTP byte 
 
 ### Lua scripting
 
-Lua scripts can register apps, set avatars, provide stat donors, and more. Scripts are loaded from (in priority order):
+Lua 5.4 scripts can register apps, set avatars, provide stat donors, and more. Scripts are loaded from (in priority order):
 
 1. `{Steam}/config/lua/`
 2. `scripts/` in the configuration directory

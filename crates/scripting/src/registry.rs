@@ -34,13 +34,8 @@ pub(crate) struct ManifestCallbackResults {
 
 impl ScriptRegistry {
     pub(crate) fn new(options: &ScriptExecutionOptions) -> LuaResult<Self> {
-        let libraries = LuaStdLib::TABLE
-            | LuaStdLib::STRING
-            | LuaStdLib::BIT
-            | LuaStdLib::MATH
-            | LuaStdLib::JIT;
+        let libraries = LuaStdLib::TABLE | LuaStdLib::STRING | LuaStdLib::MATH;
         let lua = Lua::new_with(libraries, LuaOptions::default())?;
-        disable_and_remove_luajit(&lua)?;
         let globals = lua.globals();
         for name in BLOCKING_BASE_GLOBALS {
             globals.raw_set(name, LuaNil)?;
@@ -138,7 +133,7 @@ impl ScriptRegistry {
                     _ => Err(LuaError::RuntimeError(PROVIDER_BUDGET_EXHAUSTED.into())),
                 }
             },
-        );
+        )?;
         let _guard = ProviderHookGuard { lua: &self.lua };
         invoke(&self.lua)
     }
@@ -152,15 +147,6 @@ impl Drop for ProviderHookGuard<'_> {
     fn drop(&mut self) {
         self.lua.remove_hook();
     }
-}
-
-fn disable_and_remove_luajit(lua: &Lua) -> LuaResult<()> {
-    let globals = lua.globals();
-    let jit: LuaTable = globals.raw_get("jit")?;
-    jit.raw_get::<LuaFunction>("off")?.call::<()>(())?;
-    jit.raw_get::<LuaFunction>("flush")?.call::<()>(())?;
-    lua.unload("jit")?;
-    globals.raw_set("jit", LuaNil)
 }
 
 /// Cheap-to-clone handle over `ScriptRegistry`. All operations serialize

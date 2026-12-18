@@ -365,7 +365,7 @@ fn install_case_insensitive_lookup(lua: &Lua, globals: &LuaTable) -> LuaResult<L
             lookup.raw_get(name.to_ascii_lowercase())
         })?,
     )?;
-    globals.set_metatable(Some(metatable));
+    globals.set_metatable(Some(metatable))?;
     Ok(registry)
 }
 
@@ -392,13 +392,10 @@ fn install_addappid(
         globals,
         registry,
         "addappid",
-        lua.create_function(move |_, args: LuaMultiValue| {
+        lua.create_function(move |lua, args: LuaMultiValue| {
             let id_raw = args
                 .front()
-                .and_then(|value| match value {
-                    LuaValue::Integer(n) => u32::try_from(*n).ok(),
-                    _ => None,
-                })
+                .and_then(|value| u32::from_lua(value.clone(), lua).ok())
                 .ok_or_else(|| {
                     mlua::Error::RuntimeError("addappid: arg1 must be integer".into())
                 })?;

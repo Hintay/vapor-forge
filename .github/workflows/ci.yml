@@ -217,24 +217,17 @@ jobs:
           fi
 
       # The arm64 build compiles its C dependencies with Zig as the cross
-      # compiler. LuaJIT's build also strips its own command-line executable,
-      # which the host strip cannot read and the library does not use, so that
-      # step is skipped.
+      # compiler.
       - name: Clippy (i686 + x86_64 + aarch64)
-        env:
-          CFLAGS_aarch64_unknown_linux_gnu: -DLUAJIT_NO_UNWIND
         run: |
           set -eux
           cargo clippy -p vapor-forge-audit-loader --target i686-unknown-linux-gnu --locked -- -D warnings
           cargo clippy -p vapor-forge-audit-loader --target x86_64-unknown-linux-gnu --locked -- -D warnings
           cargo clippy -p vapor-forge-proton-inject --target x86_64-unknown-linux-gnu --locked -- -D warnings
-          TARGET_STRIP=true cargo-zigbuild clippy -p vapor-forge-audit-loader --target "aarch64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked -- -D warnings
+          cargo-zigbuild clippy -p vapor-forge-audit-loader --target "aarch64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked -- -D warnings
 
       - name: Build release
         env:
-          CFLAGS_i686_unknown_linux_gnu: -DLUAJIT_NO_UNWIND
-          CFLAGS_x86_64_unknown_linux_gnu: -DLUAJIT_NO_UNWIND
-          CFLAGS_aarch64_unknown_linux_gnu: -DLUAJIT_NO_UNWIND
           GIT_COMMIT: ${{ needs.version.outputs.commit }}
           VAPOR_FORGE_BUILD_VERSION: ${{ needs.version.outputs.tag_version || needs.version.outputs.version }}
         run: |
@@ -242,7 +235,7 @@ jobs:
           cargo zigbuild --release -p vapor-forge-audit-loader --target "i686-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
           cargo zigbuild --release -p vapor-forge-audit-loader --target "x86_64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
           cargo zigbuild --release -p vapor-forge-proton-inject --target "x86_64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
-          TARGET_STRIP=true cargo zigbuild --release -p vapor-forge-audit-loader --target "aarch64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
+          cargo zigbuild --release -p vapor-forge-audit-loader --target "aarch64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
 
       - name: Verify glibc baseline
         run: |

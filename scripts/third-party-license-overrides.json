@@ -11,15 +11,15 @@
       }
     ]
   },
-  "mlua-sys 0.6.8": {
+  "mlua-sys 0.14.0": {
     "declared_license": "MIT",
     "package_source": "registry+https://github.com/rust-lang/crates.io-index",
     "selected_license": "MIT",
     "notices": [
       {
-        "path": "third-party-licenses/mlua-sys-0.6.8-MIT.txt",
+        "path": "third-party-licenses/mlua-sys-0.14.0-MIT.txt",
         "sha256": "63b61a30d3e3abcfcb1bda4b99f4eea9fdb7d6ab05fbc513461fef6cf89baf29",
-        "source": "https://raw.githubusercontent.com/mlua-rs/mlua/31efd0cf727c3aee0b733a8dedac024589e1700c/LICENSE"
+        "source": "https://raw.githubusercontent.com/mlua-rs/mlua/cbd45a79ffdcf424314eaf43b51dcb6807ef5297/LICENSE"
       }
     ]
   },
