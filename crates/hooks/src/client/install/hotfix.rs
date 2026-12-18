@@ -3,16 +3,22 @@
 //! resolves in the running module and passes its semantic check, which each
 //! platform supplies as `check`.
 
+use std::time::Duration;
+
 use tracing::{debug, info, warn};
-use vapor_forge_features::online_targets::{self, PromotionResult};
+use vapor_forge_features::online_targets::{self, Pending, PromotionResult, Trial};
 use vapor_forge_targets::registry::{TableTarget, TargetRegistry};
 
 /// Checks a hotfix's table against the running module.
 pub(crate) type HotfixCheck<'a> = &'a dyn Fn(&TargetRegistry) -> Result<(), String>;
 
+/// How long a start runs with a hotfix on trial before it confirms it.
+const TRIAL_PERIOD: Duration = Duration::from_secs(60);
+
 /// The table to resolve `module` with: the active hotfix's, after a newer
 /// candidate that passes `check` has been made active, when the active one
-/// passes `check` too; otherwise the shipped one.
+/// passes `check` too and its trial has not withdrawn it; otherwise the
+/// shipped one.
 pub(crate) fn active_registry(
     module: &str,
     target: TableTarget,
@@ -26,23 +32,68 @@ pub(crate) fn active_registry(
     else {
         return TargetRegistry::embedded_for_target(target);
     };
-    match TargetRegistry::with_hotfix(&path, target)
-        .and_then(|registry| check(&registry).map(|()| registry))
-    {
-        Ok(registry) => {
-            info!(
-                path = %path.display(),
-                module,
-                architecture = target.architecture.as_str(),
-                binary_family = target.binary_family.as_str(),
-                "targets: validated active hotfix"
-            );
-            registry
-        }
+    let loaded = std::fs::read(&path)
+        .map_err(|error| error.to_string())
+        .and_then(|content| {
+            let text =
+                std::str::from_utf8(&content).map_err(|error| format!("not UTF-8: {error}"))?;
+            let registry = TargetRegistry::from_hotfix_text(text, target)?;
+            check(&registry)?;
+            Ok((registry, content))
+        });
+    let (registry, content) = match loaded {
+        Ok(loaded) => loaded,
         Err(error) => {
             warn!(path = %path.display(), module, %error, "targets: active hotfix rejected");
-            TargetRegistry::embedded_for_target(target)
+            return TargetRegistry::embedded_for_target(target);
         }
+    };
+    let on_trial = match online_targets::begin_trial(target, module, &content) {
+        Ok(Trial::Confirmed) => false,
+        Ok(Trial::Started(pending)) => {
+            confirm_later(module, pending);
+            true
+        }
+        Ok(Trial::Withdrawn) => {
+            warn!(
+                path = %path.display(),
+                module,
+                "targets: active hotfix withdrawn, earlier starts did not run their course with it"
+            );
+            return TargetRegistry::embedded_for_target(target);
+        }
+        Err(error) => {
+            warn!(path = %path.display(), module, %error, "targets: active hotfix trial failed");
+            return TargetRegistry::embedded_for_target(target);
+        }
+    };
+    info!(
+        path = %path.display(),
+        module,
+        architecture = target.architecture.as_str(),
+        binary_family = target.binary_family.as_str(),
+        on_trial,
+        "targets: validated active hotfix"
+    );
+    registry
+}
+
+/// Confirm the hotfix on trial once this start has run for [`TRIAL_PERIOD`].
+fn confirm_later(module: &str, pending: Pending) {
+    let owned = module.to_owned();
+    let result = std::thread::Builder::new()
+        .name("hotfix-trial".into())
+        .spawn(move || {
+            std::thread::sleep(TRIAL_PERIOD);
+            match pending.confirm() {
+                Ok(()) => info!(module = owned, "targets: active hotfix confirmed"),
+                Err(error) => {
+                    warn!(module = owned, %error, "targets: active hotfix not confirmed")
+                }
+            }
+        });
+    if let Err(error) = result {
+        warn!(module, %error, "targets: trial thread could not be started");
     }
 }
 
@@ -58,6 +109,9 @@ fn promote_candidate(targets_url: &str, target: TableTarget, module: &str, check
         }
         Ok(PromotionResult::Published(path)) => {
             info!(path = %path.display(), module, "targets: candidate validated and published");
+        }
+        Ok(PromotionResult::Withdrawn) => {
+            debug!(module, "targets: candidate was withdrawn after its trial");
         }
         Err(error) => warn!(%error, module, "targets: candidate promotion rejected"),
     }

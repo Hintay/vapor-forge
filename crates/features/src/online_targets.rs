@@ -10,6 +10,12 @@
 //! Removing `targets_url` stops downloads and candidate promotion but does not
 //! deactivate a validated target-specific cache.
 //!
+//! New active content is on trial: each start that uses it is counted until
+//! one confirms it after running for a while. Content that
+//! `MAX_UNCONFIRMED_STARTS` starts leave unconfirmed is withdrawn, so a hotfix
+//! that brings the client down stops being used, and is not promoted again
+//! while the source still serves it.
+//!
 //! A download is cached only when it is newer than the target set compiled into
 //! this build. For a file served from GitHub that is decided by commit: GitHub
 //! has to report the served branch ahead of the commit this build was made
@@ -51,6 +57,57 @@ pub enum PromotionResult {
     NoCandidate,
     AlreadyActive(PathBuf),
     Published(PathBuf),
+    /// The candidate's content was withdrawn after its trial.
+    Withdrawn,
+}
+
+/// Starts an activated hotfix may begin without one of them confirming it.
+const MAX_UNCONFIRMED_STARTS: u32 = 2;
+
+/// How this start may use a module's active hotfix. A hotfix that passes its
+/// checks can still locate the wrong code and bring the client down, so new
+/// content is on trial until a start has run its course with it.
+#[derive(Debug)]
+pub enum Trial {
+    /// An earlier start confirmed this content.
+    Confirmed,
+    /// This start tries the content; [`Pending::confirm`] ends the trial.
+    Started(Pending),
+    /// Earlier starts tried this content and none confirmed it. The active
+    /// cache is removed and the content is not promoted again.
+    Withdrawn,
+}
+
+/// An active hotfix this start is trying.
+#[derive(Debug)]
+pub struct Pending {
+    active_path: PathBuf,
+    digest: String,
+}
+
+impl Pending {
+    /// Record that the start ran its course with the hotfix in use.
+    pub fn confirm(&self) -> Result<(), String> {
+        with_path_lock(&self.active_path, || {
+            let record_path = trial_record_path(&self.active_path)?;
+            match read_trial_record(&record_path) {
+                Some((digest, TrialState::Unconfirmed(_))) if digest == self.digest => {
+                    write_trial_record(&record_path, &self.digest, TrialState::Confirmed)
+                }
+                // Other content has taken the record since.
+                _ => Ok(()),
+            }
+        })
+    }
+}
+
+/// Where the trial of one hotfix content stands.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrialState {
+    /// Starts that began with the content and have not confirmed it.
+    Unconfirmed(u32),
+    Confirmed,
+    Withdrawn,
 }
 
 /// Fetch and atomically cache one target-specific candidate.
@@ -338,8 +395,12 @@ fn expand_source_url(template: &str, target: TableTarget) -> Result<String, Stri
 }
 
 fn source_sha256(source: &str) -> String {
+    sha256_hex(source.as_bytes())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(source.as_bytes());
+    let digest = Sha256::digest(bytes);
     let mut encoded = String::with_capacity(digest.len() * 2);
     for byte in digest {
         encoded.push(HEX[(byte >> 4) as usize] as char);
@@ -425,11 +486,97 @@ fn validate_and_promote_candidate_at(
                     }
                 }
             }
+            let trial = read_trial_record(&trial_record_path(active_path)?);
+            if trial == Some((sha256_hex(&content), TrialState::Withdrawn)) {
+                return Ok(PromotionResult::Withdrawn);
+            }
             validate(&content)?;
             publish_atomically(active_path, &content)?;
             Ok(PromotionResult::Published(active_path.to_path_buf()))
         })
     })
+}
+
+/// Count this start against the trial of `content`, the active hotfix of
+/// `module`.
+pub fn begin_trial(target: TableTarget, module: &str, content: &[u8]) -> Result<Trial, String> {
+    let active_path = cache_path(target, module)
+        .ok_or_else(|| format!("no active cache path for module {module:?}"))?;
+    begin_trial_at(&active_path, content)
+}
+
+fn begin_trial_at(active_path: &std::path::Path, content: &[u8]) -> Result<Trial, String> {
+    with_path_lock(active_path, || {
+        let record_path = trial_record_path(active_path)?;
+        let digest = sha256_hex(content);
+        let state = match read_trial_record(&record_path) {
+            Some((recorded, state)) if recorded == digest => state,
+            _ => TrialState::Unconfirmed(0),
+        };
+        match state {
+            TrialState::Confirmed => Ok(Trial::Confirmed),
+            TrialState::Unconfirmed(starts) if starts < MAX_UNCONFIRMED_STARTS => {
+                write_trial_record(&record_path, &digest, TrialState::Unconfirmed(starts + 1))?;
+                Ok(Trial::Started(Pending {
+                    active_path: active_path.to_path_buf(),
+                    digest,
+                }))
+            }
+            TrialState::Unconfirmed(_) | TrialState::Withdrawn => {
+                write_trial_record(&record_path, &digest, TrialState::Withdrawn)?;
+                match std::fs::remove_file(active_path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "{} could not be removed: {error}",
+                            active_path.display()
+                        ))
+                    }
+                }
+                Ok(Trial::Withdrawn)
+            }
+        }
+    })
+}
+
+/// The file beside an active cache that records the trial of its content.
+fn trial_record_path(active_path: &std::path::Path) -> Result<PathBuf, String> {
+    let parent = active_path
+        .parent()
+        .ok_or_else(|| "cache path has no parent directory".to_owned())?;
+    let mut name = active_path
+        .file_name()
+        .ok_or_else(|| "cache path has no file name".to_owned())?
+        .to_os_string();
+    name.push(".trial");
+    Ok(parent.join(name))
+}
+
+/// The content digest and state a trial record holds; `None` when there is
+/// no readable record.
+fn read_trial_record(record_path: &std::path::Path) -> Option<(String, TrialState)> {
+    let text = std::fs::read_to_string(record_path).ok()?;
+    let (digest, state) = text.trim().split_once(' ')?;
+    let state = match state {
+        "confirmed" => TrialState::Confirmed,
+        "withdrawn" => TrialState::Withdrawn,
+        starts => TrialState::Unconfirmed(starts.parse().ok()?),
+    };
+    Some((digest.to_owned(), state))
+}
+
+fn write_trial_record(
+    record_path: &std::path::Path,
+    digest: &str,
+    state: TrialState,
+) -> Result<(), String> {
+    let state = match state {
+        TrialState::Confirmed => "confirmed".to_owned(),
+        TrialState::Withdrawn => "withdrawn".to_owned(),
+        TrialState::Unconfirmed(starts) => starts.to_string(),
+    };
+    publish_atomically(record_path, format!("{digest} {state}\n").as_bytes())
 }
 
 /// Refuse to replace a different copy unless the incoming one is newer. Copies
@@ -905,6 +1052,90 @@ pattern = "{pattern}"
 
         assert_eq!(result.unwrap_err(), "semantic rejection");
         assert_eq!(std::fs::read(active).unwrap(), active_content);
+    }
+
+    #[test]
+    fn a_confirmed_hotfix_is_no_longer_on_trial() {
+        let directory = tempfile::tempdir().unwrap();
+        let active = directory.path().join("active.toml");
+        let content = hotfix(1, "AA BB CC");
+        std::fs::write(&active, &content).unwrap();
+
+        let Trial::Started(pending) = begin_trial_at(&active, &content).unwrap() else {
+            panic!("new content starts a trial");
+        };
+        pending.confirm().unwrap();
+
+        for _ in 0..=MAX_UNCONFIRMED_STARTS {
+            assert!(matches!(
+                begin_trial_at(&active, &content).unwrap(),
+                Trial::Confirmed
+            ));
+        }
+        assert_eq!(std::fs::read(&active).unwrap(), content);
+    }
+
+    #[test]
+    fn a_hotfix_no_start_confirms_is_withdrawn_and_not_promoted_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let candidate = directory.path().join("candidate.toml");
+        let active = directory.path().join("active.toml");
+        let content = hotfix(1, "AA BB CC");
+        std::fs::write(&candidate, &content).unwrap();
+        std::fs::write(&active, &content).unwrap();
+
+        for _ in 0..MAX_UNCONFIRMED_STARTS {
+            assert!(matches!(
+                begin_trial_at(&active, &content).unwrap(),
+                Trial::Started(_)
+            ));
+        }
+        assert!(matches!(
+            begin_trial_at(&active, &content).unwrap(),
+            Trial::Withdrawn
+        ));
+        assert!(!active.exists());
+
+        let result = validate_and_promote_candidate_at(&candidate, &active, TARGET, |_| {
+            panic!("withdrawn content must not be validated again")
+        })
+        .unwrap();
+        assert_eq!(result, PromotionResult::Withdrawn);
+        assert!(!active.exists());
+
+        // Other content from the source gets a trial of its own.
+        let fixed = hotfix(2, "11 22 33");
+        std::fs::write(&candidate, &fixed).unwrap();
+        let result =
+            validate_and_promote_candidate_at(&candidate, &active, TARGET, |_| Ok(())).unwrap();
+        assert_eq!(result, PromotionResult::Published(active.clone()));
+        assert!(matches!(
+            begin_trial_at(&active, &fixed).unwrap(),
+            Trial::Started(_)
+        ));
+    }
+
+    #[test]
+    fn a_late_confirmation_leaves_the_trial_of_newer_content() {
+        let directory = tempfile::tempdir().unwrap();
+        let active = directory.path().join("active.toml");
+        let old = hotfix(1, "AA BB CC");
+        let new = hotfix(2, "11 22 33");
+
+        let Trial::Started(pending) = begin_trial_at(&active, &old).unwrap() else {
+            panic!("new content starts a trial");
+        };
+        std::fs::write(&active, &new).unwrap();
+        assert!(matches!(
+            begin_trial_at(&active, &new).unwrap(),
+            Trial::Started(_)
+        ));
+        pending.confirm().unwrap();
+
+        assert_eq!(
+            read_trial_record(&trial_record_path(&active).unwrap()),
+            Some((sha256_hex(&new), TrialState::Unconfirmed(1)))
+        );
     }
 
     #[test]
