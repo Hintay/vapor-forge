@@ -8,14 +8,20 @@ autobins = false
 
 [features]
 default = []
-tools = ["dep:vapor-forge-tool-support"]
+tools = ["dep:base64", "dep:vapor-forge-tool-support"]
 
 [[bin]]
 name = "vapor-forge-ticket-tool"
 path = "src/bin/vapor-forge-ticket-tool.rs"
 required-features = ["tools"]
 
+[[bin]]
+name = "vapor-forge-release-sign"
+path = "src/bin/vapor-forge-release-sign.rs"
+required-features = ["tools"]
+
 [dependencies]
+base64 = { workspace = true, optional = true }
 fs2.workspace = true
 prost.workspace = true
 aws-lc-rs.workspace = true

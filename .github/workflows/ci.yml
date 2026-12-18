@@ -389,6 +389,11 @@ jobs:
         with:
           path: artifacts
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.96.0
+
       # Artifact uploads drop symlinks and file modes, so both are restored here.
       # The 32-bit library finds the 64-bit Proton helper in its own directory.
       - name: Package
@@ -406,8 +411,9 @@ jobs:
           cp "artifacts/${ARTIFACT}-windows/${ARTIFACT}-windows-x64.zip" "${root}-windows-x64.zip"
 
       # The in-client updater replaces single files, so each one is published on
-      # its own and listed with its hash in a manifest signed with Ed25519. The
-      # key must match the public key compiled in from res/release-signing.pub.
+      # its own and listed with its hash in a manifest signed with ML-DSA-87.
+      # The key must match the public key compiled in from
+      # res/release-signing.pub.
       - name: Updater manifest
         env:
           ARTIFACT: ${{ needs.version.outputs.artifact }}
@@ -428,13 +434,13 @@ jobs:
             "linux-arm64:aarch64/libvapor_forge.so:${linux}/aarch64/libvapor_forge.so" \
             "macos:Contents/Resources/libvapor_forge.dylib:${app}/Contents/Resources/libvapor_forge.dylib" \
             "windows-x86_64:version.dll:unpack-windows/${ARTIFACT}-windows-x64/version.dll"
+          cargo build --locked -p vapor-forge-features --features tools --bin vapor-forge-release-sign
+          sign=target/debug/vapor-forge-release-sign
           key="${RUNNER_TEMP}/release-signing.pem"
           trap 'rm -f "$key"' EXIT
           (umask 077 && printf '%s\n' "$SIGNING_KEY" >"$key")
-          public="$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | xxd -p -c 64)"
-          test "$public" = "$(tr -d '[:space:]' <res/release-signing.pub)"
-          openssl pkeyutl -sign -rawin -inkey "$key" \
-            -in updater/vapor-forge-manifest.toml -out updater/vapor-forge-manifest.toml.sig
+          test "$("$sign" public "$key")" = "$(tr -d '[:space:]' <res/release-signing.pub)"
+          "$sign" sign "$key" updater/vapor-forge-manifest.toml updater/vapor-forge-manifest.toml.sig
 
       # The notes cover the changes since the previous tag; a full release
       # looks past pre-release tags to the last full release.

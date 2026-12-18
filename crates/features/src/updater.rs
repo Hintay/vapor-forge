@@ -2,7 +2,7 @@
 //!
 //! A release publishes every installed file as its own asset next to
 //! `vapor-forge-manifest.toml`, which lists each file's install path, size and
-//! SHA-256, and an Ed25519 signature over that manifest. The manifest is taken
+//! SHA-256, and an ML-DSA-87 signature over that manifest. The manifest is taken
 //! only when the signature verifies against the key compiled into this build,
 //! it names the release being installed, and its signed commit is ahead of the
 //! commit this build was made from, so an older release cannot be passed off
@@ -23,12 +23,14 @@ use crate::github;
 pub const LAYOUT: u32 = 1;
 const MANIFEST: &str = "vapor-forge-manifest.toml";
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-const MAX_SIGNATURE_BYTES: u64 = 1024;
+const MAX_SIGNATURE_BYTES: u64 = 8 * 1024;
 const STAGED_SUFFIX: &str = ".vf-new";
 const REPLACED_SUFFIX: &str = ".vf-old";
 /// The per-architecture library directories of a Linux installation.
 const LINUX_ARCHES: [&str; 3] = ["i686", "x86_64", "aarch64"];
+/// The raw ML-DSA-87 public key that release manifests are signed against.
 const PUBLIC_KEY_HEX: &str = include_str!("../../../res/release-signing.pub");
+const PUBLIC_KEY_LEN: usize = 2592;
 
 /// The manifest key for the files this build installs.
 #[cfg(all(target_os = "linux", any(target_arch = "x86", target_arch = "x86_64")))]
@@ -172,7 +174,7 @@ fn clean_directory(directory: &Path) {
 fn prepare_with(
     tag: &str,
     library_dir: &Path,
-    key: &[u8; 32],
+    key: &[u8],
     fetch: impl Fn(&str, Size) -> Result<Vec<u8>, String>,
     is_newer: impl FnOnce(&str) -> Result<bool, String>,
 ) -> Result<Prepared, String> {
@@ -258,26 +260,24 @@ fn prepare_with(
     Ok(Prepared::Staged(staged))
 }
 
-fn verify(key: &[u8; 32], message: &[u8], signature: &[u8]) -> Result<(), String> {
-    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, key)
+fn verify(key: &[u8], message: &[u8], signature: &[u8]) -> Result<(), String> {
+    aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ML_DSA_87, key)
         .verify(message, signature)
         .map_err(|_| "the manifest signature does not verify".to_owned())
 }
 
-fn public_key() -> Result<[u8; 32], String> {
+fn public_key() -> Result<Vec<u8>, String> {
     parse_key(PUBLIC_KEY_HEX).ok_or_else(|| "the release signing key is malformed".to_owned())
 }
 
-fn parse_key(text: &str) -> Option<[u8; 32]> {
+fn parse_key(text: &str) -> Option<Vec<u8>> {
     let text = text.trim();
-    if text.len() != 64 {
+    if text.len() != PUBLIC_KEY_LEN * 2 {
         return None;
     }
-    let mut key = [0u8; 32];
-    for (index, byte) in key.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok()?;
-    }
-    Some(key)
+    (0..PUBLIC_KEY_LEN)
+        .map(|index| u8::from_str_radix(text.get(index * 2..index * 2 + 2)?, 16).ok())
+        .collect()
 }
 
 /// A tag that can stand in a URL path segment as it is.
@@ -397,30 +397,28 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
+    use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_87_SIGNING};
     use std::collections::HashMap;
 
     struct Release {
-        key: [u8; 32],
+        key: Vec<u8>,
         assets: HashMap<String, Vec<u8>>,
     }
 
     impl Release {
         fn new(manifest: &str, files: &[(&str, &[u8])]) -> Self {
-            let rng = aws_lc_rs::rand::SystemRandom::new();
-            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
-            let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let pair = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
+            let mut signature = vec![0; ML_DSA_87_SIGNING.signature_len()];
+            let length = pair.sign(manifest.as_bytes(), &mut signature).unwrap();
+            signature.truncate(length);
             let mut assets: HashMap<String, Vec<u8>> = files
                 .iter()
                 .map(|(name, data)| ((*name).to_owned(), data.to_vec()))
                 .collect();
             assets.insert(MANIFEST.to_owned(), manifest.as_bytes().to_vec());
-            assets.insert(
-                format!("{MANIFEST}.sig"),
-                pair.sign(manifest.as_bytes()).as_ref().to_vec(),
-            );
+            assets.insert(format!("{MANIFEST}.sig"), signature);
             Self {
-                key: pair.public_key().as_ref().try_into().unwrap(),
+                key: pair.public_key().as_ref().to_vec(),
                 assets,
             }
         }
