@@ -2,11 +2,17 @@
 //! answered with `kernel32.dll`, which every process has loaded: the caller
 //! gets a valid module, and none of the listed DLL's code runs.
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 use std::sync::OnceLock;
 
 /// File names separated by ':', which cannot appear in a Windows file name.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub const ENV_SKIP_DLLS: &str = "VAPOR_FORGE_SKIP_DLLS";
 
 /// `kernel32.dll`, NUL-terminated, as UTF-16.
@@ -26,7 +32,10 @@ pub const STAND_IN: [u16; 13] = [
     0,
 ];
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn names() -> &'static [Vec<u16>] {
     static NAMES: OnceLock<Vec<Vec<u16>>> = OnceLock::new();
     NAMES.get_or_init(|| {
@@ -44,13 +53,19 @@ fn parse(value: &str) -> Vec<Vec<u16>> {
         .collect()
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub fn enabled() -> bool {
     !names().is_empty()
 }
 
 /// Whether a module name or path names a listed DLL.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub fn is_skipped(name: &[u16]) -> bool {
     matches_any(names(), name)
 }

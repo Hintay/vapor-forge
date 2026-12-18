@@ -1539,6 +1539,7 @@ dependencies = [
  "iced-x86",
  "libc",
  "vapor-forge-game-bridge",
+ "vapor-forge-hook-engine",
  "vapor-forge-pe",
 ]
 

@@ -5,55 +5,74 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-// Proton runs x86_64 Windows code; on other Linux architectures (arm64,
-// where games run under x86 emulation) this crate builds empty.
 #[cfg(all(target_os = "linux", target_arch = "x86"))]
-compile_error!("vapor-forge-proton-inject only supports x86_64 Linux targets");
+compile_error!("vapor-forge-proton-inject only supports 64-bit Linux targets");
+
+/// Items for the Wine hosts this helper supports: x86_64, and aarch64 where
+/// Wine runs x64 code through ARM64EC.
+macro_rules! wine_host {
+    ($($item:item)*) => {
+        $(
+            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+            $item
+        )*
+    };
+}
+
+wine_host! {
+    mod arch;
+    mod ipc;
+    mod loader;
+    mod loader_compat;
+    mod loader_fix;
+    mod mapping_event;
+    mod maps;
+    mod nt_types;
+    mod ntdll;
+    mod pe;
+    mod pe_context;
+    mod suspend_guard;
+    mod trigger;
+
+    use core::ffi::{c_char, c_uint, c_void};
+
+    const LAV_CURRENT: c_uint = 2;
+}
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod detour;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "detour_a64.rs"]
 mod detour;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod forwarding;
 #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
 mod forwarding_state;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod ipc;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod loader;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod loader_compat;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod loader_fix;
-#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    test
+))]
 mod loader_state;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod mapping_event;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod maps;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod nt_types;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod pe;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod pe_context;
-#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    test
+))]
 mod skip_dlls;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod suspend_guard;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod trigger;
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use core::ffi::{c_char, c_uint, c_void};
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const LAV_CURRENT: c_uint = 2;
 
 // ---------------------------------------------------------------------------
 // LD_AUDIT interface
 // ---------------------------------------------------------------------------
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[no_mangle]
 pub extern "C" fn la_version(version: c_uint) -> c_uint {
     if version == 0 {
@@ -63,7 +82,10 @@ pub extern "C" fn la_version(version: c_uint) -> c_uint {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[no_mangle]
 pub extern "C" fn la_preinit(_cookie: *mut usize) {
     let has_dll = std::env::var_os("VAPOR_FORGE_INJECT_DLL").is_some();
@@ -75,6 +97,7 @@ pub extern "C" fn la_preinit(_cookie: *mut usize) {
         return;
     }
 
+    #[cfg(target_arch = "x86_64")]
     pe_context::resolve();
 
     // Do not perform socket I/O in the audit callback. The loader detour queues
@@ -89,7 +112,10 @@ pub extern "C" fn la_preinit(_cookie: *mut usize) {
     }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[no_mangle]
 /// Select Wine-to-libc symbol bindings used to observe PE image mappings.
 ///
@@ -106,7 +132,10 @@ pub unsafe extern "C" fn la_objopen(
     unsafe { mapping_event::object_flags(map) }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[no_mangle]
 /// Redirect Wine's libc mapping calls through the PE mapping observer.
 ///
@@ -125,7 +154,10 @@ pub unsafe extern "C" fn la_symbind64(
     unsafe { mapping_event::bind_symbol(symbol, symbol_name) }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[no_mangle]
 /// Observe a loader object-close callback.
 ///
@@ -136,7 +168,10 @@ pub unsafe extern "C" fn la_objclose(_cookie: *mut usize) -> c_uint {
     0
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 fn current_executable_is_wine() -> bool {
     std::fs::read_link("/proc/self/exe")
         .ok()

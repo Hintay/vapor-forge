@@ -14,26 +14,21 @@
 //
 // The hook can run while other threads are suspended inside glibc with its
 // locks held, so it must not allocate.
+//
+// On x86_64 the guard hooks the PE ntdll export and calls the PE NT functions.
+// On aarch64 the PE export is an x64 syscall stub run by the emulator, and x64
+// and ARM64EC callers only meet in ntdll.so, so the guard hooks the Unix-side
+// NtSuspendThread there and calls the Unix-side NT functions with the C ABI.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::arch::{pe_abi, TEB_CLIENT_PROCESS, TEB_CLIENT_THREAD, TEB_PEB};
 use crate::detour::PreparedDetour;
 use crate::loader::{log, log_args};
+use crate::ntdll::Ntdll;
 
 type Handle = *mut core::ffi::c_void;
-type SuspendFn = unsafe extern "win64" fn(Handle, *mut u32) -> i32;
-type GetContextFn = unsafe extern "win64" fn(Handle, *mut Context) -> i32;
-type QueryThreadFn =
-    unsafe extern "win64" fn(Handle, u32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
-type DelayFn = unsafe extern "win64" fn(u8, *const i64) -> i32;
-type DuplicateFn =
-    unsafe extern "win64" fn(Handle, Handle, Handle, *mut Handle, u32, u32, u32) -> i32;
-type CloseFn = unsafe extern "win64" fn(Handle) -> i32;
 
-const TEB_SELF: usize = 0x30;
-const TEB_CLIENT_PROCESS: usize = 0x40;
-const TEB_CLIENT_THREAD: usize = 0x48;
-const TEB_PEB: usize = 0x60;
 const PEB_FAST_PEB_LOCK: usize = 0x38;
 const PEB_LOADER_LOCK: usize = 0x110;
 const CS_OWNING_THREAD: usize = 0x10;
@@ -41,9 +36,17 @@ const CS_OWNING_THREAD: usize = 0x10;
 const THREAD_BASIC_INFORMATION: u32 = 0;
 const THREAD_GET_CONTEXT: u32 = 0x0008;
 const THREAD_QUERY_LIMITED_INFORMATION: u32 = 0x0800;
-const CURRENT_PROCESS: Handle = usize::MAX as Handle;
-const CONTEXT_AMD64_CONTROL: u32 = 0x0010_0001;
+const CURRENT_PROCESS: usize = usize::MAX;
+/// CONTEXT_AMD64 | CONTEXT_CONTROL, and where CONTEXT keeps its flags.
+#[cfg(target_arch = "x86_64")]
+const CONTEXT_CONTROL: u32 = 0x0010_0001;
+#[cfg(target_arch = "x86_64")]
 const CONTEXT_FLAGS: usize = 0x30;
+/// CONTEXT_ARM64 | CONTEXT_CONTROL, and where CONTEXT keeps its flags.
+#[cfg(target_arch = "aarch64")]
+const CONTEXT_CONTROL: u32 = 0x0040_0001;
+#[cfg(target_arch = "aarch64")]
+const CONTEXT_FLAGS: usize = 0;
 
 const MAX_RETRIES: u32 = 2000;
 // Relative 100 us, in 100 ns units.
@@ -57,6 +60,7 @@ static DELAY: AtomicUsize = AtomicUsize::new(0);
 static DUPLICATE: AtomicUsize = AtomicUsize::new(0);
 static CLOSE: AtomicUsize = AtomicUsize::new(0);
 
+/// Large enough for the AMD64 and the ARM64 CONTEXT.
 #[repr(C, align(16))]
 struct Context([u8; 0x4d0]);
 
@@ -72,14 +76,44 @@ struct ThreadBasicInformation {
     base_priority: i32,
 }
 
-/// Install the NtSuspendThread detour in the PE ntdll mapped at `pe_base`.
-/// Must run while no other thread can execute NtSuspendThread's prologue.
-pub fn install(pe_base: usize, pe_bytes: &[u8]) -> bool {
+/// Call one of the resolved NT functions: through the PE ABI on x86_64, the C
+/// ABI of ntdll.so on aarch64. Unused arguments are ignored by the callee.
+///
+/// # Safety
+/// `function` must be an NT function whose parameters match `args`.
+unsafe fn nt_call<const N: usize>(function: usize, args: [usize; N]) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: forwarded caller contract.
+        unsafe { crate::arch::call_pe(function, args) as i32 }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        const { assert!(N <= 7) };
+        type Function = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, usize) -> i32;
+        let mut all = [0; 7];
+        all[..N].copy_from_slice(&args);
+        // SAFETY: the caller guarantees an ntdll.so function with the C ABI.
+        let function: Function = unsafe { std::mem::transmute(function) };
+        let [a, b, c, d, e, f, g] = all;
+        // SAFETY: forwarded caller contract.
+        unsafe { function(a, b, c, d, e, f, g) }
+    }
+}
+
+/// Install the NtSuspendThread detour. Must run while no other thread can
+/// execute NtSuspendThread's prologue.
+pub fn install(ntdll: &Ntdll) -> bool {
     if TRAMPOLINE.load(Ordering::Acquire) != 0 {
         return true;
     }
-    let export =
-        |name: &str| crate::pe::find_export_rva(pe_bytes, name).map(|rva| pe_base + rva as usize);
+    #[cfg(target_arch = "x86_64")]
+    let export = |name: &str| ntdll.export(name);
+    #[cfg(target_arch = "aarch64")]
+    let export = |name: &str| {
+        let _ = ntdll;
+        crate::pe_context::unix_ntdll_symbol(name.as_bytes())
+    };
     let (
         Some(suspend),
         Some(resume),
@@ -98,7 +132,7 @@ pub fn install(pe_base: usize, pe_bytes: &[u8]) -> bool {
         export("NtClose"),
     )
     else {
-        log("suspend guard: missing PE ntdll exports");
+        log("suspend guard: missing ntdll exports");
         return false;
     };
     RESUME.store(resume, Ordering::Release);
@@ -108,7 +142,7 @@ pub fn install(pe_base: usize, pe_bytes: &[u8]) -> bool {
     DUPLICATE.store(duplicate, Ordering::Release);
     CLOSE.store(close, Ordering::Release);
 
-    // SAFETY: suspend is NtSuspendThread's address in the mapped PE ntdll.
+    // SAFETY: suspend is NtSuspendThread's entry in ntdll.
     let Some(prepared) =
         (unsafe { PreparedDetour::prepare(suspend, hook_nt_suspend_thread as *const () as usize) })
     else {
@@ -127,23 +161,24 @@ pub fn install(pe_base: usize, pe_bytes: &[u8]) -> bool {
     true
 }
 
+pe_abi! {
 /// # Safety
-/// Called from PE code with NtSuspendThread's arguments.
-unsafe extern "win64" fn hook_nt_suspend_thread(handle: Handle, previous: *mut u32) -> i32 {
-    // SAFETY: the hook is only reachable after install published TRAMPOLINE.
-    let suspend: SuspendFn = unsafe { std::mem::transmute(TRAMPOLINE.load(Ordering::Acquire)) };
+/// Called with NtSuspendThread's arguments.
+unsafe fn hook_nt_suspend_thread(handle: Handle, previous: *mut u32) -> i32 {
+    // The hook is only reachable after install published TRAMPOLINE.
+    let suspend = TRAMPOLINE.load(Ordering::Acquire);
     // Callers often open threads with suspend access only.
     let inspect = InspectHandle::open(handle);
     let Some(thread_id) = query_target(inspect.handle).other_thread() else {
         // SAFETY: forwards the caller's arguments unchanged.
-        return unsafe { suspend(handle, previous) };
+        return unsafe { nt_call(suspend, [handle as usize, previous as usize]) };
     };
 
     let mut retries = 0;
     loop {
         let mut count = 0u32;
         // SAFETY: count is a valid out pointer for this call.
-        let status = unsafe { suspend(handle, &mut count) };
+        let status = unsafe { nt_call(suspend, [handle as usize, &mut count as *mut u32 as usize]) };
         // Only a suspension this call started can be undone and retried.
         let retry = status >= 0 && count == 0 && retries < MAX_RETRIES && {
             wait_until_stopped(inspect.handle);
@@ -173,20 +208,6 @@ unsafe extern "win64" fn hook_nt_suspend_thread(handle: Handle, previous: *mut u
         retries += 1;
     }
 }
-
-fn teb() -> usize {
-    let teb: usize;
-    // SAFETY: on wine x86_64 the TEB lives at the gs base and TEB.NtTib.Self is
-    // at 0x30; the hook only runs on PE threads.
-    unsafe {
-        core::arch::asm!(
-            "mov {teb}, qword ptr gs:[{off}]",
-            teb = out(reg) teb,
-            off = const TEB_SELF,
-            options(nostack, readonly, preserves_flags)
-        );
-    }
-    teb
 }
 
 /// A handle to the same thread with query and context access, duplicated from
@@ -205,20 +226,21 @@ impl InspectHandle {
                 owned: false,
             };
         }
-        // SAFETY: duplicate is NtDuplicateObject from the mapped PE ntdll.
-        let duplicate: DuplicateFn = unsafe { std::mem::transmute(duplicate) };
         let mut copy: Handle = std::ptr::null_mut();
-        // SAFETY: copy is a valid out pointer; both process handles are the
-        // current-process pseudo handle.
+        // SAFETY: duplicate is NtDuplicateObject; copy is a valid out pointer
+        // and both process handles are the current-process pseudo handle.
         let status = unsafe {
-            duplicate(
-                CURRENT_PROCESS,
-                handle,
-                CURRENT_PROCESS,
-                &mut copy,
-                THREAD_QUERY_LIMITED_INFORMATION | THREAD_GET_CONTEXT,
-                0,
-                0,
+            nt_call(
+                duplicate,
+                [
+                    CURRENT_PROCESS,
+                    handle as usize,
+                    CURRENT_PROCESS,
+                    &mut copy as *mut Handle as usize,
+                    (THREAD_QUERY_LIMITED_INFORMATION | THREAD_GET_CONTEXT) as usize,
+                    0,
+                    0,
+                ],
             )
         };
         let owned = status >= 0 && !copy.is_null();
@@ -236,9 +258,7 @@ impl Drop for InspectHandle {
         }
         // SAFETY: CLOSE holds NtClose, set before the hook was activated, and
         // the handle was duplicated by this guard.
-        let close: CloseFn = unsafe { std::mem::transmute(CLOSE.load(Ordering::Acquire)) };
-        // SAFETY: closes the guard's own duplicate.
-        unsafe { close(self.handle) };
+        unsafe { nt_call(CLOSE.load(Ordering::Acquire), [self.handle as usize]) };
     }
 }
 
@@ -262,24 +282,26 @@ impl Target {
 
 fn query_target(handle: Handle) -> Target {
     let query = QUERY_THREAD.load(Ordering::Acquire);
-    let teb = teb();
+    let teb = crate::arch::teb();
     if query == 0 || teb == 0 {
         return Target {
             status: -1,
             ..Target::default()
         };
     }
-    // SAFETY: query is NtQueryInformationThread from the mapped PE ntdll.
-    let query: QueryThreadFn = unsafe { std::mem::transmute(query) };
     let mut info = ThreadBasicInformation::default();
-    // SAFETY: info is a writable THREAD_BASIC_INFORMATION of the stated size.
+    // SAFETY: query is NtQueryInformationThread; info is a writable
+    // THREAD_BASIC_INFORMATION of the stated size.
     let status = unsafe {
-        query(
-            handle,
-            THREAD_BASIC_INFORMATION,
-            (&mut info as *mut ThreadBasicInformation).cast(),
-            std::mem::size_of::<ThreadBasicInformation>() as u32,
-            std::ptr::null_mut(),
+        nt_call(
+            query,
+            [
+                handle as usize,
+                THREAD_BASIC_INFORMATION as usize,
+                &mut info as *mut ThreadBasicInformation as usize,
+                std::mem::size_of::<ThreadBasicInformation>(),
+                0,
+            ],
         )
     };
     // SAFETY: TEB client id fields are always mapped for the current thread.
@@ -305,19 +327,17 @@ fn wait_until_stopped(handle: Handle) {
     if get_context == 0 {
         return;
     }
-    // SAFETY: get_context is NtGetContextThread from the mapped PE ntdll.
-    let get_context: GetContextFn = unsafe { std::mem::transmute(get_context) };
     let mut context = Context([0; 0x4d0]);
-    context.0[CONTEXT_FLAGS..CONTEXT_FLAGS + 4]
-        .copy_from_slice(&CONTEXT_AMD64_CONTROL.to_le_bytes());
-    // SAFETY: context is a 16-byte aligned, CONTEXT-sized buffer.
-    unsafe { get_context(handle, &mut context) };
+    context.0[CONTEXT_FLAGS..CONTEXT_FLAGS + 4].copy_from_slice(&CONTEXT_CONTROL.to_le_bytes());
+    // SAFETY: get_context is NtGetContextThread; context is a 16-byte aligned,
+    // CONTEXT-sized buffer.
+    unsafe { nt_call(get_context, [handle as usize, &mut context as *mut Context as usize]) };
 }
 
 /// Thread ids recorded as owners of the PEB lock and the loader lock; 0 for a
 /// free or missing lock.
 fn lock_owners() -> [usize; 2] {
-    let teb = teb();
+    let teb = crate::arch::teb();
     if teb == 0 {
         return [0; 2];
     }
@@ -344,17 +364,15 @@ fn holds_any(owners: &[usize], thread_id: usize) -> bool {
 }
 
 fn resume(handle: Handle) {
-    // SAFETY: RESUME holds NtResumeThread, set before the hook was activated.
-    let resume: SuspendFn = unsafe { std::mem::transmute(RESUME.load(Ordering::Acquire)) };
-    // SAFETY: a null previous-count pointer is allowed.
-    unsafe { resume(handle, std::ptr::null_mut()) };
+    // SAFETY: RESUME holds NtResumeThread, set before the hook was activated;
+    // a null previous-count pointer is allowed.
+    unsafe { nt_call(RESUME.load(Ordering::Acquire), [handle as usize, 0]) };
 }
 
 fn delay() {
-    // SAFETY: DELAY holds NtDelayExecution, set before the hook was activated.
-    let delay: DelayFn = unsafe { std::mem::transmute(DELAY.load(Ordering::Acquire)) };
-    // SAFETY: the interval points to a live relative timeout.
-    unsafe { delay(0, &RETRY_DELAY) };
+    // SAFETY: DELAY holds NtDelayExecution, set before the hook was activated;
+    // the interval points to a live relative timeout.
+    unsafe { nt_call(DELAY.load(Ordering::Acquire), [0, &RETRY_DELAY as *const i64 as usize]) };
 }
 
 #[cfg(test)]

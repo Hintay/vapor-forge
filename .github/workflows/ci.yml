@@ -225,6 +225,7 @@ jobs:
           cargo clippy -p vapor-forge-audit-loader --target x86_64-unknown-linux-gnu --locked -- -D warnings
           cargo clippy -p vapor-forge-proton-inject --target x86_64-unknown-linux-gnu --locked -- -D warnings
           cargo-zigbuild clippy -p vapor-forge-audit-loader --target "aarch64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked -- -D warnings
+          cargo-zigbuild clippy -p vapor-forge-proton-inject --target "aarch64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked -- -D warnings
 
       - name: Build release
         env:
@@ -236,6 +237,7 @@ jobs:
           cargo zigbuild --release -p vapor-forge-audit-loader --target "x86_64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
           cargo zigbuild --release -p vapor-forge-proton-inject --target "x86_64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
           cargo zigbuild --release -p vapor-forge-audit-loader --target "aarch64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
+          cargo zigbuild --release -p vapor-forge-proton-inject --target "aarch64-unknown-linux-gnu.${STEAM_GLIBC_BASELINE}" --locked
 
       - name: Verify glibc baseline
         run: |
@@ -244,7 +246,8 @@ jobs:
             target/i686-unknown-linux-gnu/release/libvapor_forge.so \
             target/x86_64-unknown-linux-gnu/release/libvapor_forge.so \
             target/x86_64-unknown-linux-gnu/release/libvapor_forge_proton_inject.so \
-            target/aarch64-unknown-linux-gnu/release/libvapor_forge.so
+            target/aarch64-unknown-linux-gnu/release/libvapor_forge.so \
+            target/aarch64-unknown-linux-gnu/release/libvapor_forge_proton_inject.so
 
       - name: Generate third-party notices
         run: scripts/generate-third-party-licenses.py dist/THIRD_PARTY_LICENSES.md
@@ -257,6 +260,7 @@ jobs:
           cp target/x86_64-unknown-linux-gnu/release/libvapor_forge.so dist/x86_64/
           cp target/x86_64-unknown-linux-gnu/release/libvapor_forge_proton_inject.so dist/x86_64/
           cp target/aarch64-unknown-linux-gnu/release/libvapor_forge.so dist/aarch64/
+          cp target/aarch64-unknown-linux-gnu/release/libvapor_forge_proton_inject.so dist/aarch64/
           cp LICENSE README.md scripts/install.sh dist/
 
       - uses: actions/upload-artifact@v7
@@ -432,6 +436,7 @@ jobs:
             "linux:x86_64/libvapor_forge.so:${linux}/x86_64/libvapor_forge.so" \
             "linux:x86_64/libvapor_forge_proton_inject.so:${linux}/x86_64/libvapor_forge_proton_inject.so" \
             "linux-arm64:aarch64/libvapor_forge.so:${linux}/aarch64/libvapor_forge.so" \
+            "linux-arm64:aarch64/libvapor_forge_proton_inject.so:${linux}/aarch64/libvapor_forge_proton_inject.so" \
             "macos:Contents/Resources/libvapor_forge.dylib:${app}/Contents/Resources/libvapor_forge.dylib" \
             "windows-x86_64:version.dll:unpack-windows/${ARTIFACT}-windows-x64/version.dll"
           cargo build --locked -p vapor-forge-features --features tools --bin vapor-forge-release-sign

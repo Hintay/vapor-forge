@@ -9,8 +9,13 @@ rust-version.workspace = true
 name = "vapor_forge_proton_inject"
 crate-type = ["cdylib"]
 
-[target.'cfg(all(target_os = "linux", target_pointer_width = "64"))'.dependencies]
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 iced-x86.workspace = true
+
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+vapor-forge-hook-engine = { path = "../hook-engine" }
+
+[target.'cfg(all(target_os = "linux", target_pointer_width = "64"))'.dependencies]
 vapor-forge-game-bridge = { path = "../game-bridge" }
 vapor-forge-pe = { path = "../pe" }
 libc.workspace = true

@@ -3,12 +3,14 @@
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
+use crate::arch::pe_abi;
 use crate::loader::{log, log_args};
 use crate::loader_fix::{read, write};
 use crate::loader_state::{
     repair_is_noop, shared_list_repairs, snapshot_heaps, HeapArray, HeapEpoch, ListNode,
     LoaderList, PebView,
 };
+use crate::ntdll::Ntdll;
 use crate::pe_context::UnixScope;
 
 const PEB_LDR: usize = 0x18;
@@ -17,8 +19,6 @@ const PEB_NUMBER_OF_HEAPS: usize = 0xe8;
 const PEB_MAXIMUM_NUMBER_OF_HEAPS: usize = 0xec;
 const PEB_PROCESS_HEAPS: usize = 0xf0;
 const PEB_VIEW_WORDS: usize = (PEB_PROCESS_HEAPS - PEB_LDR) / 8 + 1;
-const TEB_SELF: usize = 0x30;
-const TEB_PEB: usize = 0x60;
 const LIST_OFFSETS: [usize; 3] = [0x10, 0x20, 0x30];
 const MAX_LIST_LEN: usize = 2048;
 const LDR_LOCK_TRY_ONLY: u32 = 2;
@@ -35,33 +35,24 @@ static CREATE_HEAP_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static DESTROY_HEAP_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static LOOKUP_TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 
-type GetHeapsFn = unsafe extern "win64" fn(u32, *mut usize) -> u32;
-type AllocateFn = unsafe extern "win64" fn(usize, *mut usize, usize, *mut usize, u32, u32) -> i32;
-type CreateHeapFn = unsafe extern "win64" fn(u32, usize, usize, usize, usize, usize) -> usize;
-type DestroyHeapFn = unsafe extern "win64" fn(usize) -> usize;
-type LockLoaderFn = unsafe extern "win64" fn(u32, *mut u32, *mut usize) -> i32;
-type UnlockLoaderFn = unsafe extern "win64" fn(u32, usize) -> i32;
-type PebLockFn = unsafe extern "win64" fn();
-type LookupFn = unsafe extern "win64" fn(
-    u32,
-    *mut u16,
-    *mut u32,
-    *mut crate::nt_types::UnicodeString,
-    *mut *mut core::ffi::c_void,
-) -> i32;
-
+/// PE ntdll entry points, called through `UnixScope::call`:
+/// `RtlGetProcessHeaps(ULONG, HANDLE*) -> ULONG`,
+/// `NtAllocateVirtualMemory(HANDLE, PVOID*, ULONG_PTR, SIZE_T*, ULONG, ULONG)`,
+/// `LdrLockLoaderLock(ULONG, ULONG*, ULONG_PTR*)`,
+/// `LdrUnlockLoaderLock(ULONG, ULONG_PTR)` and `RtlAcquirePebLock()` /
+/// `RtlReleasePebLock()`.
 struct NtdllApi {
-    get_heaps: GetHeapsFn,
-    allocate: AllocateFn,
-    lock_loader: LockLoaderFn,
-    unlock_loader: UnlockLoaderFn,
-    acquire_peb: PebLockFn,
-    release_peb: PebLockFn,
+    get_heaps: usize,
+    allocate: usize,
+    lock_loader: usize,
+    unlock_loader: usize,
+    acquire_peb: usize,
+    release_peb: usize,
 }
 
 /// Resolve exports during initialization; no TEB access occurs here.
-pub fn initialize(base: usize, bytes: &[u8]) {
-    let export = |name| crate::pe::find_export_rva(bytes, name).map(|rva| base + rva as usize);
+pub fn initialize(ntdll: &Ntdll) {
+    let export = |name| ntdll.export(name);
     let (
         Some(heaps),
         Some(allocate),
@@ -87,16 +78,13 @@ pub fn initialize(base: usize, bytes: &[u8]) {
         log("loader compatibility: required ntdll exports are missing");
         return;
     };
-    // SAFETY: the resolved exports use the corresponding NT API signatures.
-    let api = unsafe {
-        NtdllApi {
-            get_heaps: std::mem::transmute::<usize, GetHeapsFn>(heaps),
-            allocate: std::mem::transmute::<usize, AllocateFn>(allocate),
-            lock_loader: std::mem::transmute::<usize, LockLoaderFn>(lock),
-            unlock_loader: std::mem::transmute::<usize, UnlockLoaderFn>(unlock),
-            acquire_peb: std::mem::transmute::<usize, PebLockFn>(acquire),
-            release_peb: std::mem::transmute::<usize, PebLockFn>(release),
-        }
+    let api = NtdllApi {
+        get_heaps: heaps,
+        allocate,
+        lock_loader: lock,
+        unlock_loader: unlock,
+        acquire_peb: acquire,
+        release_peb: release,
     };
     let _ = API.set(api);
     install_lookup_guard(lookup);
@@ -116,6 +104,10 @@ pub fn initialize(base: usize, bytes: &[u8]) {
 }
 
 fn install_heap_guard(target: usize, hook: usize, trampoline: &AtomicUsize) -> bool {
+    let Some(hook) = crate::arch::hook_entry(hook) else {
+        log("loader compatibility: heap observation hook entry allocation failed");
+        return false;
+    };
     // SAFETY: initialization resolves the exported heap function and matching hook.
     let Some(prepared) = (unsafe { crate::detour::PreparedDetour::prepare(target, hook) }) else {
         log("loader compatibility: heap observation detour preparation failed");
@@ -131,7 +123,8 @@ fn install_heap_guard(target: usize, hook: usize, trampoline: &AtomicUsize) -> b
     true
 }
 
-unsafe extern "win64" fn create_heap_guard(
+pe_abi! {
+unsafe fn create_heap_guard(
     flags: u32,
     base: usize,
     reserve: usize,
@@ -139,11 +132,15 @@ unsafe extern "win64" fn create_heap_guard(
     lock: usize,
     parameters: usize,
 ) -> usize {
-    // SAFETY: installation publishes the matching trampoline before activating the hook.
-    let original: CreateHeapFn =
-        unsafe { std::mem::transmute(CREATE_HEAP_TRAMPOLINE.load(Ordering::Acquire)) };
-    // SAFETY: forwards the caller's heap creation arguments unchanged.
-    let heap = unsafe { original(flags, base, reserve, commit, lock, parameters) };
+    let original = CREATE_HEAP_TRAMPOLINE.load(Ordering::Acquire);
+    // SAFETY: installation publishes the matching trampoline before activating
+    // the hook; the caller's heap creation arguments are forwarded unchanged.
+    let heap = unsafe {
+        crate::arch::call_pe(
+            original,
+            [flags as usize, base, reserve, commit, lock, parameters],
+        )
+    };
     if heap != 0 {
         HEAP_EPOCH.changed();
         // SAFETY: the hook runs on the Wine PE thread that called RtlCreateHeap.
@@ -152,13 +149,14 @@ unsafe extern "win64" fn create_heap_guard(
     }
     heap
 }
+}
 
-unsafe extern "win64" fn destroy_heap_guard(heap: usize) -> usize {
-    // SAFETY: installation publishes the matching trampoline before activating the hook.
-    let original: DestroyHeapFn =
-        unsafe { std::mem::transmute(DESTROY_HEAP_TRAMPOLINE.load(Ordering::Acquire)) };
-    // SAFETY: forwards the caller's heap handle unchanged.
-    let result = unsafe { original(heap) };
+pe_abi! {
+unsafe fn destroy_heap_guard(heap: usize) -> usize {
+    let original = DESTROY_HEAP_TRAMPOLINE.load(Ordering::Acquire);
+    // SAFETY: installation publishes the matching trampoline before activating
+    // the hook; the caller's heap handle is forwarded unchanged.
+    let result = unsafe { crate::arch::call_pe(original, [heap]) };
     if result == 0 {
         HEAP_EPOCH.changed();
         // SAFETY: the hook runs on the Wine PE thread that called RtlDestroyHeap.
@@ -166,6 +164,7 @@ unsafe extern "win64" fn destroy_heap_guard(heap: usize) -> usize {
         refresh_current_heaps(&mut scope);
     }
     result
+}
 }
 
 fn refresh_current_heaps(scope: &mut UnixScope) {
@@ -178,10 +177,12 @@ fn install_lookup_guard(target: usize) {
     if LOOKUP_TRAMPOLINE.load(Ordering::Acquire) != 0 {
         return;
     }
+    let Some(hook) = crate::arch::hook_entry(lookup_guard as *const () as usize) else {
+        log("loader compatibility: module lookup hook entry allocation failed");
+        return;
+    };
     // SAFETY: initialize resolves this exported function from the executable ntdll image.
-    let Some(prepared) = (unsafe {
-        crate::detour::PreparedDetour::prepare(target, lookup_guard as *const () as usize)
-    }) else {
+    let Some(prepared) = (unsafe { crate::detour::PreparedDetour::prepare(target, hook) }) else {
         log("loader compatibility: module lookup detour preparation failed");
         return;
     };
@@ -195,7 +196,8 @@ fn install_lookup_guard(target: usize) {
     log("loader compatibility: module lookup guard installed");
 }
 
-unsafe extern "win64" fn lookup_guard(
+pe_abi! {
+unsafe fn lookup_guard(
     flags: u32,
     path: *mut u16,
     characteristics: *mut u32,
@@ -209,11 +211,23 @@ unsafe extern "win64" fn lookup_guard(
         let mut scope = unsafe { UnixScope::enter() };
         repair_current_peb(&mut scope);
     }
-    // SAFETY: installation publishes the matching trampoline before activating the guard.
-    let original: LookupFn =
-        unsafe { std::mem::transmute(LOOKUP_TRAMPOLINE.load(Ordering::Acquire)) };
-    // SAFETY: forwards the original module query unchanged with the same NT ABI.
-    unsafe { original(flags, path, characteristics, name, handle) }
+    let original = LOOKUP_TRAMPOLINE.load(Ordering::Acquire);
+    // SAFETY: installation publishes the matching trampoline before activating
+    // the guard; the original module query is forwarded unchanged.
+    let status = unsafe {
+        crate::arch::call_pe(
+            original,
+            [
+                flags as usize,
+                path as usize,
+                characteristics as usize,
+                name as usize,
+                handle as usize,
+            ],
+        )
+    };
+    status as i32
+}
 }
 
 /// Called only on PE threads inside a Unix scope around loader APIs.
@@ -243,23 +257,14 @@ pub(crate) fn repair_current_peb(scope: &mut UnixScope) {
     refresh_heaps(peb, api, loader_lock.scope());
 }
 
-/// Reads the TEB directly, so it is safe in PE context.
+/// Reads the TEB without a syscall, so it is safe in PE context.
 fn current_peb() -> Option<usize> {
-    let teb: usize;
-    // SAFETY: the callers run on Wine PE threads, where gs holds the TEB.
-    unsafe {
-        core::arch::asm!(
-            "mov {teb}, qword ptr gs:[{offset}]",
-            teb = out(reg) teb,
-            offset = const TEB_SELF,
-            options(nostack, readonly, preserves_flags)
-        );
-    }
+    let teb = crate::arch::teb();
     if teb == 0 {
         return None;
     }
     // SAFETY: the running thread's TEB stays mapped while the thread runs.
-    let peb = unsafe { std::ptr::read_volatile((teb + TEB_PEB) as *const usize) };
+    let peb = unsafe { std::ptr::read_volatile((teb + crate::arch::TEB_PEB) as *const usize) };
     (peb != 0).then_some(peb)
 }
 
@@ -334,9 +339,16 @@ impl<'a> LoaderLock<'a> {
         let mut disposition = 0u32;
         let mut cookie = 0usize;
         // SAFETY: both output pointers are writable for the matching NT API.
-        let status = scope.call_pe(|| unsafe {
-            (api.lock_loader)(LDR_LOCK_TRY_ONLY, &mut disposition, &mut cookie)
-        });
+        let status = unsafe {
+            scope.call(
+                api.lock_loader,
+                [
+                    LDR_LOCK_TRY_ONLY as usize,
+                    &mut disposition as *mut u32 as usize,
+                    &mut cookie as *mut usize as usize,
+                ],
+            )
+        } as i32;
         (status >= 0 && disposition == LDR_LOCK_ACQUIRED).then(|| Self { api, scope, cookie })
     }
 
@@ -349,7 +361,7 @@ impl Drop for LoaderLock<'_> {
     fn drop(&mut self) {
         let (unlock, cookie) = (self.api.unlock_loader, self.cookie);
         // SAFETY: this thread owns the loader-lock acquisition represented by cookie.
-        self.scope.call_pe(|| unsafe { unlock(0, cookie) });
+        unsafe { self.scope.call(unlock, [0, cookie]) };
     }
 }
 
@@ -536,7 +548,7 @@ fn synchronize_heaps(peb: usize, api: &NtdllApi, scope: &mut UnixScope) {
             buffer.as_mut_ptr()
         };
         // SAFETY: the query receives either a null size-query buffer or a complete array.
-        scope.call_pe(|| unsafe { (api.get_heaps)(length, pointer) })
+        unsafe { scope.call(api.get_heaps, [length as usize, pointer as usize]) as u32 }
     }) else {
         return;
     };
@@ -545,10 +557,10 @@ fn synchronize_heaps(peb: usize, api: &NtdllApi, scope: &mut UnixScope) {
     let previous = unsafe { previous.as_ref() };
     let original = ORIGINAL_PEB.load(Ordering::Acquire);
     // SAFETY: this PE thread pairs the lock with the release below.
-    scope.call_pe(|| unsafe { (api.acquire_peb)() });
+    unsafe { scope.call(api.acquire_peb, []) };
     update_heap_tables(peb, original, api, previous, &heaps, scope);
     // SAFETY: this thread owns the acquisition above.
-    scope.call_pe(|| unsafe { (api.release_peb)() });
+    unsafe { scope.call(api.release_peb, []) };
     // SAFETY: table descriptors are immutable and retained after publication.
     if unsafe { HEAP_TABLE.load(Ordering::Acquire).as_ref() }.is_some_and(|t| t.matches(&heaps)) {
         HEAP_EPOCH.synced(epoch);
@@ -604,8 +616,19 @@ fn allocate_heap_table(
     let mut pointer = 0usize;
     let mut size = std::mem::size_of_val(heaps);
     // SAFETY: the outputs are writable locals; the current process receives a new committed region.
-    let status = scope
-        .call_pe(|| unsafe { (api.allocate)(usize::MAX, &mut pointer, 0, &mut size, 0x3000, 4) });
+    let status = unsafe {
+        scope.call(
+            api.allocate,
+            [
+                usize::MAX,
+                &mut pointer as *mut usize as usize,
+                0,
+                &mut size as *mut usize as usize,
+                0x3000,
+                4,
+            ],
+        )
+    } as i32;
     if status < 0 || pointer == 0 || !pointer.is_multiple_of(std::mem::align_of::<usize>()) {
         return None;
     }
@@ -895,43 +918,29 @@ mod tests {
     fn unlocks_only_successful_loader_lock_acquisitions() {
         static DISPOSITION: AtomicUsize = AtomicUsize::new(0);
         static UNLOCKS: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "win64" fn lock(
-            _flags: u32,
-            disposition: *mut u32,
-            cookie: *mut usize,
-        ) -> i32 {
-            // SAFETY: try_acquire supplies valid output locals for both arguments.
-            unsafe {
-                *disposition = DISPOSITION.load(Ordering::Relaxed) as u32;
-                *cookie = 42;
+        pe_abi! {
+            unsafe fn lock(_flags: u32, disposition: *mut u32, cookie: *mut usize) -> i32 {
+                // SAFETY: try_acquire supplies valid output locals for both arguments.
+                unsafe {
+                    *disposition = DISPOSITION.load(Ordering::Relaxed) as u32;
+                    *cookie = 42;
+                }
+                0
             }
-            0
         }
-        unsafe extern "win64" fn unlock(_flags: u32, _cookie: usize) -> i32 {
-            UNLOCKS.fetch_add(1, Ordering::Relaxed);
-            0
+        pe_abi! {
+            unsafe fn unlock(_flags: u32, _cookie: usize) -> i32 {
+                UNLOCKS.fetch_add(1, Ordering::Relaxed);
+                0
+            }
         }
-        unsafe extern "win64" fn heaps(_length: u32, _buffer: *mut usize) -> u32 {
-            0
-        }
-        unsafe extern "win64" fn allocate(
-            _process: usize,
-            _base: *mut usize,
-            _bits: usize,
-            _size: *mut usize,
-            _kind: u32,
-            _protect: u32,
-        ) -> i32 {
-            -1
-        }
-        unsafe extern "win64" fn peb_lock() {}
         let api = NtdllApi {
-            get_heaps: heaps,
-            allocate,
-            lock_loader: lock,
-            unlock_loader: unlock,
-            acquire_peb: peb_lock,
-            release_peb: peb_lock,
+            get_heaps: 0,
+            allocate: 0,
+            lock_loader: lock as *const () as usize,
+            unlock_loader: unlock as *const () as usize,
+            acquire_peb: 0,
+            release_peb: 0,
         };
         let mut scope = UnixScope::detached();
         assert!(LoaderLock::try_acquire(&api, &mut scope).is_none());

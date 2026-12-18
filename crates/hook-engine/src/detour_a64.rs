@@ -48,6 +48,12 @@ pub unsafe fn create_detour<F: HookFn>(
     }
 }
 
+/// Copy `code` into executable memory within branch range of `near` and return
+/// its address. The block stays mapped for the process lifetime.
+pub fn place_code_near(near: usize, code: &[u32]) -> Option<usize> {
+    crate::a64::vm::place_near(near as u64, code).map(|placed| placed.address as usize)
+}
+
 /// Trampoline pages are never writable through their executable view, so
 /// there is nothing to restore.
 pub fn restore_trampoline_pages_rx() {}

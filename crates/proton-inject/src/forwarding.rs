@@ -11,8 +11,6 @@ use crate::loader_fix::{read, read_into, write};
 use crate::maps::{self, MapEntry};
 use crate::pe_context::UnixScope;
 
-type GetProcAddressFn = unsafe extern "win64" fn(usize, usize) -> usize;
-
 #[derive(Clone, Copy)]
 struct Forwarding {
     target: usize,
@@ -226,10 +224,9 @@ unsafe fn forward(module: usize, name: usize, scope: &mut UnixScope) -> usize {
         state.target
     };
     // SAFETY: the export ABI and the trampoline's unchanged original instructions
-    // are validated before publishing the guard in the pointer slot.
-    let function: GetProcAddressFn = unsafe { std::mem::transmute(address) };
-    // SAFETY: forward the original query using the same Microsoft x64 ABI.
-    let result = scope.call_pe(|| unsafe { function(module, name) });
+    // are validated before publishing the guard in the pointer slot; the
+    // original query is forwarded unchanged.
+    let result = unsafe { scope.call(address, [module, name]) };
     QUERY.with(|active| active.set(previous));
     result
 }

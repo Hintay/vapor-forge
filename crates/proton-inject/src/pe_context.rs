@@ -1,27 +1,35 @@
-// Syscall user dispatch bridging for Rust code called from Wine PE threads.
+// Unix-side context for Rust code called from Wine PE threads.
 //
-// Wine builds with syscall user dispatch keep a per-thread selector byte in the
-// TEB. While a thread runs PE code the selector blocks every Linux syscall
-// issued outside the main-namespace libc, and Wine's SIGSYS handler dispatches
-// the trapped syscall as an NT syscall. This audit library lives in its own
-// link-map namespace with a separate libc copy, so any syscall it makes from a
-// PE hook is misrouted. `UnixScope` opens the selector for the duration of the
-// hook work and keeps asynchronous signals blocked, because Wine's signal exit
-// path closes the selector again for any thread outside a syscall frame.
+// x86_64 Wine builds with syscall user dispatch keep a per-thread selector byte
+// in the TEB. While a thread runs PE code the selector blocks every Linux
+// syscall issued outside the main-namespace libc, and Wine's SIGSYS handler
+// dispatches the trapped syscall as an NT syscall. This audit library lives in
+// its own link-map namespace with a separate libc copy, so any syscall it makes
+// from a PE hook is misrouted. `UnixScope` opens the selector for the duration
+// of the hook work and keeps asynchronous signals blocked, because Wine's
+// signal exit path closes the selector again for any thread outside a syscall
+// frame. aarch64 Wine does not use syscall user dispatch.
 
 use core::ffi::{c_char, c_long, c_void, CStr};
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+#[cfg(target_arch = "x86_64")]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// TEB offset of `amd64_thread_data::syscall_dispatch`. Older Wine builds leave
 /// this byte unused and zeroed, which `UnixScope` treats as nothing to do.
+#[cfg(target_arch = "x86_64")]
 const SELECTOR_OFFSET: usize = 0x340;
+#[cfg(target_arch = "x86_64")]
 const SELECTOR_ALLOW: u8 = 0;
+#[cfg(target_arch = "x86_64")]
 const SELECTOR_BLOCK: u8 = 1;
 
 const LM_ID_BASE: c_long = 0;
+#[cfg(target_arch = "x86_64")]
 const KERNEL_SIGSET_SIZE: c_long = 8;
 
 /// Signals that report a fault in the running code stay deliverable.
+#[cfg(target_arch = "x86_64")]
 const SYNCHRONOUS_SIGNALS: [libc::c_int; 6] = [
     libc::SIGSEGV,
     libc::SIGBUS,
@@ -32,11 +40,16 @@ const SYNCHRONOUS_SIGNALS: [libc::c_int; 6] = [
 ];
 
 static MAIN_LIBC: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+#[cfg(target_arch = "aarch64")]
+static UNIX_NTDLL: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+#[cfg(target_arch = "x86_64")]
 static MAIN_SYSCALL: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(target_arch = "x86_64")]
 type SyscallFn = unsafe extern "C" fn(c_long, ...) -> c_long;
 
-/// Remember the main-namespace libc link map reported to `la_objopen`.
+/// Remember the main-namespace libc and Wine ntdll.so link maps reported to
+/// `la_objopen`.
 ///
 /// # Safety
 /// `map` must be the live `struct link_map` pointer glibc passed to the audit
@@ -55,10 +68,27 @@ pub unsafe fn record_object(map: *mut c_void, lmid: c_long) {
     if name.ends_with(b"/libc.so.6") || name == b"libc.so.6" {
         MAIN_LIBC.store(map, Ordering::Release);
     }
+    #[cfg(target_arch = "aarch64")]
+    if name.ends_with(b"/ntdll.so") {
+        UNIX_NTDLL.store(map, Ordering::Release);
+    }
+}
+
+/// A function exported by Wine's ntdll.so, once it is loaded.
+#[cfg(target_arch = "aarch64")]
+pub fn unix_ntdll_symbol(name: &[u8]) -> Option<usize> {
+    let map = UNIX_NTDLL.load(Ordering::Acquire);
+    if map.is_null() {
+        return None;
+    }
+    // SAFETY: UNIX_NTDLL is a link map glibc reported for a loaded object,
+    // which Wine never unloads.
+    unsafe { lookup_symbol(map, name) }
 }
 
 /// Resolve `syscall` in the main-namespace libc. Must run in Unix context
 /// after `la_objopen` reported that libc.
+#[cfg(target_arch = "x86_64")]
 pub fn resolve() {
     if MAIN_SYSCALL.load(Ordering::Acquire) != 0 {
         return;
@@ -176,7 +206,9 @@ fn gnu_hash_of(name: &[u8]) -> u32 {
 /// Unix-side section entered from a PE hook. Dropping it restores the selector
 /// and the signal mask.
 pub struct UnixScope {
+    #[cfg(target_arch = "x86_64")]
     active: bool,
+    #[cfg(target_arch = "x86_64")]
     saved_mask: Option<u64>,
 }
 
@@ -184,48 +216,58 @@ impl UnixScope {
     /// Open the syscall selector of the current thread if it is closed.
     ///
     /// # Safety
-    /// Must run on a Wine thread, where the gs base holds the TEB.
+    /// Must run on a Wine thread.
     pub unsafe fn enter() -> Self {
-        // SAFETY: the caller guarantees a Wine thread.
-        if unsafe { read_selector() } != SELECTOR_BLOCK {
-            return Self {
-                active: false,
-                saved_mask: None,
-            };
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: the caller guarantees a Wine thread.
+            if unsafe { read_selector() } != SELECTOR_BLOCK {
+                return Self::detached();
+            }
+            let saved_mask = block_async_signals();
+            // SAFETY: the caller guarantees a Wine thread.
+            unsafe { write_selector(SELECTOR_ALLOW) };
+            Self {
+                active: true,
+                saved_mask,
+            }
         }
-        let saved_mask = block_async_signals();
-        // SAFETY: the caller guarantees a Wine thread.
-        unsafe { write_selector(SELECTOR_ALLOW) };
-        Self {
-            active: true,
-            saved_mask,
-        }
+        #[cfg(target_arch = "aarch64")]
+        Self::detached()
     }
 
-    /// An inactive scope for tests that run hook code on plain Linux threads,
-    /// where the gs base does not hold a TEB.
-    #[cfg(test)]
+    /// An inactive scope, also used by tests that run hook code on plain
+    /// Linux threads without a TEB.
     pub fn detached() -> Self {
         Self {
+            #[cfg(target_arch = "x86_64")]
             active: false,
+            #[cfg(target_arch = "x86_64")]
             saved_mask: None,
         }
     }
 
-    /// Run PE code inside the scope with the selector closed and the caller's
-    /// signal mask restored.
-    pub fn call_pe<R>(&mut self, call: impl FnOnce() -> R) -> R {
-        if !self.active {
-            return call();
+    /// Call a PE function inside the scope with the selector closed and the
+    /// caller's signal mask restored.
+    ///
+    /// # Safety
+    /// `function` must be a PE function whose parameters match `args`.
+    pub unsafe fn call<const N: usize>(&mut self, function: usize, args: [usize; N]) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        if self.active {
+            self.leave();
+            // SAFETY: forwarded caller contract.
+            let result = unsafe { crate::arch::call_pe(function, args) };
+            self.saved_mask = block_async_signals();
+            // SAFETY: an active scope was entered on this Wine thread.
+            unsafe { write_selector(SELECTOR_ALLOW) };
+            return result;
         }
-        self.leave();
-        let result = call();
-        self.saved_mask = block_async_signals();
-        // SAFETY: an active scope was entered on this Wine thread.
-        unsafe { write_selector(SELECTOR_ALLOW) };
-        result
+        // SAFETY: forwarded caller contract.
+        unsafe { crate::arch::call_pe(function, args) }
     }
 
+    #[cfg(target_arch = "x86_64")]
     fn leave(&mut self) {
         // SAFETY: an active scope was entered on this Wine thread.
         unsafe { write_selector(SELECTOR_BLOCK) };
@@ -235,6 +277,7 @@ impl UnixScope {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Drop for UnixScope {
     fn drop(&mut self) {
         if self.active {
@@ -245,6 +288,7 @@ impl Drop for UnixScope {
 
 /// Block asynchronous signals through the main libc, whose syscalls the
 /// selector always allows. Returns the previous mask.
+#[cfg(target_arch = "x86_64")]
 fn block_async_signals() -> Option<u64> {
     let mut mask = !0u64;
     for signal in SYNCHRONOUS_SIGNALS {
@@ -253,6 +297,7 @@ fn block_async_signals() -> Option<u64> {
     set_signal_mask(libc::SIG_BLOCK, mask)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn set_signal_mask(how: libc::c_int, mask: u64) -> Option<u64> {
     let syscall = MAIN_SYSCALL.load(Ordering::Acquire);
     if syscall == 0 {
@@ -277,6 +322,7 @@ fn set_signal_mask(how: libc::c_int, mask: u64) -> Option<u64> {
 
 /// # Safety
 /// Must run on a Wine thread.
+#[cfg(target_arch = "x86_64")]
 unsafe fn read_selector() -> u8 {
     let value: u8;
     // SAFETY: the caller guarantees gs points at the current TEB.
@@ -293,6 +339,7 @@ unsafe fn read_selector() -> u8 {
 
 /// # Safety
 /// Must run on a Wine thread.
+#[cfg(target_arch = "x86_64")]
 unsafe fn write_selector(value: u8) {
     // SAFETY: the caller guarantees gs points at the current TEB. The asm is
     // not marked `nomem`, so it orders against surrounding memory accesses.
@@ -311,6 +358,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_arch = "x86_64")]
     fn async_mask_keeps_fault_signals_deliverable() {
         let mut mask = !0u64;
         for signal in SYNCHRONOUS_SIGNALS {

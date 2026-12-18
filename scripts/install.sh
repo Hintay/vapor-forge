@@ -32,8 +32,7 @@ COMPANION_DESKTOP=$DATA_HOME/applications/vapor-forge.desktop
 COMPANION_MARK=X-Vapor-Forge-Companion=true
 case "$(uname -m)" in
 aarch64 | arm64)
-	# The arm64 client runs no Proton games, so it has no injection helper.
-	LIBS=(libvapor_forge.so)
+	LIBS=(libvapor_forge.so libvapor_forge_proton_inject.so)
 	ARCHES=(aarch64)
 	LD_AUDIT_VALUE=$LIB_DIR/aarch64/libvapor_forge.so
 	;;

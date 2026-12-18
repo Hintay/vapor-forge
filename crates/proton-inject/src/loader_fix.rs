@@ -23,8 +23,6 @@ pub const ENV_LOADER_FIX: &str = "VAPOR_FORGE_LOADER_FIX";
 const LDR_NO_DLL_CALLS: u32 = 0x0004_0000;
 const LDR_PROCESS_ATTACHED: u32 = 0x0008_0000;
 
-const TEB_SELF: usize = 0x30;
-const TEB_PEB: usize = 0x60;
 const PEB_LDR_DATA: usize = 0x18;
 // PEB_LDR_DATA list heads and the matching LDR_DATA_TABLE_ENTRY link offsets.
 const LISTS: [(&str, usize, usize); 3] = [
@@ -256,22 +254,13 @@ fn remember_patched(entry: usize) {
 }
 
 fn loader_data() -> Option<usize> {
-    let teb: usize;
-    // SAFETY: on wine x86_64 the TEB lives at the gs base and TEB.NtTib.Self is
-    // at 0x30; this runs on a PE thread. A wrong value only yields an unreadable
+    // This runs on a PE thread. A wrong value only yields an unreadable
     // address, which the process_vm_readv reads below reject.
-    unsafe {
-        core::arch::asm!(
-            "mov {teb}, qword ptr gs:[{off}]",
-            teb = out(reg) teb,
-            off = const TEB_SELF,
-            options(nostack, readonly, preserves_flags)
-        );
-    }
+    let teb = crate::arch::teb();
     if teb == 0 {
         return None;
     }
-    let peb = read::<usize>(teb + TEB_PEB)?;
+    let peb = read::<usize>(teb + crate::arch::TEB_PEB)?;
     let ldr = read::<usize>(peb + PEB_LDR_DATA)?;
     (ldr != 0).then_some(ldr)
 }

@@ -3,9 +3,11 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use crate::arch::pe_abi;
 use crate::detour::PreparedDetour;
 use crate::maps;
-use crate::nt_types::{LdrLoadDllFn, UnicodeString, STATUS_SUCCESS};
+use crate::nt_types::{UnicodeString, STATUS_SUCCESS};
+use crate::ntdll::Ntdll;
 use crate::pe;
 use crate::pe_context::UnixScope;
 use crate::trigger;
@@ -14,8 +16,6 @@ static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 static HELPER_LOADING: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicBool = AtomicBool::new(false);
-
-const PE_NTDLL_SUFFIX: &str = "x86_64-windows/ntdll.dll";
 
 /// Try to install the LdrLoadDll detour. Returns true if installed.
 pub fn install_trigger() -> bool {
@@ -28,33 +28,22 @@ pub fn install_trigger() -> bool {
     }
 
     let maps = maps::parse_self_maps();
-    let (pe_base, pe_path) = match maps::find_module_with_path(&maps, PE_NTDLL_SUFFIX) {
-        Some(v) => v,
-        None => return false,
+    let Some(ntdll) = Ntdll::locate(&maps) else {
+        return false;
     };
-
-    let pe_bytes = match std::fs::read(pe_path) {
-        Ok(b) => b,
-        Err(_) => return false,
+    let Some(target) = ntdll.export("LdrLoadDll") else {
+        log("no LdrLoadDll export in PE ntdll");
+        return false;
     };
-
-    let load_rva = match pe::find_export_rva(&pe_bytes, "LdrLoadDll") {
-        Some(rva) => rva,
-        None => {
-            log("no LdrLoadDll export in PE ntdll");
-            return false;
-        }
+    let Some(hook) = crate::arch::hook_entry(hook_ldr_load_dll as *const () as usize) else {
+        log("hook entry allocation failed");
+        return false;
     };
-    let target = pe_base + load_rva as usize;
-    // SAFETY: target is LdrLoadDll's address in the mapped PE ntdll.
-    let prepared =
-        match unsafe { PreparedDetour::prepare(target, hook_ldr_load_dll as *const () as usize) } {
-            Some(prepared) => prepared,
-            None => {
-                log("detour preparation failed");
-                return false;
-            }
-        };
+    // SAFETY: target is LdrLoadDll's entry in the mapped PE ntdll.
+    let Some(prepared) = (unsafe { PreparedDetour::prepare(target, hook) }) else {
+        log("detour preparation failed");
+        return false;
+    };
 
     let trampoline = prepared.trampoline();
     TRAMPOLINE.store(trampoline, Ordering::Release);
@@ -71,16 +60,22 @@ pub fn install_trigger() -> bool {
     };
     debug_assert_eq!(detour.trampoline, trampoline);
 
-    log("LdrLoadDll detour installed");
+    log_args(format_args!(
+        "LdrLoadDll detour installed at {target:#x} (ntdll {:#x})",
+        ntdll.base()
+    ));
 
     // Start the bridge worker from Unix context, before Wine enables syscall
     // user dispatch on its threads.
     crate::ipc::try_connect();
 
     if crate::loader_fix::enabled() {
-        crate::loader_compat::initialize(pe_base, &pe_bytes);
+        crate::loader_compat::initialize(&ntdll);
+        // The guarded pointer is called from x64 game code, which cannot call
+        // native code directly under ARM64EC.
+        #[cfg(target_arch = "x86_64")]
         crate::forwarding::start();
-        crate::suspend_guard::install(pe_base, &pe_bytes);
+        crate::suspend_guard::install(&ntdll);
     }
 
     // Check if trigger DLL was already loaded before the detour
@@ -181,8 +176,6 @@ fn load_helper_now(scope: &mut UnixScope) {
         return;
     }
 
-    // SAFETY: calling the original LdrLoadDll through the trampoline.
-    let orig: LdrLoadDllFn = unsafe { std::mem::transmute(tramp) };
     let mut us = UnicodeString {
         length: ((wine_path.len() - 1) * 2) as u16, // exclude NUL
         max_length: (wine_path.len() * 2) as u16,
@@ -190,16 +183,14 @@ fn load_helper_now(scope: &mut UnixScope) {
     };
     let mut base: *mut core::ffi::c_void = std::ptr::null_mut();
 
-    // SAFETY: orig is the relocated LdrLoadDll trampoline and all pointers live
-    // through the call.
-    let status = scope.call_pe(|| unsafe {
-        orig(
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut us,
-            &mut base,
+    // SAFETY: tramp is the relocated LdrLoadDll trampoline and all pointers
+    // live through the call.
+    let status = unsafe {
+        scope.call(
+            tramp,
+            [0, 0, &mut us as *mut UnicodeString as usize, &mut base as *mut _ as usize],
         )
-    });
+    } as i32;
     if status == STATUS_SUCCESS {
         log("DLL loaded successfully");
         crate::ipc::send_dll_inject_result(true);
@@ -210,13 +201,13 @@ fn load_helper_now(scope: &mut UnixScope) {
     }
 }
 
-/// The hook function called from Wine PE threads via the detour.
-/// Uses `extern "win64"` (Microsoft x64 ABI) to match LdrLoadDll's
-/// calling convention.
+pe_abi! {
+/// The hook function called from Wine PE threads via the detour, with
+/// LdrLoadDll's calling convention.
 ///
 /// # Safety
 /// Called from Wine's PE code. Must not panic (would unwind through PE stack).
-unsafe extern "win64" fn hook_ldr_load_dll(
+unsafe fn hook_ldr_load_dll(
     search_path: *mut u16,
     dll_characteristics: *mut u32,
     dll_name: *mut UnicodeString,
@@ -227,9 +218,6 @@ unsafe extern "win64" fn hook_ldr_load_dll(
         return -1;
     }
 
-    // SAFETY: TRAMPOLINE is written by Detour::install with a valid
-    // LdrLoadDll-compatible trampoline address before this hook is active.
-    let orig: LdrLoadDllFn = unsafe { std::mem::transmute(tramp) };
     // SAFETY: the detour runs on the Wine PE thread that called LdrLoadDll.
     let mut scope = unsafe { UnixScope::enter() };
     // Wrap hook work in catch_unwind: a panic would unwind through PE frames.
@@ -259,9 +247,18 @@ unsafe extern "win64" fn hook_ldr_load_dll(
     };
     // SAFETY: The hook forwards LdrLoadDll's original arguments, or the
     // stand-in name that lives on this frame through the call, to the original
-    // trampoline with the same ABI.
-    let status = scope
-        .call_pe(|| unsafe { orig(search_path, dll_characteristics, requested, base_address) });
+    // trampoline, which TRAMPOLINE published before the hook was activated.
+    let status = unsafe {
+        scope.call(
+            tramp,
+            [
+                search_path as usize,
+                dll_characteristics as usize,
+                requested as usize,
+                base_address as usize,
+            ],
+        )
+    } as i32;
 
     if status == STATUS_SUCCESS && !dll_name.is_null() {
         let base = if base_address.is_null() {
@@ -280,6 +277,7 @@ unsafe extern "win64" fn hook_ldr_load_dll(
     }
 
     status
+}
 }
 
 /// Fixed-size formatting target that truncates instead of allocating.
