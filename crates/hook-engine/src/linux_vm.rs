@@ -20,9 +20,17 @@ impl Backing {
 }
 
 pub(crate) fn allocate_backing(size: u64) -> Option<Backing> {
+    // glibc only wraps memfd_create from 2.27, above the supported baseline,
+    // so the system call is made directly.
     // SAFETY: the name is a NUL-terminated literal; the returned descriptor
     // is owned below.
-    let raw = unsafe { libc::memfd_create(c"vapor-forge-trampolines".as_ptr(), libc::MFD_CLOEXEC) };
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            c"vapor-forge-trampolines".as_ptr(),
+            libc::MFD_CLOEXEC,
+        )
+    } as libc::c_int;
     if raw < 0 {
         return None;
     }
