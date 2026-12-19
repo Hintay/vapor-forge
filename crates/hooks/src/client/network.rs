@@ -1412,11 +1412,18 @@ fn drain_injections(generation: u64, pthread: usize) -> DrainResult {
         if queued.body.is_empty() {
             continue;
         }
-        let ptr = queued.body.as_mut_ptr();
-        let len = queued.body.len() as u32;
+        let Ok(len) = u32::try_from(queued.body.len()) else {
+            warn!(
+                len = queued.body.len(),
+                "native-inject: packet body exceeds the CNetPacket size range"
+            );
+            continue;
+        };
+        let mut body = std::mem::take(&mut queued.body).into_boxed_slice();
+        let ptr = body.as_mut_ptr();
         // SAFETY: PacketAlloc yields a fresh CNetPacket; body stays alive across
-        // the synchronous RecvPkt dispatch and owned_data is null, so Steam does
-        // not free it.
+        // the RecvPkt dispatch and owned_data is null, so Steam does not free
+        // it.
         let packet = unsafe { packet_alloc() };
         if packet.is_null() {
             warn!("native-inject: packet allocation failed");
@@ -1451,8 +1458,16 @@ fn drain_injections(generation: u64, pthread: usize) -> DrainResult {
             owned_after = %format_optional_word(owned_after),
             "native-inject: dispatched packet"
         );
+        // SAFETY: packet is still live; only the address of its data slot is taken.
+        let data_slot = packet_layout().map(|layout| unsafe { layout.data_slot(packet) });
         // SAFETY: release the packet after synchronous dispatch has finished.
         unsafe { packet_release(packet) };
+        // A receiver may keep the packet past the dispatch, so the body lives
+        // until the packet stops pointing at it.
+        match data_slot {
+            Some(data_slot) => crate::netpacket::hold_packet_buffer(data_slot, body),
+            None => drop(body),
+        }
     }
 }
 

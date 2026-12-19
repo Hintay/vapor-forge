@@ -6,7 +6,7 @@ mod router;
 mod stats_proxy;
 
 pub(crate) use boundary::{
-    drain_local, prepare_recv_packet, queue_playtime_notification, wake_source,
+    drain_local, hold_packet_buffer, prepare_recv_packet, queue_playtime_notification, wake_source,
     PreparedRecvDecision,
 };
 pub(crate) use router::{

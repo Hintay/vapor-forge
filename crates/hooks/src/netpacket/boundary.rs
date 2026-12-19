@@ -204,16 +204,78 @@ impl RecvPostDispatch {
 pub(crate) enum SwapEnd {
     /// Put Steam's original bytes back.
     Restore,
-    /// Leave the replacement in place and keep its buffer alive in
-    /// [`KEPT_REPLACEMENTS`]. Steam frees a packet through its owned-data
-    /// field, not the data view, so the view may keep pointing at it.
+    /// Leave the replacement in place and hand its buffer to
+    /// [`hold_packet_buffer`].
     Keep,
 }
 
-/// Replacement buffers left in place by [`SwapEnd::Keep`]. Steam releases a
-/// held packet well before this many later kept rewrites arrive.
-const KEPT_REPLACEMENT_LIMIT: usize = 64;
-static KEPT_REPLACEMENTS: Mutex<VecDeque<Box<[u8]>>> = Mutex::new(VecDeque::new());
+/// A buffer a packet's data view still points at after the dispatch that
+/// installed it returned. Steam frees a packet through its owned-data field,
+/// not the data view, so it never frees this buffer.
+struct HeldBuffer {
+    data_slot: usize,
+    buffer: Box<[u8]>,
+}
+
+impl HeldBuffer {
+    /// Whether the packet's data view still points at the buffer. A packet
+    /// Steam has released and reused holds another pointer there.
+    fn in_use(&self) -> bool {
+        crate::platform::read_value::<usize>(self.data_slot) == Some(self.buffer.as_ptr() as usize)
+    }
+}
+
+#[derive(Default)]
+struct HeldBuffers {
+    queue: VecDeque<HeldBuffer>,
+    bytes: usize,
+}
+
+/// Oldest held buffers examined each time one is added.
+const HELD_EXAMINED: usize = 8;
+/// Past these, the oldest buffers are dropped whether in use or not.
+const HELD_MAX_BUFFERS: usize = 4096;
+const HELD_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+impl HeldBuffers {
+    fn hold(&mut self, data_slot: usize, buffer: Box<[u8]>) {
+        let examined = self.queue.len().min(HELD_EXAMINED);
+        for _ in 0..examined {
+            let Some(held) = self.queue.pop_front() else {
+                break;
+            };
+            if held.in_use() {
+                self.queue.push_back(held);
+            } else {
+                self.bytes -= held.buffer.len();
+            }
+        }
+        self.bytes += buffer.len();
+        self.queue.push_back(HeldBuffer { data_slot, buffer });
+        while self.queue.len() > 1
+            && (self.queue.len() > HELD_MAX_BUFFERS || self.bytes > HELD_MAX_BYTES)
+        {
+            if let Some(held) = self.queue.pop_front() {
+                self.bytes -= held.buffer.len();
+            }
+        }
+    }
+}
+
+static HELD_BUFFERS: Mutex<HeldBuffers> = Mutex::new(HeldBuffers {
+    queue: VecDeque::new(),
+    bytes: 0,
+});
+
+/// Keep `buffer` alive for as long as the packet whose data slot is
+/// `data_slot` points at it. Steam may hold a packet past the dispatch that
+/// delivered it; the buffer is dropped once the slot holds another pointer.
+pub(crate) fn hold_packet_buffer(data_slot: *mut *mut u8, buffer: Box<[u8]>) {
+    HELD_BUFFERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .hold(data_slot as usize, buffer);
+}
 
 pub(crate) struct PacketSwapGuard {
     p_data: *mut *mut u8,
@@ -272,13 +334,7 @@ impl Drop for PacketSwapGuard {
             }
             SwapEnd::Keep => {
                 if let Some(response) = self.response.take() {
-                    let mut kept = KEPT_REPLACEMENTS
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if kept.len() == KEPT_REPLACEMENT_LIMIT {
-                        kept.pop_front();
-                    }
-                    kept.push_back(response);
+                    hold_packet_buffer(self.p_data, response);
                 }
             }
         }
@@ -341,12 +397,54 @@ mod tests {
         let data = unsafe { *layout.data_slot(packet) };
         // SAFETY: packet points to the same live test storage.
         assert_eq!(unsafe { *layout.size_slot(packet) }, 2);
-        // SAFETY: the kept replacement stays alive in KEPT_REPLACEMENTS.
+        // SAFETY: the kept replacement stays alive in HELD_BUFFERS.
         assert_eq!(unsafe { std::slice::from_raw_parts(data, 2) }, [9, 8]);
-        assert!(KEPT_REPLACEMENTS
+        assert!(HELD_BUFFERS
             .lock()
             .unwrap()
+            .queue
             .iter()
-            .any(|kept| kept.as_ptr() == data.cast_const()));
+            .any(|held| held.buffer.as_ptr() == data.cast_const()));
+    }
+
+    #[test]
+    fn held_buffers_last_until_their_packet_points_elsewhere() {
+        let mut held = HeldBuffers::default();
+        let mut slots = vec![0usize; HELD_EXAMINED + 2];
+        let slot = |slots: &mut Vec<usize>, index: usize| &raw mut slots[index] as usize;
+        let hold = |held: &mut HeldBuffers, slots: &mut Vec<usize>, index: usize| {
+            let buffer = vec![index as u8; 4].into_boxed_slice();
+            slots[index] = buffer.as_ptr() as usize;
+            held.hold(slot(slots, index), buffer);
+        };
+
+        for index in 0..=HELD_EXAMINED {
+            hold(&mut held, &mut slots, index);
+        }
+        // Every packet still points at its buffer, so all are kept.
+        assert_eq!(held.queue.len(), HELD_EXAMINED + 1);
+
+        // Steam reuses the first two packets.
+        slots[0] = 0;
+        slots[1] = 1;
+        hold(&mut held, &mut slots, HELD_EXAMINED + 1);
+
+        assert_eq!(held.queue.len(), HELD_EXAMINED);
+        assert_eq!(held.bytes, HELD_EXAMINED * 4);
+        assert!(held.queue.iter().all(|entry| entry.in_use()));
+    }
+
+    #[test]
+    fn held_buffers_stay_within_the_byte_limit() {
+        let mut held = HeldBuffers::default();
+        let mut slots = [0usize; 3];
+        for slot in &mut slots {
+            let buffer = vec![0u8; HELD_MAX_BYTES / 2 + 1].into_boxed_slice();
+            *slot = buffer.as_ptr() as usize;
+            held.hold(&raw mut *slot as usize, buffer);
+        }
+
+        assert_eq!(held.queue.len(), 1);
+        assert!(held.bytes <= HELD_MAX_BYTES);
     }
 }
