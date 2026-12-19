@@ -1,6 +1,11 @@
 // @ts-check
 (function() {
   try {
+    // Only the client's own pages get the bridge: a page from the web shown
+    // in a client window is left without it.
+    if (String(window.location && window.location.href || '')
+      .indexOf('https://steamloopback.host/') !== 0) return;
+
     const existing = window.VaporForgeUIBridge;
     if (existing) {
       window.VaporForgeToastBridge = existing;
