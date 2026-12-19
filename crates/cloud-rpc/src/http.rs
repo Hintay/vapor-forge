@@ -150,6 +150,14 @@ pub(super) fn parse_absolute_target(url: &str) -> Option<(bool, String, String)>
     Some((https, authority, path))
 }
 
+/// Whether `name` is an HTTP field name: one or more token characters.
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
 pub(super) fn resolve_transfer_target(
     client: &CumulusClient,
     target: CumulusTransferTarget,
@@ -163,10 +171,7 @@ pub(super) fn resolve_transfer_target(
         .request_headers
         .into_iter()
         .map(|header| {
-            if header.name.is_empty()
-                || header.name.contains(['\r', '\n'])
-                || header.value.contains(['\r', '\n'])
-            {
+            if !is_header_name(&header.name) || header.value.chars().any(char::is_control) {
                 return Err(AdapterError::Protocol(
                     "Cumulus returned an invalid transfer header".into(),
                 ));
@@ -195,6 +200,11 @@ pub(super) fn resolve_transfer_target(
             let https = target.use_https.ok_or_else(|| {
                 AdapterError::Protocol("external transfer target omitted use_https".into())
             })?;
+            if client.endpoint.https && !https {
+                return Err(AdapterError::Protocol(
+                    "external transfer target downgrades to plain HTTP".into(),
+                ));
+            }
             (authority, target.url_path, https)
         }
         None => {
@@ -449,6 +459,33 @@ pub(super) fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, AdapterError> {
             Ok((high << 4) | low)
         })
         .collect()
+}
+
+/// A SHA-1 digest from 40 hex digits, the only length Steam expects.
+pub(super) fn sha1_to_bytes(hex: &str) -> Result<Vec<u8>, AdapterError> {
+    if hex.len() != 40 {
+        return Err(AdapterError::Protocol("file digest is not a SHA-1".into()));
+    }
+    hex_to_bytes(hex)
+}
+
+/// Reject a server-supplied file name that could lead Steam outside the
+/// roots of the app: absolute paths, drive prefixes and parent components.
+/// Root tokens such as `%WinMyDocuments%` are part of ordinary names.
+pub(super) fn validate_cloud_file_name(name: &str) -> Result<(), AdapterError> {
+    let bytes = name.as_bytes();
+    let absolute = matches!(bytes.first(), Some(b'/' | b'\\'))
+        || (bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic());
+    if name.is_empty()
+        || absolute
+        || name.chars().any(char::is_control)
+        || name.split(['/', '\\']).any(|part| part == "..")
+    {
+        return Err(AdapterError::Protocol(
+            "Cumulus returned an invalid cloud file name".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn hex_nibble(byte: u8) -> Result<u8, AdapterError> {

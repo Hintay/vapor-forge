@@ -17,6 +17,9 @@ use vapor_forge_sync_journal::{
     default_sync_journal_path, new_conflict_event_id, ConflictResolutionEvent, Queued, SyncJournal,
 };
 
+/// File entries remembered across all apps before an app's are dropped.
+const MAX_CACHED_FILES: usize = 200_000;
+
 pub(super) struct AdapterState {
     pub(super) scope: Option<CloudStateScope>,
     pub(super) current_change_numbers: HashMap<u32, u64>,
@@ -252,6 +255,14 @@ pub(super) fn handle_changelist(
     state.current_change_numbers.insert(app_id, current);
     state.client_change_numbers.insert(app_id, synced);
 
+    for path in response
+        .changed
+        .iter()
+        .map(|file| &file.path)
+        .chain(&response.deleted)
+    {
+        validate_cloud_file_name(path)?;
+    }
     if response.basis == "full" {
         state
             .files
@@ -264,6 +275,12 @@ pub(super) fn handle_changelist(
     }
     for path in &response.deleted {
         state.files.remove(&(app_id, path.clone()));
+    }
+    if state.files.len() > MAX_CACHED_FILES {
+        // A download that misses the cache reads the manifest again.
+        state
+            .files
+            .retain(|(cached_app, _), _| *cached_app != app_id);
     }
 
     let mut prefixes = Vec::new();
@@ -614,6 +631,10 @@ pub(super) fn handle_file_download(
     if !state.files.contains_key(&key) {
         let manifest: CumulusManifest =
             client.get_json(&format!("/api/v1/apps/{app_id}/manifest"))?;
+        // The manifest is the whole list, so it replaces what was cached.
+        state
+            .files
+            .retain(|(cached_app, _), _| *cached_app != app_id);
         for file in manifest.files {
             state.files.insert((app_id, file.path.clone()), file);
         }
@@ -635,7 +656,7 @@ pub(super) fn handle_file_download(
         app_id: Some(app_id),
         file_size: Some(size),
         raw_file_size: Some(size),
-        sha_file: Some(hex_to_bytes(&file.sha1)?),
+        sha_file: Some(sha1_to_bytes(&file.sha1)?),
         timestamp: Some(nonnegative_u64(file.mtime, "mtime")?),
         is_explicit_delete: Some(false),
         url_host: Some(target.authority),
@@ -973,7 +994,7 @@ pub(super) fn steam_file_info(
     };
     Ok(CloudAppFileInfo {
         file_name: Some(leaf.to_string()),
-        sha_file: file.map(|file| hex_to_bytes(&file.sha1)).transpose()?,
+        sha_file: file.map(|file| sha1_to_bytes(&file.sha1)).transpose()?,
         timestamp: file
             .map(|file| nonnegative_u64(file.mtime, "mtime"))
             .transpose()?,
