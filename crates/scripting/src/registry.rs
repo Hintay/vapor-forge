@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,10 +14,34 @@ use crate::bindings::{
 use crate::report::{ScriptCallReport, ScriptExecutionOptions};
 
 const PROVIDER_INSTRUCTION_BUDGET: u32 = 1_000_000;
-const PROVIDER_HOOK_INTERVAL: u32 = 10_000;
+const FILE_INSTRUCTION_BUDGET: u32 = 50_000_000;
+const HOOK_INTERVAL: u32 = 10_000;
 const PROVIDER_BUDGET_EXHAUSTED: &str = "manifest provider instruction budget exhausted";
+const FILE_BUDGET_EXHAUSTED: &str = "script instruction budget exhausted";
+const MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_PROVIDER_NETWORK_TIMEOUT_MS: u64 = 10_000;
-const BLOCKING_BASE_GLOBALS: [&str; 4] = ["dofile", "loadfile", "print", "coroutine"];
+/// `load` accepts binary chunks, which Lua runs without verifying them.
+const BLOCKED_BASE_GLOBALS: [&str; 5] = ["dofile", "loadfile", "load", "print", "coroutine"];
+/// `string.dump` produces the binary chunks `load` would accept.
+const BLOCKED_STRING_FUNCTIONS: [&str; 1] = ["dump"];
+/// Protected calls that raise again once the instruction budget is spent, so
+/// a script cannot catch the budget error and keep running.
+const PROTECTED_CALLS: &str = r#"
+local exhausted = ...
+local pcall, xpcall, error = pcall, xpcall, error
+local function finish(...)
+    if exhausted() then
+        error("instruction budget exhausted", 0)
+    end
+    return ...
+end
+_G.pcall = function(f, ...)
+    return finish(pcall(f, ...))
+end
+_G.xpcall = function(f, handler, ...)
+    return finish(xpcall(f, handler, ...))
+end
+"#;
 
 pub(crate) struct ScriptRegistry {
     lua: Lua,
@@ -25,6 +49,8 @@ pub(crate) struct ScriptRegistry {
     ctx: ScriptRunContext,
     provider_network_budget: ProviderNetworkBudget,
     provider_network_timeout: Duration,
+    /// Set by the instruction hook when the running budget is spent.
+    budget_exhausted: Arc<AtomicBool>,
 }
 
 pub(crate) struct ManifestCallbackResults {
@@ -36,10 +62,20 @@ impl ScriptRegistry {
     pub(crate) fn new(options: &ScriptExecutionOptions) -> LuaResult<Self> {
         let libraries = LuaStdLib::TABLE | LuaStdLib::STRING | LuaStdLib::MATH;
         let lua = Lua::new_with(libraries, LuaOptions::default())?;
+        lua.set_memory_limit(MEMORY_LIMIT_BYTES)?;
         let globals = lua.globals();
-        for name in BLOCKING_BASE_GLOBALS {
+        for name in BLOCKED_BASE_GLOBALS {
             globals.raw_set(name, LuaNil)?;
         }
+        let string = globals.raw_get::<LuaTable>("string")?;
+        for name in BLOCKED_STRING_FUNCTIONS {
+            string.raw_set(name, LuaNil)?;
+        }
+        let budget_exhausted = Arc::new(AtomicBool::new(false));
+        let exhausted = Arc::clone(&budget_exhausted);
+        lua.load(PROTECTED_CALLS)
+            .set_name("=protected-calls")
+            .call::<()>(lua.create_function(move |_, ()| Ok(exhausted.load(Ordering::Relaxed)))?)?;
         let state: Shared<RuntimeState> = Arc::new(Mutex::new(RuntimeState::default()));
         let ctx = ScriptRunContext::new(options.record_calls);
         let provider_network_budget = ProviderNetworkBudget::default();
@@ -54,12 +90,18 @@ impl ScriptRegistry {
                     .network_timeout_ms
                     .unwrap_or(DEFAULT_PROVIDER_NETWORK_TIMEOUT_MS),
             ),
+            budget_exhausted,
         })
     }
 
     pub(crate) fn parse_file(&mut self, path: &Path, source: &str) -> Vec<String> {
         begin_parse_file(&self.state, path);
-        let errors = execute_source(&self.lua, path, source, &self.ctx);
+        let errors = match self.begin_budget(FILE_INSTRUCTION_BUDGET, FILE_BUDGET_EXHAUSTED) {
+            Ok(_guard) => {
+                execute_source(&self.lua, path, source, &self.ctx, &self.budget_exhausted)
+            }
+            Err(error) => vec![error.to_string()],
+        };
         end_parse_file(&self.state);
         errors
     }
@@ -120,9 +162,21 @@ impl ScriptRegistry {
         let _network_guard = self
             .provider_network_budget
             .begin(self.provider_network_timeout)?;
-        let remaining = AtomicU32::new(PROVIDER_INSTRUCTION_BUDGET / PROVIDER_HOOK_INTERVAL);
+        let _guard = self.begin_budget(PROVIDER_INSTRUCTION_BUDGET, PROVIDER_BUDGET_EXHAUSTED)?;
+        invoke(&self.lua)
+    }
+
+    /// Limit the Lua code run while the guard lives to `instructions`.
+    fn begin_budget(
+        &self,
+        instructions: u32,
+        message: &'static str,
+    ) -> LuaResult<InstructionBudgetGuard<'_>> {
+        self.budget_exhausted.store(false, Ordering::Relaxed);
+        let remaining = AtomicU32::new(instructions / HOOK_INTERVAL);
+        let exhausted = Arc::clone(&self.budget_exhausted);
         self.lua.set_hook(
-            LuaHookTriggers::new().every_nth_instruction(PROVIDER_HOOK_INTERVAL),
+            LuaHookTriggers::new().every_nth_instruction(HOOK_INTERVAL),
             move |_, _| {
                 let previous =
                     remaining.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
@@ -130,20 +184,22 @@ impl ScriptRegistry {
                     });
                 match previous {
                     Ok(value) if value > 1 => Ok(LuaVmState::Continue),
-                    _ => Err(LuaError::RuntimeError(PROVIDER_BUDGET_EXHAUSTED.into())),
+                    _ => {
+                        exhausted.store(true, Ordering::Relaxed);
+                        Err(LuaError::RuntimeError(message.into()))
+                    }
                 }
             },
         )?;
-        let _guard = ProviderHookGuard { lua: &self.lua };
-        invoke(&self.lua)
+        Ok(InstructionBudgetGuard { lua: &self.lua })
     }
 }
 
-struct ProviderHookGuard<'lua> {
+struct InstructionBudgetGuard<'lua> {
     lua: &'lua Lua,
 }
 
-impl Drop for ProviderHookGuard<'_> {
+impl Drop for InstructionBudgetGuard<'_> {
     fn drop(&mut self) {
         self.lua.remove_hook();
     }

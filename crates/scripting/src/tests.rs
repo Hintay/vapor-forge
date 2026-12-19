@@ -14,6 +14,8 @@ fn parses_hex_key() {
     );
     assert_eq!(parse_hex_key("zz"), None);
     assert_eq!(parse_hex_key("abc"), None);
+    assert_eq!(parse_hex_key("a\u{e9}1"), None);
+    assert_eq!(parse_hex_key("+1"), None);
 }
 
 #[test]
@@ -377,6 +379,7 @@ fn script_registry_excludes_blocking_and_escape_libraries() {
             "assert(io == nil and os == nil and package == nil)\n",
             "assert(debug == nil and ffi == nil and jit == nil)\n",
             "assert(require == nil and dofile == nil and loadfile == nil)\n",
+            "assert(load == nil and string.dump == nil)\n",
             "assert(print == nil and coroutine == nil)\n",
             "assert(math.floor(1.9) == 1)\n",
             "assert(string.lower(\"A\") == \"a\")\n",
@@ -553,6 +556,74 @@ fn report_can_restrict_lua_network_hosts() {
         .as_ref()
         .unwrap_err()
         .contains("not allowed"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn top_level_infinite_loop_stops_and_later_files_still_run() {
+    let dir = std::env::temp_dir().join(format!("lua-file-budget-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(
+        dir.join("a_loop.lua"),
+        concat!(
+            "addappid(10)\n",
+            "while true do pcall(function() while true do end end) end\n",
+            "addappid(11)\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("b_after.lua"), "addappid(12)\n").unwrap();
+
+    let report = execute_scripts_report(&[dir.to_string_lossy().into_owned()]);
+    assert_eq!(
+        report.state.apps,
+        [AppId(10), AppId(12)].into_iter().collect()
+    );
+    let looped = report
+        .files
+        .iter()
+        .find(|file| file.path.ends_with("a_loop.lua"))
+        .unwrap();
+    assert!(looped.result.is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_callback_cannot_catch_the_instruction_budget() {
+    let dir = std::env::temp_dir().join(format!("lua-budget-pcall-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(
+        dir.join("provider.lua"),
+        concat!(
+            "function fetch_manifest_code(gid)\n",
+            "  while true do pcall(function() while true do end end) end\n",
+            "end\n",
+        ),
+    )
+    .unwrap();
+
+    let runtime = execute_scripts_runtime(&[dir.to_string_lossy().into_owned()]);
+    let registry = runtime.registry.unwrap();
+    assert!(registry.invoke_basic(1).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn script_memory_is_limited() {
+    let dir = std::env::temp_dir().join(format!("lua-memory-limit-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(
+        dir.join("big.lua"),
+        "big = string.rep(\"x\", 1 << 30)\naddappid(20)\n",
+    )
+    .unwrap();
+
+    let report = execute_scripts_report(&[dir.to_string_lossy().into_owned()]);
+    assert!(report.files[0].result.is_err());
+    assert_eq!(report.state.apps, [AppId(20)].into_iter().collect());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

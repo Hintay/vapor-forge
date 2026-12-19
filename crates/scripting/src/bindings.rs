@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -12,6 +13,8 @@ use crate::{ManifestOverride, ScriptState};
 const DEFAULT_HTTP_TIMEOUT_MS: u64 = 10_000;
 const MAX_HTTP_BODY_BYTES: u64 = 256 * 1024;
 const MAX_PROVIDER_HTTP_REQUESTS: u32 = 1;
+/// A statement is compiled again for each line it spans.
+const MAX_STATEMENT_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Default)]
 pub(crate) struct ProviderNetworkBudget {
@@ -155,6 +158,7 @@ pub(crate) fn execute_source(
     path: &Path,
     source: &str,
     ctx: &ScriptRunContext,
+    budget_exhausted: &AtomicBool,
 ) -> Vec<String> {
     ctx.set_path(&path.display().to_string());
     let mut errors = Vec::new();
@@ -180,11 +184,23 @@ pub(crate) fn execute_source(
                     errors.push(format!("line {chunk_start}: {error}"));
                 }
                 chunk.clear();
+                if budget_exhausted.load(Ordering::Relaxed) {
+                    return errors;
+                }
             }
             Err(LuaError::SyntaxError {
                 incomplete_input: true,
                 ..
-            }) => {}
+            }) if chunk.len() <= MAX_STATEMENT_BYTES => {}
+            Err(LuaError::SyntaxError {
+                incomplete_input: true,
+                ..
+            }) => {
+                errors.push(format!(
+                    "line {chunk_start}: statement exceeds {MAX_STATEMENT_BYTES} bytes"
+                ));
+                return errors;
+            }
             Err(error) => {
                 errors.push(format!("line {chunk_start}: {error}"));
                 chunk.clear();
@@ -687,7 +703,7 @@ fn install_http_api(
             );
             ensure_network_allowed(&get_options, &url, "http_get")?;
             let timeout_ms = get_budget.request_timeout_ms(get_options.network_timeout_ms)?;
-            let mut request = http_agent(Some(timeout_ms)).get(&url);
+            let mut request = http_agent(&get_options, timeout_ms).get(&url);
             for (name, value) in collect_headers(headers)? {
                 request = request.header(name, value);
             }
@@ -727,7 +743,7 @@ fn install_http_api(
                 );
                 ensure_network_allowed(&post_options, &url, "http_post")?;
                 let timeout_ms = post_budget.request_timeout_ms(post_options.network_timeout_ms)?;
-                let mut request = http_agent(Some(timeout_ms)).post(&url);
+                let mut request = http_agent(&post_options, timeout_ms).post(&url);
                 for (name, value) in collect_headers(headers)? {
                     request = request.header(name, value);
                 }
@@ -794,14 +810,16 @@ fn ensure_network_allowed(
     )))
 }
 
-fn http_agent(timeout_ms: Option<u64>) -> ureq::Agent {
-    ureq::Agent::config_builder()
+fn http_agent(options: &ScriptExecutionOptions, timeout_ms: u64) -> ureq::Agent {
+    let mut config = ureq::Agent::config_builder()
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_millis(
-            timeout_ms.unwrap_or(DEFAULT_HTTP_TIMEOUT_MS),
-        )))
-        .build()
-        .new_agent()
+        .timeout_global(Some(Duration::from_millis(timeout_ms)));
+    if !options.allowed_hosts.is_empty() {
+        // The allow-list judges the request URL, so a redirect must not
+        // reach another host.
+        config = config.max_redirects(0);
+    }
+    config.build().new_agent()
 }
 
 fn display_url(url: &str, redact: bool) -> String {
@@ -841,11 +859,13 @@ fn url_host(url: &str) -> Option<&str> {
 }
 
 pub(crate) fn parse_hex_key(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
+    let digit = |byte: u8| char::from(byte).to_digit(16).map(|value| value as u8);
+    let bytes = hex.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+    bytes
+        .chunks_exact(2)
+        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
         .collect()
 }
