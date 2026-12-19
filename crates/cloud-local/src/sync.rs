@@ -10,7 +10,7 @@ use vapor_forge_cloud_core::{
     UploadIdentity,
 };
 
-use crate::store::atomic_replace;
+use crate::store::{atomic_replace, plain_subdirectory};
 
 const STATS_DIR: &str = "stats";
 const PLAYTIME_DIR: &str = "playtime";
@@ -148,7 +148,7 @@ impl LocalBackend {
         };
         let mut all_records = Vec::new();
         for (app_id, app_root) in app_roots {
-            let directory = app_root.join(STATS_DIR);
+            let directory = plain_subdirectory(&app_root, STATS_DIR)?;
             if !directory.exists() {
                 continue;
             }
@@ -236,7 +236,8 @@ impl LocalBackend {
     fn reduce_playtime(&self, steam_id64: &str) -> Result<Vec<PlaytimeEntry>, BackendError> {
         let mut observations = Vec::new();
         for (app_id, app_root) in self.account_app_roots(steam_id64)? {
-            let records = self.read_playtime_records_with_paths(&app_root.join(PLAYTIME_DIR))?;
+            let records = self
+                .read_playtime_records_with_paths(&plain_subdirectory(&app_root, PLAYTIME_DIR)?)?;
             for (path, record) in records {
                 validate_playtime_record(&record, steam_id64, app_id, Some(&path))?;
                 let tie = serde_json::to_vec(&record).map_err(json_error)?;
@@ -334,9 +335,7 @@ impl CloudBackend for LocalBackend {
                 entry: entry.clone(),
             };
             // Each device owns one cumulative playtime record per App.
-            let path = self
-                .app_root(steam_id64, entry.app_id)?
-                .join(PLAYTIME_DIR)
+            let path = plain_subdirectory(&self.app_root(steam_id64, entry.app_id)?, PLAYTIME_DIR)?
                 .join(format!("{client_id}.json"));
             let record = if path.exists() {
                 let bytes =
@@ -369,10 +368,11 @@ impl CloudBackend for LocalBackend {
         {
             return Err(permanent("invalid local Steam app snapshot"));
         }
-        let path = self
-            .app_root(&identity.steam_id64, snapshot.app_id)?
-            .join(STATS_DIR)
-            .join(format!("{}.json", identity.client_id));
+        let path = plain_subdirectory(
+            &self.app_root(&identity.steam_id64, snapshot.app_id)?,
+            STATS_DIR,
+        )?
+        .join(format!("{}.json", identity.client_id));
         let incoming = SteamAppStateRecord {
             steam_id64: identity.steam_id64.clone(),
             client_id: identity.client_id,

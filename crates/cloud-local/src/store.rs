@@ -21,6 +21,11 @@ const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_MANIFEST_FILES: usize = 100_000;
 const MAX_MANIFEST_PARENTS: usize = 4096;
 const MAX_MANIFEST_OBJECTS: usize = 4096;
+/// Manifest bytes of one app read into memory together.
+const MAX_APP_MANIFEST_BYTES: u64 = 256 * 1024 * 1024;
+/// Revisions count commits, so a larger one is not a real history and would
+/// leave no room for the next commit.
+const MAX_MANIFEST_REVISION: u64 = u64::MAX / 2;
 pub(crate) const MAX_SAVE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CLOUD_PATH_BYTES: usize = 4096;
 const MAX_SESSION_RECORD_BYTES: u64 = 1024 * 1024;
@@ -939,7 +944,7 @@ impl FolderStore {
         &self,
         app_id: u32,
     ) -> Result<Vec<(String, SessionClaim)>, BackendError> {
-        let directory = self.session_dir(app_id)?.join("claims");
+        let directory = plain_subdirectory(&self.session_dir(app_id)?, "claims")?;
         if !directory.exists() {
             return Ok(Vec::new());
         }
@@ -998,7 +1003,7 @@ impl FolderStore {
         &self,
         app_id: u32,
     ) -> Result<Vec<(PathBuf, SessionOverride)>, BackendError> {
-        let directory = self.session_dir(app_id)?.join("overrides");
+        let directory = plain_subdirectory(&self.session_dir(app_id)?, "overrides")?;
         if !directory.exists() {
             return Ok(Vec::new());
         }
@@ -1109,16 +1114,14 @@ impl FolderStore {
         if self.account.is_none() {
             return Err(permanent("local cloud session requires an account"));
         }
-        Ok(self.app_dir(app_id).join("sessions"))
+        plain_subdirectory(&self.app_dir(app_id), "sessions")
     }
 
     fn session_claim_path(&self, app_id: u32, client_id: u64) -> Result<PathBuf, BackendError> {
         if client_id == 0 {
             return Err(permanent("local cloud session ClientID is unavailable"));
         }
-        Ok(self
-            .session_dir(app_id)?
-            .join("claims")
+        Ok(plain_subdirectory(&self.session_dir(app_id)?, "claims")?
             .join(format!("{client_id}.json")))
     }
 
@@ -1126,9 +1129,7 @@ impl FolderStore {
         if client_id == 0 {
             return Err(permanent("local cloud session ClientID is unavailable"));
         }
-        Ok(self
-            .session_dir(app_id)?
-            .join("overrides")
+        Ok(plain_subdirectory(&self.session_dir(app_id)?, "overrides")?
             .join(format!("{client_id}.json")))
     }
 
@@ -1351,6 +1352,7 @@ fn repository_coordination(root: &Path) -> Result<Arc<RepositoryCoordination>, B
     let root_hash = hex_digest::<Sha256>(root.to_string_lossy().as_bytes());
     let work_root = parent.join(format!(".vapor-local-{}.work", &root_hash[..16]));
     create_durable_dir_all(&work_root)?;
+    ensure_private_directory(&work_root)?;
     ensure_same_filesystem(root, &work_root)?;
     clear_work_root(&work_root)?;
     let coordination = Arc::new(RepositoryCoordination {
@@ -1497,6 +1499,7 @@ fn validate_manifest(
     if manifest.steam_id64 != steam_id64
         || manifest.app_id != app_id
         || manifest.revision == 0
+        || manifest.revision > MAX_MANIFEST_REVISION
         || manifest.files.len() > MAX_MANIFEST_FILES
         || manifest.parents.len() > MAX_MANIFEST_PARENTS
     {
@@ -1835,6 +1838,7 @@ fn collect_manifest_objects(
         return Ok(BTreeMap::new());
     }
     let mut manifests = BTreeMap::new();
+    let mut total_bytes = 0u64;
     for entry in std::fs::read_dir(app_directory).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
         let file_type = entry.file_type().map_err(io_error)?;
@@ -1854,6 +1858,10 @@ fn collect_manifest_objects(
         }
         validate_manifest_directory(&path)?;
         let bytes = read_bounded_file(&path.join("manifest.json"), MAX_MANIFEST_BYTES, "manifest")?;
+        total_bytes += bytes.len() as u64;
+        if total_bytes > MAX_APP_MANIFEST_BYTES {
+            return Err(permanent("local cloud manifests exceed the supported size"));
+        }
         if hex_digest::<Sha256>(&bytes) != name {
             return Err(incomplete("local cloud manifest identity is invalid"));
         }
@@ -2069,6 +2077,41 @@ fn clear_work_root(path: &Path) -> Result<(), BackendError> {
     sync_directory(path)
 }
 
+/// The work directory has a name anyone can predict and its contents are
+/// removed on open, so it must be a directory of this user alone: not a link
+/// to another one, and not one somebody else made and left open.
+fn ensure_private_directory(path: &Path) -> Result<(), BackendError> {
+    let metadata = std::fs::symlink_metadata(path).map_err(io_error)?;
+    #[cfg(unix)]
+    let private = {
+        use std::os::unix::fs::PermissionsExt;
+        // Another user's directory without group and other access cannot
+        // be entered, so one that can be used here is this user's.
+        metadata.permissions().mode() & 0o077 == 0
+    };
+    #[cfg(not(unix))]
+    let private = true;
+    if !metadata.file_type().is_dir() || !private {
+        return Err(permanent(
+            "local cloud private work directory is not a private directory",
+        ));
+    }
+    Ok(())
+}
+
+/// The directory `name` inside `parent`. Anything else of that name is
+/// refused: a link, which a sync peer can create, would lead reads and writes
+/// outside the repository.
+pub(crate) fn plain_subdirectory(parent: &Path, name: &str) -> Result<PathBuf, BackendError> {
+    let path = parent.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(path),
+        Ok(_) => Err(permanent("local cloud directory is not a plain directory")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path),
+        Err(error) => Err(io_error(error)),
+    }
+}
+
 #[cfg(unix)]
 fn ensure_same_filesystem(left: &Path, right: &Path) -> Result<(), BackendError> {
     use std::os::unix::fs::MetadataExt;
@@ -2146,6 +2189,28 @@ fn conflict(message: impl Into<String>) -> BackendError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_directories_are_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = directory.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = directory.path().join("stats");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+
+        assert!(plain_subdirectory(directory.path(), "stats").is_err());
+        assert!(ensure_private_directory(&link).is_err());
+        assert!(plain_subdirectory(directory.path(), "elsewhere").is_ok());
+        assert!(plain_subdirectory(directory.path(), "missing").is_ok());
+        assert!(ensure_private_directory(&elsewhere).is_ok());
+
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(ensure_private_directory(&elsewhere).is_err());
+    }
 
     const TEST_ACCOUNT: u64 = 76_561_198_000_000_001;
 

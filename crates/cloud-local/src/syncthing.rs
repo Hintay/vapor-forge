@@ -173,6 +173,9 @@ impl SyncthingGcConfig {
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_millis(self.timeout_ms.max(1))))
             .http_status_as_error(false)
+            // The API key goes with every request and must not follow a
+            // redirect to another host.
+            .max_redirects(0)
             .build()
             .new_agent()
     }
@@ -184,6 +187,9 @@ impl SyncthingGcConfig {
                 Duration::from_millis(self.timeout_ms.max(1)).max(long_poll),
             ))
             .http_status_as_error(false)
+            // The API key goes with every request and must not follow a
+            // redirect to another host.
+            .max_redirects(0)
             .build()
             .new_agent()
     }
