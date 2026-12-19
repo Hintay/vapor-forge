@@ -379,22 +379,24 @@ jobs:
     needs: [version, build, build-macos, build-windows]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/')
-    # The signing key is an environment secret released only to v* tags.
+    # The signing key is an environment secret released only to v* tags. The
+    # actions of this job are pinned to commits: a moved tag would otherwise
+    # run with that key and with write access to the release.
     environment: release
     permissions:
       contents: write
     steps:
       # The release notes read the history back to the previous tag.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.96.0
 
@@ -421,10 +423,8 @@ jobs:
       - name: Updater manifest
         env:
           ARTIFACT: ${{ needs.version.outputs.artifact }}
-          SIGNING_KEY: ${{ secrets.VF_RELEASE_SIGNING_KEY }}
         run: |
           set -eu
-          test -n "$SIGNING_KEY"
           unzip -q "artifacts/${ARTIFACT}-macos/${ARTIFACT}-macos.zip" -d unpack-macos
           unzip -q "artifacts/${ARTIFACT}-windows/${ARTIFACT}-windows-x64.zip" -d unpack-windows
           linux="artifacts/${ARTIFACT}-linux"
@@ -440,6 +440,15 @@ jobs:
             "macos:Contents/Resources/libvapor_forge.dylib:${app}/Contents/Resources/libvapor_forge.dylib" \
             "windows-x86_64:version.dll:unpack-windows/${ARTIFACT}-windows-x64/version.dll"
           cargo build --locked -p vapor-forge-features --features tools --bin vapor-forge-release-sign
+
+      # Only this step holds the key, and it runs nothing but the signing
+      # tool built above: no build script or other program starts with it.
+      - name: Sign the updater manifest
+        env:
+          SIGNING_KEY: ${{ secrets.VF_RELEASE_SIGNING_KEY }}
+        run: |
+          set -eu
+          test -n "$SIGNING_KEY"
           sign=target/debug/vapor-forge-release-sign
           key="${RUNNER_TEMP}/release-signing.pem"
           trap 'rm -f "$key"' EXIT
@@ -465,7 +474,7 @@ jobs:
           esac
 
       - name: Release notes
-        uses: orhun/git-cliff-action@v4
+        uses: orhun/git-cliff-action@a9a95522b26fe6403f7bb24031f21fb573d0f5ff # v4
         with:
           version: v2.14.2
           config: cliff.toml
@@ -474,7 +483,7 @@ jobs:
           OUTPUT: RELEASE_NOTES.md
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: Vapor Forge ${{ github.ref_name }}
           files: |
