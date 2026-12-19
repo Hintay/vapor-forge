@@ -49,6 +49,9 @@ const UTL_BUFFER_PUT: usize = 0x14;
 /// How long one handshake may wait for all of its remote loads. The wait
 /// holds Steam's IPC dispatch, so it is shared by every library.
 const REMOTE_LOAD_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+const LOAD_TIMED_OUT: &str = "the remote load did not finish in time";
+/// How long an app is left alone after one of its loads timed out.
+const STALL_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
 const MAX_ENVIRONMENT_BYTES: usize = 1 << 20;
 /// Module snapshots taken before giving up on a changing module list.
 const SNAPSHOT_ATTEMPTS: u32 = 10;
@@ -74,6 +77,8 @@ const PROCESS_WOW64_INFORMATION: u32 = 26;
 static LAUNCH_OPTIONS: Mutex<Option<HashMap<u32, String>>> = Mutex::new(None);
 /// `(pid, creation time)` of every process already handled.
 static HANDLED: Mutex<Option<HashSet<(u32, u64)>>> = Mutex::new(None);
+/// Apps left alone until the given time, after a load that timed out.
+static STALLED_APPS: Mutex<Option<HashMap<u32, std::time::Instant>>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Architecture {
@@ -182,16 +187,13 @@ fn on_handshake(pid: u32) {
     let Some(created) = process.creation_time() else {
         return;
     };
-    {
-        let Ok(mut handled) = HANDLED.lock() else {
-            return;
-        };
-        if !handled
-            .get_or_insert_with(HashSet::new)
-            .insert((pid, created))
-        {
-            return;
-        }
+    let handled = HANDLED.lock().ok().is_some_and(|handled| {
+        handled
+            .as_ref()
+            .is_some_and(|set| set.contains(&(pid, created)))
+    });
+    if handled {
+        return;
     }
     let Some(image) = process.image_path() else {
         return;
@@ -230,7 +232,37 @@ fn on_handshake(pid: u32) {
         );
         return;
     }
-    let deadline = std::time::Instant::now() + REMOTE_LOAD_BUDGET;
+    // The handshake names its own process, so only one that proved to be a
+    // game with libraries to load is recorded: a claim made for a process
+    // that is not one yet does not use up its turn.
+    {
+        let Ok(mut handled) = HANDLED.lock() else {
+            return;
+        };
+        if !handled
+            .get_or_insert_with(HashSet::new)
+            .insert((pid, created))
+        {
+            return;
+        }
+    }
+    let now = std::time::Instant::now();
+    {
+        let Ok(mut stalled) = STALLED_APPS.lock() else {
+            return;
+        };
+        let stalled = stalled.get_or_insert_with(HashMap::new);
+        stalled.retain(|_, until| *until > now);
+        if stalled.contains_key(&app.0) {
+            debug!(
+                pid,
+                app = app.0,
+                "game-inject: skipped, a load for this app did not finish in time"
+            );
+            return;
+        }
+    }
+    let deadline = now + REMOTE_LOAD_BUDGET;
     for path in selected {
         match inject_library(pid, architecture, &path, deadline) {
             Ok(()) => info!(
@@ -240,14 +272,26 @@ fn on_handshake(pid: u32) {
                 path = %path.display(),
                 "game-inject: library loaded"
             ),
-            Err(error) => warn!(
-                pid,
-                app = app.0,
-                ?architecture,
-                path = %path.display(),
-                error,
-                "game-inject: library not loaded"
-            ),
+            Err(error) => {
+                if error == LOAD_TIMED_OUT {
+                    // The wait holds Steam's IPC dispatch, so an app whose
+                    // processes do not finish their loads is left alone for a
+                    // while.
+                    if let Ok(mut stalled) = STALLED_APPS.lock() {
+                        stalled
+                            .get_or_insert_with(HashMap::new)
+                            .insert(app.0, std::time::Instant::now() + STALL_COOLDOWN);
+                    }
+                }
+                warn!(
+                    pid,
+                    app = app.0,
+                    ?architecture,
+                    path = %path.display(),
+                    error,
+                    "game-inject: library not loaded"
+                )
+            }
         }
     }
 }
@@ -690,7 +734,7 @@ fn inject_library(
     // SAFETY: the thread handle is owned and live.
     if unsafe { WaitForSingleObject(thread.0, wait) } != 0 {
         // The thread may still read the path, so it stays allocated.
-        return Err("the remote load did not finish in time");
+        return Err(LOAD_TIMED_OUT);
     }
     free();
     let mut module = 0u32;

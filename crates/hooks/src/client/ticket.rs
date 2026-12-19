@@ -155,7 +155,8 @@ unsafe { original(
     //   Controlled + delegate → always disk (cross-account)
     //   Controlled + forge   → never disk (re-acquirable)
     //   Uncontrolled (real)  → follows [ticket] cache setting
-    if result > 0 && !p_ticket.is_null() {
+    // A length past the caller's buffer is not a ticket Steam wrote there.
+    if result > 0 && result <= ticket_buf_size && !p_ticket.is_null() {
         let size = result as usize;
         // SAFETY: p_ticket points to a buffer with at least `result` bytes written by Steam.
         let ticket_data = unsafe { std::slice::from_raw_parts(p_ticket, size) }.to_vec();

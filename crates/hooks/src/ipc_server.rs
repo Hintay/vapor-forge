@@ -253,19 +253,26 @@ fn handle_connection(
     _permit: ConnectionPermit,
 ) {
     let timeout = Duration::from_secs(5);
-    let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    // First message must be HELLO.
-    let hello = match proto::read_message(&mut stream) {
-        Ok(m) => m,
-        Err(e) => {
-            debug!(error = %e, "ipc-server: read hello failed");
-            return;
+    // First message must be HELLO, all of it within the timeout: a client
+    // that has not authenticated cannot hold its connection by sending
+    // slowly.
+    let hello = {
+        let mut reader = DeadlineReader {
+            stream: &stream,
+            deadline: Instant::now() + timeout,
+        };
+        match proto::read_message(&mut reader) {
+            Ok(m) => m,
+            Err(e) => {
+                debug!(error = %e, "ipc-server: read hello failed");
+                return;
+            }
         }
     };
 
-    let (app_id, pid) = match hello {
+    let (app_id, pid, token) = match hello {
         Message::Hello { token, app_id, pid } => {
             // Validate the session token. Don't remove it: multiple Wine
             // child processes (launcher, game, overlay) share the same
@@ -278,7 +285,7 @@ fn handle_connection(
             match guard.get(&token) {
                 Some(e) if e.app_id == app_id => {
                     info!(app_id, pid, "ipc-server: client authenticated");
-                    (app_id, pid)
+                    (app_id, pid, token)
                 }
                 Some(e) => {
                     warn!(
@@ -316,8 +323,22 @@ fn handle_connection(
                 debug!(app_id, pid, "ipc-server: client disconnected");
                 break;
             }
-            Err(proto::DecodeError::Io(ref e)) if e.kind() == io::ErrorKind::WouldBlock => {
-                continue;
+            Err(proto::DecodeError::Io(ref e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                // A helper is quiet for as long as its game runs; the
+                // connection ends with the launch its token belongs to.
+                let registered = tokens
+                    .lock()
+                    .is_ok_and(|tokens| tokens.contains_key(&token));
+                if registered {
+                    continue;
+                }
+                debug!(app_id, pid, "ipc-server: launch ended, closing connection");
+                break;
             }
             Err(e) => {
                 debug!(app_id, pid, error = %e, "ipc-server: read error");
@@ -331,7 +352,7 @@ fn handle_connection(
                 on_denuvo_detected(app_id);
             }
             Message::DllLoaded { app_id: aid, name } if aid == app_id => {
-                debug!(app_id, dll = %name, pid, "ipc-server: DLL loaded");
+                debug!(app_id, dll = ?name, pid, "ipc-server: DLL loaded");
             }
             Message::DllInjectResult {
                 app_id: aid,
@@ -349,7 +370,7 @@ fn handle_connection(
             } if aid == app_id => {
                 debug!(
                     app_id,
-                    section = %section_name,
+                    section = ?section_name,
                     pid,
                     "ipc-server: PE section reported"
                 );
@@ -370,6 +391,25 @@ fn handle_connection(
                 debug!(?msg, "ipc-server: unexpected message from client");
             }
         }
+    }
+}
+
+/// Reads from a stream until a deadline that covers every read together.
+#[cfg(unix)]
+struct DeadlineReader<'a> {
+    stream: &'a UnixStream,
+    deadline: Instant,
+}
+
+#[cfg(unix)]
+impl io::Read for DeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(remaining))?;
+        (&mut self.stream).read(buf)
     }
 }
 

@@ -309,16 +309,25 @@ fn service_stats_entries(
 fn skipped_key(kind: &str, key: &str) {
     use std::collections::HashSet;
     use std::sync::Mutex;
+    // The keys come from the backend, so what is remembered and reported
+    // is bounded.
+    const MAX_REPORTED_KEYS: usize = 1024;
+    const MAX_REPORTED_KEY_BYTES: usize = 128;
     static SEEN: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let mut end = key.len().min(MAX_REPORTED_KEY_BYTES);
+    while !key.is_char_boundary(end) {
+        end -= 1;
+    }
+    let key = &key[..end];
     let first = SEEN
         .lock()
         .map(|mut seen| {
-            seen.get_or_insert_with(HashSet::new)
-                .insert(format!("{kind}\0{key}"))
+            let seen = seen.get_or_insert_with(HashSet::new);
+            seen.len() < MAX_REPORTED_KEYS && seen.insert(format!("{kind}\0{key}"))
         })
         .unwrap_or(false);
     if first {
-        tracing::warn!(kind, key, "stats merge: key not in the schema, skipped");
+        tracing::warn!(kind, ?key, "stats merge: key not in the schema, skipped");
     }
 }
 

@@ -209,6 +209,9 @@ pub fn decode_payload(buf: &[u8]) -> Result<Message, DecodeError> {
             }
             let app_id = u32::from_le_bytes(data[..4].try_into().unwrap());
             let name_len = u16::from_le_bytes(data[4..6].try_into().unwrap()) as usize;
+            if name_len > MAX_NAME_LEN {
+                return Err(DecodeError::BadLength(name_len as u32));
+            }
             if data.len() < 6 + name_len {
                 return Err(DecodeError::TooShort);
             }
@@ -229,6 +232,9 @@ pub fn decode_payload(buf: &[u8]) -> Result<Message, DecodeError> {
             }
             let app_id = u32::from_le_bytes(data[..4].try_into().unwrap());
             let name_len = u16::from_le_bytes(data[4..6].try_into().unwrap()) as usize;
+            if name_len > MAX_NAME_LEN {
+                return Err(DecodeError::BadLength(name_len as u32));
+            }
             if data.len() < 6 + name_len {
                 return Err(DecodeError::TooShort);
             }

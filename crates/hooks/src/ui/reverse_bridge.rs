@@ -26,6 +26,8 @@ static NEXT_WINDOW_GENERATION: AtomicU64 = AtomicU64::new(1);
 static STRING_HANDLER_VPTR: AtomicUsize = AtomicUsize::new(0);
 static WINDOWS: Lazy<Mutex<HashMap<usize, WindowRegistration>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
+/// Callbacks waiting for the next pump.
+const MAX_QUEUED_CALLBACKS: usize = 64;
 static CALLBACKS: Mutex<VecDeque<CallbackToken>> = Mutex::new(VecDeque::new());
 
 #[derive(Clone, Copy)]
@@ -351,7 +353,8 @@ fn window_generation_is_ready(window_generation: u64) -> bool {
 
 fn enqueue_callback(callback: CallbackToken) {
     let mut queue = CALLBACKS.lock().unwrap_or_else(|error| error.into_inner());
-    if queue.contains(&callback) {
+    // A script in the window can call in at will; a full queue drops more.
+    if queue.len() >= MAX_QUEUED_CALLBACKS || queue.contains(&callback) {
         return;
     }
     queue.push_back(callback);
