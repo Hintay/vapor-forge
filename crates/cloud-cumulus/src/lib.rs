@@ -252,6 +252,23 @@ const CREDENTIAL_BLOCKED_CODES: &[&str] = &[
     "steam_client_id_mismatch",
 ];
 
+const MAX_ERROR_CODE_CHARS: usize = 64;
+const MAX_ERROR_MESSAGE_CHARS: usize = 200;
+
+/// Server text as it may appear in a log line: bounded, and on one line.
+fn printable(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .take(max_chars)
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CumulusError {
     #[error("Cumulus returned HTTP {0}")]
@@ -274,8 +291,8 @@ impl CumulusError {
         match serde_json::from_str::<ApiErrorEnvelope>(body) {
             Ok(envelope) if !envelope.error.code.is_empty() => Self::Api {
                 status,
-                code: envelope.error.code,
-                message: envelope.error.message,
+                code: printable(&envelope.error.code, MAX_ERROR_CODE_CHARS),
+                message: printable(&envelope.error.message, MAX_ERROR_MESSAGE_CHARS),
             },
             _ => Self::HttpStatus(status),
         }
