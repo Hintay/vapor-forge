@@ -1,6 +1,5 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Cursor, Read};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -9,7 +8,11 @@ use vapor_forge_cloud_core::{BackendError, FileMetadata, HttpTarget};
 use crate::store::BoundDownload;
 use crate::{FolderStore, SaveOperation, StagedFile};
 
-pub const LOCAL_TRANSFER_AUTHORITY: &str = "vapor-forge.local";
+/// A name under the reserved `.invalid` domain: a request that the HTTP hook
+/// does not complete in process cannot resolve it and reach another host.
+pub const LOCAL_TRANSFER_AUTHORITY: &str = "vapor-forge.invalid";
+/// Largest request body the HTTP hook completes in process.
+pub const MAX_LOCAL_TRANSFER_BYTES: u64 = 512 * 1024 * 1024;
 const TRANSFER_TTL: Duration = Duration::from_secs(15 * 60);
 const TRANSFER_CAPACITY: usize = 4096;
 
@@ -57,7 +60,12 @@ pub fn issue_upload(
     transfer_size: u64,
     metadata: FileMetadata,
 ) -> Result<(String, HttpTarget), BackendError> {
-    let token = next_token();
+    if transfer_size > MAX_LOCAL_TRANSFER_BYTES
+        || metadata.raw_size > crate::store::MAX_SAVE_FILE_BYTES
+    {
+        return Err(permanent("local cloud file exceeds the supported size"));
+    }
+    let token = next_token()?;
     insert(IssuedTransfer {
         token: token.clone(),
         expires_at: Instant::now() + TRANSFER_TTL,
@@ -79,7 +87,7 @@ pub fn issue_download(
     path: String,
 ) -> Result<(FileMetadata, HttpTarget), BackendError> {
     let (entry, download) = store.bind_download(app_id, &path)?;
-    let token = next_token();
+    let token = next_token()?;
     insert(IssuedTransfer {
         token: token.clone(),
         expires_at: Instant::now() + TRANSFER_TTL,
@@ -115,12 +123,18 @@ pub fn intercept_transfer(
 
     Some(match operation {
         TransferOperation::Upload(upload) => {
-            let result = upload
+            // A failed attempt does not settle the upload: the next request
+            // for the target is judged on its own body.
+            let staged = upload
                 .result
                 .lock()
                 .ok()
                 .and_then(|result| result.clone())
-                .unwrap_or_else(|| complete_upload_body(&upload, body));
+                .and_then(Result::ok);
+            let result = match staged {
+                Some(staged) => Ok(staged),
+                None => complete_upload_body(&upload, body),
+            };
             if let Ok(mut status) = upload.result.lock() {
                 *status = Some(result.clone());
             }
@@ -278,9 +292,12 @@ fn registry() -> &'static Mutex<TransferRegistry> {
     REGISTRY.get_or_init(|| Mutex::new(TransferRegistry::default()))
 }
 
-fn next_token() -> String {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    format!("{:016x}", NEXT.fetch_add(1, Ordering::Relaxed))
+/// The token is the only thing that ties a request to its transfer.
+fn next_token() -> Result<String, BackendError> {
+    let mut bytes = [0u8; 16];
+    aws_lc_rs::rand::fill(&mut bytes)
+        .map_err(|_| BackendError::new("no random bytes for a local transfer token", true))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn permanent(message: impl Into<String>) -> BackendError {

@@ -1358,6 +1358,7 @@ dependencies = [
 name = "vapor-forge-cloud-local"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "serde",
  "serde_json",
  "sha1",

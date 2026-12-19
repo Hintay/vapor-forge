@@ -25,7 +25,12 @@ use vapor_forge_targets::names;
 pub(crate) type HttpJobStartFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, bool);
 
 pub(crate) static mut HTTP_JOB_START_DETOUR: Option<Detour<HttpJobStartFn>> = None;
-const MAX_LOCAL_TRANSFER_BYTES: usize = 512 * 1024 * 1024;
+const MAX_LOCAL_TRANSFER_BYTES: usize = vapor_forge_cloud_local::MAX_LOCAL_TRANSFER_BYTES as usize;
+
+/// The transfer path without its token, for log lines.
+fn without_token(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(kind, _)| kind)
+}
 
 struct HttpLayout {
     request_host: usize,
@@ -185,13 +190,13 @@ pub(crate) unsafe extern "C" fn hk_http_job_start(
     match result {
         Ok(()) => info!(
             host = admitted.identity.host,
-            path = admitted.identity.path,
+            path = without_token(&admitted.identity.path),
             body_size = admitted.body.len(),
             "cloud-http: completed local transfer in process"
         ),
         Err(error) => warn!(
             host = admitted.identity.host,
-            path = admitted.identity.path,
+            path = without_token(&admitted.identity.path),
             %error,
             "cloud-http: local transfer failed"
         ),
