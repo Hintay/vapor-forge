@@ -236,7 +236,10 @@ impl<'a> Params<'a> {
 
     pub fn range(&self, key: &str, default: Range<u64>) -> Range<u64> {
         match self.value(key, Kind::Range) {
-            Some(CheckValue::List(values)) => values[0]..values[1],
+            Some(CheckValue::List(values)) => match values[..] {
+                [start, end] => start..end,
+                _ => default,
+            },
             _ => default,
         }
     }
@@ -244,7 +247,10 @@ impl<'a> Params<'a> {
     /// A range of field offsets.
     pub fn offsets(&self, key: &str, default: Range<i64>) -> Range<i64> {
         match self.value(key, Kind::Range) {
-            Some(CheckValue::List(values)) => values[0] as i64..values[1] as i64,
+            Some(CheckValue::List(values)) => match values[..] {
+                [start, end] => start as i64..end as i64,
+                _ => default,
+            },
             _ => default,
         }
     }

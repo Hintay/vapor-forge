@@ -9,6 +9,8 @@ use vapor_forge_pe::{Layout, Pe, PeKind, Section};
 
 /// The `signature` field of an x64 Complete Object Locator.
 const COL_SIGNATURE_X64: u32 = 1;
+/// More virtual functions than any client interface has.
+const MAX_VTABLE_SLOTS: usize = 4096;
 
 /// A 64-bit PE image, read either in file layout or as mapped in memory.
 #[derive(Clone)]
@@ -147,8 +149,8 @@ pub fn rtti_vtables(image: &PeImage<'_>) -> Vec<RttiVtable> {
     let image_rva = |pointer: u64| u32::try_from(pointer.checked_sub(image.base)?).ok();
     let mut out = Vec::new();
     let mut rva = rdata.rva;
-    let end = rdata.rva + rdata.virtual_size;
-    while rva + 16 <= end {
+    let end = rdata.rva.saturating_add(rdata.virtual_size);
+    while rva.checked_add(16).is_some_and(|next| next <= end) {
         let entry = rva;
         rva += 8;
         // The locator reads fail for an RVA outside every section.
@@ -160,10 +162,15 @@ pub fn rtti_vtables(image: &PeImage<'_>) -> Vec<RttiVtable> {
         };
         let vtable_rva = entry + 8;
         let mut slots = Vec::new();
-        while let Some(target) = word(vtable_rva + 8 * slots.len() as u32)
-            .and_then(image_rva)
-            .filter(|&target| text.is_some_and(|text| text.contains(target)))
-        {
+        while slots.len() < MAX_VTABLE_SLOTS {
+            let Some(target) = (8 * slots.len() as u32)
+                .checked_add(vtable_rva)
+                .and_then(&word)
+                .and_then(image_rva)
+                .filter(|&target| text.is_some_and(|text| text.contains(target)))
+            else {
+                break;
+            };
             slots.push(target);
         }
         if slots.is_empty() {

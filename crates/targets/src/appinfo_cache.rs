@@ -25,9 +25,11 @@ const SITE_LICENSE_WINDOW: usize = 0x240;
 const REBUILD_WINDOW: usize = 0x1800;
 const LOOKUP_WINDOW: usize = 0xa0;
 const ARGUMENT_LOOKBACK: usize = 12;
-const MIN_CACHE_OFFSET: usize = 0x100;
-const MAX_CACHE_OFFSET: usize = 0x10000;
+pub(crate) const MIN_CACHE_OFFSET: usize = 0x100;
+pub(crate) const MAX_CACHE_OFFSET: usize = 0x10000;
 const MAX_FIELD_OFFSET: usize = 0x100;
+/// A tree node holds a key, three links and a pointer.
+const MAX_STRIDE: usize = 0x100;
 
 /// Red-black tree node layout of the app-info cache.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -212,11 +214,13 @@ fn tree_search(
             }
             Mnemonic::Lea if instruction.memory_index() != Register::None => {
                 let scale = instruction.memory_index_scale() as usize;
-                stride *= if instruction.memory_base() == instruction.memory_index() {
-                    scale + 1
-                } else {
-                    scale
-                };
+                stride = stride.checked_mul(
+                    if instruction.memory_base() == instruction.memory_index() {
+                        scale + 1
+                    } else {
+                        scale
+                    },
+                )?;
                 scaled = true;
             }
             _ => {}
@@ -230,7 +234,7 @@ fn tree_search(
         }
     }
     let key = key?;
-    if !scaled || stride < key + 4 {
+    if !scaled || stride < key + 4 || stride > MAX_STRIDE {
         return None;
     }
     // A child is read at its offset, or through a pointer to it: `lea child,
@@ -693,7 +697,7 @@ fn decode_window(
 pub mod arm64 {
     use super::{
         AppInfoLookup, TreeLayout, FLAG_STORE_WINDOW, GET_OR_ADD_SCOPE, MARK_UNKNOWN_SCOPE,
-        MAX_CACHE_OFFSET, MAX_FIELD_OFFSET, MIN_CACHE_OFFSET,
+        MAX_CACHE_OFFSET, MAX_FIELD_OFFSET, MAX_STRIDE, MIN_CACHE_OFFSET,
     };
     use crate::arm64::{decode_at, trace, GotReader, Insn, Origin, ZR_OR_SP};
     use crate::code_search::{functions_containing, whole_string_offsets};
@@ -940,10 +944,11 @@ pub mod arm64 {
         let stride = steps[nodes_index..]
             .iter()
             .find_map(|step| match step.insn {
-                Insn::AddReg { shift, .. } if shift > 0 => Some(1usize << shift),
-                Insn::Lsl { shift, .. } => Some(1usize << shift),
+                Insn::AddReg { shift, .. } if shift > 0 => 1usize.checked_shl(shift.into()),
+                Insn::Lsl { shift, .. } => 1usize.checked_shl(shift.into()),
                 _ => None,
-            })?;
+            })
+            .filter(|&stride| stride <= MAX_STRIDE)?;
         let key_index = nodes_index
             + steps[nodes_index..].iter().position(|step| {
                 matches!(step.insn, Insn::Load { offset, size: 4, simd: false, .. }

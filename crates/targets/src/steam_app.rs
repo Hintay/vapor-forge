@@ -127,6 +127,9 @@ fn getter_offset(image: &Image, address: u64) -> Option<i64> {
 
 fn getter_offset_arm64(image: &Image, address: u64) -> Option<i64> {
     let bytes = image.bytes_from(address, 8)?;
+    if bytes.len() < 8 {
+        return None;
+    }
     let word = |index: usize| {
         let at = index * 4;
         u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or_default())

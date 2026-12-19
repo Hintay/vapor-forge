@@ -12,6 +12,7 @@ use zip::ZipArchive;
 const CDN_BASE: &str = "https://client-update.akamai.steamstatic.com";
 const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_EXTRACTED_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
 fn main() {
     if let Err(error) = run() {
@@ -834,8 +835,21 @@ fn extract_steam_libraries(
         }
         let mut out = File::create(&out_path)
             .map_err(|error| format!("create {} failed: {error}", out_path.display()))?;
-        std::io::copy(&mut file, &mut out)
-            .map_err(|error| format!("extract {} failed: {error}", out_path.display()))?;
+        // The declared size is the archive's own claim; the copy stops at
+        // the limit whatever the entry says.
+        let copied = std::io::copy(
+            &mut std::io::Read::take(&mut file, MAX_EXTRACTED_FILE_BYTES + 1),
+            &mut out,
+        )
+        .map_err(|error| format!("extract {} failed: {error}", out_path.display()))?;
+        if copied > MAX_EXTRACTED_FILE_BYTES {
+            drop(out);
+            let _ = std::fs::remove_file(&out_path);
+            return Err(format!(
+                "{} is larger than {MAX_EXTRACTED_FILE_BYTES} bytes",
+                out_path.display()
+            ));
+        }
         let modified = format!("{:?}", file.last_modified());
         args.text_print(format_args!(
             "extracted={} size={} modified={modified}",

@@ -255,7 +255,13 @@ impl<'a> ElfImage<'a> {
             return String::new();
         };
         let mut out = String::new();
-        for &byte in self.data[offset..].iter().take(max_len) {
+        for &byte in self
+            .data
+            .get(offset..)
+            .unwrap_or_default()
+            .iter()
+            .take(max_len)
+        {
             if byte == 0 {
                 return out;
             }

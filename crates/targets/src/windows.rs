@@ -1692,6 +1692,18 @@ impl Analysis<'_> {
         if unknown_flag >= 0x100 {
             return Err("the unknown flag is outside the record".to_owned());
         }
+        let cache_range = crate::appinfo_cache::MIN_CACHE_OFFSET as u64
+            ..crate::appinfo_cache::MAX_CACHE_OFFSET as u64;
+        if !cache_range.contains(&cache_offset) {
+            return Err("the app-info cache is outside the engine".to_owned());
+        }
+        let in_data = self.pe.section(".data").is_some_and(|data| {
+            (u64::from(data.rva)..u64::from(data.rva) + u64::from(data.virtual_size))
+                .contains(&engine_slot)
+        });
+        if !in_data || engine_slot % 8 != 0 {
+            return Err("the engine slot is not a pointer in .data".to_owned());
+        }
         Ok(AppInfoLookup {
             rebuild: mark as usize,
             get_app_info: lookup as usize,
