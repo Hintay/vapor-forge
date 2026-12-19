@@ -114,6 +114,16 @@ pub fn spawn(config: &RuntimeConfig, library_dir: Option<PathBuf>) {
 
 /// Offer the update to release `tag` without checking that it is newer.
 pub fn offer_release(tag: &str, library_dir: Option<PathBuf>) {
+    // The tag becomes part of an API path and of the release page address.
+    let plain = !tag.is_empty()
+        && !tag.contains("..")
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'));
+    if !plain {
+        warn!(tag, "update-check: not a release tag");
+        return;
+    }
     let release = match github::release_by_tag(github::OWNER, github::REPO, tag) {
         Ok(Some(release)) => release,
         Ok(None) | Err(_) => Release {
