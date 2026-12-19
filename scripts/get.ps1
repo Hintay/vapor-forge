@@ -99,7 +99,10 @@ function Install-VaporForge([string]$Steam) {
     Clear-OtherMods $Steam
     $tag =if ($Version) { $Version } else { Get-LatestVersion }
     $name = "vapor-forge-$tag-windows-x64"
-    $work = Join-Path ([IO.Path]::GetTempPath()) ("vapor-forge-" + [Guid]::NewGuid())
+    # The download is unpacked next to where it is installed: an elevated
+    # run then never takes the library from a folder that programs without
+    # those rights can write to.
+    $work = Join-Path $Steam ("vapor-forge-install-" + [Guid]::NewGuid())
     New-Item -ItemType Directory -Path $work | Out-Null
     try {
         Write-Host "Downloading Vapor Forge $tag"

@@ -15,11 +15,11 @@
 # Environment:
 #   STEAM_SCHEMA_DIFF_REMOTE    ssh host with Steam (required); set to "local"
 #                               to run everything on this host
-#   STEAM_SCHEMA_DIFF_WORK      work directory on that host
-#                               (default /tmp/steam-schema-diff-work)
+#   STEAM_SCHEMA_DIFF_WORK      work directory on that host (default: a new
+#                               private directory, removed at the end)
 #   STEAM_SCHEMA_DIFF_STEAM     Steam root on that host (default ~/.local/share/Steam)
-#   STEAM_SCHEMA_DIFF_DIR       local result directory
-#                               (default ${TMPDIR:-/tmp}/steam-schema-diff)
+#   STEAM_SCHEMA_DIFF_DIR       local result directory (default
+#                               ${XDG_CACHE_HOME:-~/.cache}/vapor-forge/steam-schema-diff)
 #   CUMULUS_DIR                 Cumulus checkout (default ../cumulus next to this repo);
 #                               the Cumulus comparison is skipped when it is missing
 set -euo pipefail
@@ -27,9 +27,9 @@ set -euo pipefail
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 harness_dir="$repo_dir/scripts/steam-schema-diff"
 remote="${STEAM_SCHEMA_DIFF_REMOTE:?set STEAM_SCHEMA_DIFF_REMOTE to an ssh host with Steam, or to local}"
-work="${STEAM_SCHEMA_DIFF_WORK:-/tmp/steam-schema-diff-work}"
+work="${STEAM_SCHEMA_DIFF_WORK:-}"
 steam_root="${STEAM_SCHEMA_DIFF_STEAM:-\$HOME/.local/share/Steam}"
-local_dir="${STEAM_SCHEMA_DIFF_DIR:-${TMPDIR:-/tmp}/steam-schema-diff}"
+local_dir="${STEAM_SCHEMA_DIFF_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/vapor-forge/steam-schema-diff}"
 cumulus_dir="${CUMULUS_DIR:-$repo_dir/../cumulus}"
 
 run_host() {
@@ -59,9 +59,22 @@ fetch_from_host() {
 }
 
 echo "== harness: build and run on $remote"
+# The harness is compiled and run from the work directory, so a directory
+# with a fixed name in a shared place is not used: another user of the host
+# could prepare it.
+created_work=
+synthetic=
+cleanup() {
+    [[ -z "$synthetic" ]] || rm -rf "$synthetic"
+    [[ -z "$created_work" ]] || run_host "rm -rf '$created_work'" || true
+}
+trap cleanup EXIT
+if [[ -z "$work" ]]; then
+    work="$(run_host 'mktemp -d "${TMPDIR:-/tmp}/steam-schema-diff.XXXXXX"')"
+    created_work="$work"
+fi
 copy_to_host "$harness_dir/steam_schema_dump.c" "$work"
 synthetic="$(mktemp -d "${TMPDIR:-/tmp}/steam-schema-synthetic.XXXXXX")"
-trap 'rm -rf "$synthetic"' EXIT
 python3 -I "$harness_dir/synthetic_schemas.py" "$synthetic" >/dev/null
 run_host "rm -rf '$work/synthetic'"
 for file in "$synthetic"/*.bin; do
