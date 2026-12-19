@@ -1,5 +1,5 @@
 use super::command::{dispatch, parse_command, strip_target, DebugCommand, ToastArgs};
-use super::server::{debug_target_from_comm, default_socket_path};
+use super::server::{debug_target_from_comm, default_socket_path, serve_lines};
 use super::toast_args::{parse_toast_kind, tokenize_toast_args};
 use super::DebugTarget;
 use std::sync::Mutex;
@@ -661,4 +661,29 @@ fn help_lists_new_commands() {
     assert!(response.contains("version"));
     assert!(response.contains("log"));
     assert!(response.contains("native-inject"));
+}
+
+fn served(input: &[u8], token: Option<&str>) -> String {
+    let mut output = Vec::new();
+    serve_lines(input, &mut output, token);
+    String::from_utf8(output).unwrap()
+}
+
+#[test]
+fn a_connection_with_a_token_starts_with_it() {
+    assert_eq!(
+        served(b"auth secret\nping\n", Some("secret")),
+        "ok\nok pong\n"
+    );
+    assert_eq!(served(b"ping\n", Some("secret")), "");
+    assert_eq!(served(b"auth secre\nping\n", Some("secret")), "");
+    assert_eq!(served(b"POST / HTTP/1.1\r\nping\n", Some("secret")), "");
+    assert_eq!(served(b"ping\n", None), "ok pong\n");
+}
+
+#[test]
+fn an_overlong_line_ends_the_connection() {
+    let mut input = vec![b'a'; 64 * 1024];
+    input.extend_from_slice(b"\nping\n");
+    assert_eq!(served(&input, None), "err command too long\n");
 }

@@ -11,6 +11,8 @@ const MODE_RAW: u8 = 2;
 pub const DEFAULT_CAPTURE_LIMIT: usize = 128;
 pub const MAX_CAPTURE_LIMIT: usize = 4096;
 pub const MAX_RAW_PACKET_SIZE: usize = 256 * 1024;
+/// Raw bytes kept across all captured packets; older packets go first.
+pub const MAX_RAW_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct CapturedPacket {
@@ -124,6 +126,7 @@ pub struct CaptureBuffer {
     packets: Mutex<VecDeque<CapturedPacket>>,
     max_limit: usize,
     max_raw_packet_size: usize,
+    max_raw_capture_bytes: usize,
 }
 
 impl CaptureBuffer {
@@ -156,7 +159,14 @@ impl CaptureBuffer {
             packets: Mutex::new(VecDeque::new()),
             max_limit,
             max_raw_packet_size,
+            max_raw_capture_bytes: MAX_RAW_CAPTURE_BYTES,
         }
+    }
+
+    /// Lower the total of raw bytes kept.
+    pub const fn with_raw_capture_bytes(mut self, max_raw_capture_bytes: usize) -> Self {
+        self.max_raw_capture_bytes = max_raw_capture_bytes;
+        self
     }
 
     pub fn mode(&self) -> PacketCaptureMode {
@@ -262,10 +272,18 @@ impl CaptureBuffer {
             .packets
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let has_raw = raw.is_some();
         packets.push_back(CapturedPacket { summary, raw });
         let limit = self.limit.load(Ordering::Acquire);
         while packets.len() > limit {
             packets.pop_front();
+        }
+        if has_raw {
+            let raw_len = |packet: &CapturedPacket| packet.raw.as_ref().map_or(0, Vec::len);
+            let mut total: usize = packets.iter().map(raw_len).sum();
+            while total > self.max_raw_capture_bytes && packets.len() > 1 {
+                total -= packets.pop_front().as_ref().map_or(0, raw_len);
+            }
         }
     }
 
@@ -289,6 +307,23 @@ impl Default for CaptureBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_bytes_kept_stay_within_the_total() {
+        let capture = CaptureBuffer::with_limits(8, 8, 16).with_raw_capture_bytes(40);
+        capture.set_mode(PacketCaptureMode::Raw);
+        for _ in 0..6 {
+            capture.capture(
+                PacketDirection::Recv,
+                &[0u8; 16],
+                PacketChange::Unchanged,
+                None,
+            );
+        }
+        let kept = capture.list();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept.last().unwrap().summary.id, 6);
+    }
 
     #[test]
     fn capture_buffer_filters_bounds_and_exposes_raw_packets() {

@@ -55,8 +55,8 @@ pub(crate) fn read_value<T: PlainValue>(address: usize) -> Option<T> {
     Some(unsafe { value.assume_init() })
 }
 
-/// Real user ID of this process; names the macOS debug socket directory.
-#[cfg(all(target_os = "macos", debug_assertions))]
+/// Real user ID of this process, which owns the debug socket directory.
+#[cfg(all(unix, any(debug_assertions, test)))]
 pub(crate) fn user_id() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { libc::getuid() }

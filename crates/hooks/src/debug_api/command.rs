@@ -903,7 +903,7 @@ fn packet_save_response(id: u64, path: &str, json_mode: bool) -> String {
         return format!("err packet {id} has no raw bytes; enable raw capture first");
     };
     let len = raw.len();
-    match std::fs::write(path, raw) {
+    match write_new_private_file(path, &raw) {
         Ok(()) if json_mode => format!(
             "ok {}",
             json!({
@@ -915,6 +915,22 @@ fn packet_save_response(id: u64, path: &str, json_mode: bool) -> String {
         Ok(()) => format!("ok saved packet {id} to {path}"),
         Err(e) => format!("err save failed: {e}"),
     }
+}
+
+/// Write a file that must not exist yet, readable by this user only. An
+/// existing path, a link included, is left alone: the caller names the path,
+/// and the bytes are account traffic.
+fn write_new_private_file(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)
 }
 
 fn parse_filter_tokens(tokens: &[&str]) -> Result<PacketCaptureFilter, String> {

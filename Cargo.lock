@@ -1468,6 +1468,7 @@ name = "vapor-forge-hooks"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "aws-lc-rs",
  "iced-x86",
  "inotify",
  "libc",
