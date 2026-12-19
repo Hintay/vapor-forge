@@ -14,7 +14,9 @@
 //! one confirms it after running for a while. Content that
 //! `MAX_UNCONFIRMED_STARTS` starts leave unconfirmed is withdrawn, so a hotfix
 //! that brings the client down stops being used, and is not promoted again
-//! while the source still serves it.
+//! while the source still serves it. Checking content against the live module
+//! is counted the same way: content whose check `MAX_UNFINISHED_CHECKS` starts
+//! began and none finished is not checked again.
 //!
 //! A download is cached only when it is newer than the target set compiled into
 //! this build. For a file served from GitHub that is decided by commit: GitHub
@@ -57,12 +59,16 @@ pub enum PromotionResult {
     NoCandidate,
     AlreadyActive(PathBuf),
     Published(PathBuf),
-    /// The candidate's content was withdrawn after its trial.
+    /// The candidate's content is withdrawn: no start confirmed it, or none
+    /// finished checking it.
     Withdrawn,
 }
 
 /// Starts an activated hotfix may begin without one of them confirming it.
 const MAX_UNCONFIRMED_STARTS: u32 = 2;
+
+/// Starts that may begin checking the same content without one finishing.
+const MAX_UNFINISHED_CHECKS: u32 = 2;
 
 /// How this start may use a module's active hotfix. A hotfix that passes its
 /// checks can still locate the wrong code and bring the client down, so new
@@ -490,11 +496,102 @@ fn validate_and_promote_candidate_at(
             if trial == Some((sha256_hex(&content), TrialState::Withdrawn)) {
                 return Ok(PromotionResult::Withdrawn);
             }
-            validate(&content)?;
+            match guarded_check(candidate_path, &content, || validate(&content))? {
+                Some(result) => result?,
+                None => return Ok(PromotionResult::Withdrawn),
+            }
             publish_atomically(active_path, &content)?;
             Ok(PromotionResult::Published(active_path.to_path_buf()))
         })
     })
+}
+
+/// Run `check` on `content`, the active hotfix of `module`. `None` means the
+/// check was not run: earlier starts began it and none finished, so the
+/// content is withdrawn.
+pub fn check_active<T>(
+    target: TableTarget,
+    module: &str,
+    content: &[u8],
+    check: impl FnOnce() -> T,
+) -> Result<Option<T>, String> {
+    let active_path = cache_path(target, module)
+        .ok_or_else(|| format!("no active cache path for module {module:?}"))?;
+    check_active_at(&active_path, content, check)
+}
+
+fn check_active_at<T>(
+    active_path: &std::path::Path,
+    content: &[u8],
+    check: impl FnOnce() -> T,
+) -> Result<Option<T>, String> {
+    let checked = guarded_check(active_path, content, check)?;
+    if checked.is_none() {
+        with_path_lock(active_path, || {
+            withdraw(
+                active_path,
+                &trial_record_path(active_path)?,
+                &sha256_hex(content),
+            )
+        })?;
+    }
+    Ok(checked)
+}
+
+/// Run `check` on `content` unless `MAX_UNFINISHED_CHECKS` starts began the
+/// same check and none finished it. The count is kept beside `owner`, the
+/// file the content was read from.
+fn guarded_check<T>(
+    owner: &std::path::Path,
+    content: &[u8],
+    check: impl FnOnce() -> T,
+) -> Result<Option<T>, String> {
+    let record_path = sibling_path(owner, ".checking")?;
+    let digest = sha256_hex(content);
+    let begun = match read_check_record(&record_path) {
+        Some((recorded, begun)) if recorded == digest => begun,
+        _ => 0,
+    };
+    if begun >= MAX_UNFINISHED_CHECKS {
+        return Ok(None);
+    }
+    publish_atomically(&record_path, format!("{digest} {}\n", begun + 1).as_bytes())?;
+    let result = check();
+    match std::fs::remove_file(&record_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "{} could not be removed: {error}",
+                record_path.display()
+            ))
+        }
+    }
+    Ok(Some(result))
+}
+
+/// The content digest and the count of checks begun that a record holds.
+fn read_check_record(record_path: &std::path::Path) -> Option<(String, u32)> {
+    let text = std::fs::read_to_string(record_path).ok()?;
+    let (digest, begun) = text.trim().split_once(' ')?;
+    Some((digest.to_owned(), begun.parse().ok()?))
+}
+
+/// Mark `digest` withdrawn and remove the active cache that holds it.
+fn withdraw(
+    active_path: &std::path::Path,
+    record_path: &std::path::Path,
+    digest: &str,
+) -> Result<(), String> {
+    write_trial_record(record_path, digest, TrialState::Withdrawn)?;
+    match std::fs::remove_file(active_path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "{} could not be removed: {error}",
+            active_path.display()
+        )),
+    }
 }
 
 /// Count this start against the trial of `content`, the active hotfix of
@@ -523,17 +620,7 @@ fn begin_trial_at(active_path: &std::path::Path, content: &[u8]) -> Result<Trial
                 }))
             }
             TrialState::Unconfirmed(_) | TrialState::Withdrawn => {
-                write_trial_record(&record_path, &digest, TrialState::Withdrawn)?;
-                match std::fs::remove_file(active_path) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(format!(
-                            "{} could not be removed: {error}",
-                            active_path.display()
-                        ))
-                    }
-                }
+                withdraw(active_path, &record_path, &digest)?;
                 Ok(Trial::Withdrawn)
             }
         }
@@ -542,14 +629,19 @@ fn begin_trial_at(active_path: &std::path::Path, content: &[u8]) -> Result<Trial
 
 /// The file beside an active cache that records the trial of its content.
 fn trial_record_path(active_path: &std::path::Path) -> Result<PathBuf, String> {
-    let parent = active_path
+    sibling_path(active_path, ".trial")
+}
+
+/// The file beside `path` whose name is that of `path` followed by `suffix`.
+fn sibling_path(path: &std::path::Path, suffix: &str) -> Result<PathBuf, String> {
+    let parent = path
         .parent()
         .ok_or_else(|| "cache path has no parent directory".to_owned())?;
-    let mut name = active_path
+    let mut name = path
         .file_name()
         .ok_or_else(|| "cache path has no file name".to_owned())?
         .to_os_string();
-    name.push(".trial");
+    name.push(suffix);
     Ok(parent.join(name))
 }
 
@@ -1136,6 +1228,68 @@ pattern = "{pattern}"
             read_trial_record(&trial_record_path(&active).unwrap()),
             Some((sha256_hex(&new), TrialState::Unconfirmed(1)))
         );
+    }
+
+    #[test]
+    fn a_finished_check_leaves_no_count() {
+        let directory = tempfile::tempdir().unwrap();
+        let active = directory.path().join("active.toml");
+        let content = hotfix(1, "AA BB CC");
+        std::fs::write(&active, &content).unwrap();
+
+        for _ in 0..=MAX_UNFINISHED_CHECKS {
+            assert_eq!(check_active_at(&active, &content, || 7).unwrap(), Some(7));
+        }
+
+        assert!(!sibling_path(&active, ".checking").unwrap().exists());
+        assert!(active.exists());
+    }
+
+    #[test]
+    fn an_active_check_no_start_finishes_withdraws_the_content() {
+        let directory = tempfile::tempdir().unwrap();
+        let active = directory.path().join("active.toml");
+        let content = hotfix(1, "AA BB CC");
+        std::fs::write(&active, &content).unwrap();
+        let record = sibling_path(&active, ".checking").unwrap();
+        // Two starts that began the check and never returned from it.
+        let unfinished = format!("{} {MAX_UNFINISHED_CHECKS}\n", sha256_hex(&content));
+        std::fs::write(&record, unfinished).unwrap();
+
+        let checked = check_active_at(&active, &content, || panic!("the check must not run"));
+
+        assert_eq!(checked.unwrap(), None::<()>);
+        assert!(!active.exists());
+        assert_eq!(
+            read_trial_record(&trial_record_path(&active).unwrap()),
+            Some((sha256_hex(&content), TrialState::Withdrawn))
+        );
+    }
+
+    #[test]
+    fn a_candidate_check_no_start_finishes_is_not_run_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let candidate = directory.path().join("candidate.toml");
+        let active = directory.path().join("active.toml");
+        let content = hotfix(1, "AA BB CC");
+        std::fs::write(&candidate, &content).unwrap();
+        let record = sibling_path(&candidate, ".checking").unwrap();
+        let unfinished = format!("{} {MAX_UNFINISHED_CHECKS}\n", sha256_hex(&content));
+        std::fs::write(&record, unfinished).unwrap();
+
+        let result = validate_and_promote_candidate_at(&candidate, &active, TARGET, |_| {
+            panic!("the check must not run")
+        })
+        .unwrap();
+        assert_eq!(result, PromotionResult::Withdrawn);
+        assert!(!active.exists());
+
+        // Other content is checked as usual.
+        let newer = hotfix(2, "11 22 33");
+        std::fs::write(&candidate, &newer).unwrap();
+        let result =
+            validate_and_promote_candidate_at(&candidate, &active, TARGET, |_| Ok(())).unwrap();
+        assert_eq!(result, PromotionResult::Published(active));
     }
 
     #[test]

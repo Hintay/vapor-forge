@@ -32,19 +32,35 @@ pub(crate) fn active_registry(
     else {
         return TargetRegistry::embedded_for_target(target);
     };
-    let loaded = std::fs::read(&path)
-        .map_err(|error| error.to_string())
-        .and_then(|content| {
-            let text =
-                std::str::from_utf8(&content).map_err(|error| format!("not UTF-8: {error}"))?;
-            let registry = TargetRegistry::from_hotfix_text(text, target)?;
-            check(&registry)?;
-            Ok((registry, content))
-        });
-    let (registry, content) = match loaded {
-        Ok(loaded) => loaded,
+    let content = match std::fs::read(&path) {
+        Ok(content) => content,
         Err(error) => {
+            warn!(path = %path.display(), module, %error, "targets: active hotfix unreadable");
+            return TargetRegistry::embedded_for_target(target);
+        }
+    };
+    let checked = online_targets::check_active(target, module, &content, || {
+        let text = std::str::from_utf8(&content).map_err(|error| format!("not UTF-8: {error}"))?;
+        let registry = TargetRegistry::from_hotfix_text(text, target)?;
+        check(&registry)?;
+        Ok::<_, String>(registry)
+    });
+    let registry = match checked {
+        Ok(Some(Ok(registry))) => registry,
+        Ok(Some(Err(error))) => {
             warn!(path = %path.display(), module, %error, "targets: active hotfix rejected");
+            return TargetRegistry::embedded_for_target(target);
+        }
+        Ok(None) => {
+            warn!(
+                path = %path.display(),
+                module,
+                "targets: active hotfix withdrawn, earlier starts did not finish checking it"
+            );
+            return TargetRegistry::embedded_for_target(target);
+        }
+        Err(error) => {
+            warn!(path = %path.display(), module, %error, "targets: active hotfix check failed");
             return TargetRegistry::embedded_for_target(target);
         }
     };
@@ -111,7 +127,7 @@ fn promote_candidate(targets_url: &str, target: TableTarget, module: &str, check
             info!(path = %path.display(), module, "targets: candidate validated and published");
         }
         Ok(PromotionResult::Withdrawn) => {
-            debug!(module, "targets: candidate was withdrawn after its trial");
+            debug!(module, "targets: candidate is withdrawn");
         }
         Err(error) => warn!(%error, module, "targets: candidate promotion rejected"),
     }

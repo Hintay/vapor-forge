@@ -175,6 +175,12 @@ impl Pattern {
             .all(|(token, &byte)| token.matches(byte))
     }
 
+    /// Length of the longest run of fully specified bytes.
+    pub fn longest_literal_len(&self) -> usize {
+        self.longest_literal_run()
+            .map_or(0, |(_, bytes)| bytes.len())
+    }
+
     pub fn find_all(&self, haystack: &[u8]) -> Vec<usize> {
         self.find_matches(haystack, usize::MAX).0
     }

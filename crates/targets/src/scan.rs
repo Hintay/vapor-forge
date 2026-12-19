@@ -547,8 +547,7 @@ fn resolve_entry(
     let pattern = Pattern::parse(entry.pattern)
         .map_err(|error| ResolveError::PatternParse(error.to_string()))?;
     let alignment = code.arch.instruction_alignment();
-    let matches = pattern
-        .find_all(haystack)
+    let matches = bounded_matches(&pattern, haystack)?
         .into_iter()
         .filter(|offset| offset % alignment == 0)
         .collect::<Vec<_>>();
@@ -582,6 +581,15 @@ fn resolve_entry(
     })
 }
 
+/// A pattern that matches more places than this names no target.
+const MAX_PATTERN_MATCHES: usize = 4096;
+
+fn bounded_matches(pattern: &Pattern, haystack: &[u8]) -> Result<Vec<usize>, ResolveError> {
+    pattern
+        .find_all_bounded(haystack, MAX_PATTERN_MATCHES)
+        .map_err(|_| ResolveError::Ambiguous(MAX_PATTERN_MATCHES))
+}
+
 /// Every function `entry` leads to: each pattern match followed as its
 /// follow mode says, without choosing among them. A match that cannot be
 /// followed is a false one and leads nowhere.
@@ -592,8 +600,7 @@ pub fn candidate_targets(
     let pattern = Pattern::parse(entry.pattern)
         .map_err(|error| ResolveError::PatternParse(error.to_string()))?;
     let alignment = code.arch.instruction_alignment();
-    let matches = pattern
-        .find_all(code.bytes)
+    let matches = bounded_matches(&pattern, code.bytes)?
         .into_iter()
         .filter(|offset| offset % alignment == 0)
         .collect::<Vec<_>>();

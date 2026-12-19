@@ -13,6 +13,8 @@ const HOTFIX_FORMAT: u32 = 1;
 const MAX_SHAPES_PER_FAMILY: usize = 2;
 const MAX_HOTFIX_SELECTED_SHAPES: usize = 64;
 const MAX_HOTFIX_PATTERN_TOKENS: usize = 256;
+/// Sections a target file may hold.
+const MAX_SECTIONS: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Architecture {
@@ -1106,12 +1108,23 @@ fn validate_hotfix_entries(
                     "hotfix pattern {name:?} exceeds {MAX_HOTFIX_PATTERN_TOKENS} tokens"
                 ));
             }
+            // Without one the search has no anchor and tries every offset.
+            if pattern.longest_literal_len() == 0 {
+                return Err(format!(
+                    "hotfix pattern {name:?} has no fully specified byte"
+                ));
+            }
             if let Some(callee) = entry.callee_pattern.as_deref() {
                 let callee = Pattern::parse(callee)
                     .map_err(|error| format!("invalid callee pattern for {name:?}: {error}"))?;
                 if callee.tokens().len() > MAX_HOTFIX_PATTERN_TOKENS {
                     return Err(format!(
                         "hotfix callee pattern {name:?} exceeds {MAX_HOTFIX_PATTERN_TOKENS} tokens"
+                    ));
+                }
+                if callee.longest_literal_len() == 0 {
+                    return Err(format!(
+                        "hotfix callee pattern {name:?} has no fully specified byte"
                     ));
                 }
             }
@@ -1175,6 +1188,7 @@ fn parse_toml_entries(text: &str) -> Result<ParsedEntries, String> {
     };
     let mut primaries: HashMap<(String, String), RuntimePatternEntry> = HashMap::new();
     let mut section: Option<Section> = None;
+    let mut sections = 0usize;
 
     for (line_idx, line) in text.lines().enumerate() {
         let line_no = line_idx + 1;
@@ -1187,6 +1201,10 @@ fn parse_toml_entries(text: &str) -> Result<ParsedEntries, String> {
             let (module, name, is_variant) = parse_section_header(line, line_no)?;
             if let Some(done) = section.take() {
                 finish_section(done, &mut parsed, &mut primaries)?;
+            }
+            sections += 1;
+            if sections > MAX_SECTIONS {
+                return Err(format!("line {line_no}: more than {MAX_SECTIONS} sections"));
             }
             section = Some(Section {
                 name,
@@ -2191,6 +2209,33 @@ pattern = "DD ? FF"
                 binary_family,
             };
             TargetRegistry::from_hotfix_text(&text, target).unwrap();
+        }
+    }
+
+    #[test]
+    fn hotfix_rejects_patterns_without_a_literal_byte() {
+        let target = TableTarget {
+            architecture: Architecture::X86_64,
+            binary_family: SteamBinaryFamily::SteamRt,
+        };
+        for pattern in ["?", "? ? ? ?"] {
+            let text = format!(
+                r#"
+[hotfix]
+format = 1
+revision = 1
+platform = "linux"
+arch = "x86_64"
+binary_family = "steamrt"
+
+[steamclient."CUser::CheckAppOwnership"]
+pattern = "{pattern}"
+"#
+            );
+            let error = TargetRegistry::from_hotfix_text(&text, target)
+                .err()
+                .unwrap();
+            assert!(error.contains("no fully specified byte"), "{error}");
         }
     }
 

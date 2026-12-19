@@ -14,6 +14,22 @@ mod syntax_tests {
     use super::*;
 
     #[test]
+    fn bounds_the_size_of_one_value() {
+        let items = |count: usize| format!("[{}]", vec!["1"; count].join(","));
+        assert!(parse_value(&items(16)).is_ok());
+        assert!(parse_value(&items(17))
+            .unwrap_err()
+            .contains("more than 16 items"));
+
+        let nested = format!("[{}]", vec![items(16); 4].join(","));
+        assert!(parse_value(&nested)
+            .unwrap_err()
+            .contains("more than 64 values"));
+
+        assert!(parse_value("--9223372036854775808").is_err());
+    }
+
+    #[test]
     fn parses_strings_integers_arrays_and_tables() {
         assert_eq!(
             parse_value(r#""a\\b\"c\u00e9""#).unwrap(),

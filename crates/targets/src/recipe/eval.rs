@@ -187,10 +187,15 @@ impl<'a, H: Host<'a>> Evaluation<'_, H> {
                         StringRef::Suffix(text) => image.strings_ending(text),
                     };
                     let functions = image.functions_referencing(&addresses);
-                    common = Some(match common {
+                    let functions = match common {
                         None => functions,
                         Some(previous) => intersect(previous, &functions),
-                    });
+                    };
+                    let done = functions.is_empty();
+                    common = Some(functions);
+                    if done {
+                        break;
+                    }
                 }
                 common.unwrap_or_default()
             }
@@ -238,10 +243,15 @@ impl<'a, H: Host<'a>> Evaluation<'_, H> {
                 let mut common: Option<Vec<u64>> = None;
                 for operand in operands {
                     let callers = image.callers(self.operand(operand)?);
-                    common = Some(match common {
+                    let callers = match common {
                         None => callers,
                         Some(previous) => intersect(previous, &callers),
-                    });
+                    };
+                    let done = callers.is_empty();
+                    common = Some(callers);
+                    if done {
+                        break;
+                    }
                 }
                 common.unwrap_or_default()
             }

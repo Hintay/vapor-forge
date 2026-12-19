@@ -68,6 +68,7 @@ pub fn parse_value(text: &str) -> Result<Value, String> {
     let mut parser = Parser {
         text: text.as_bytes(),
         at: 0,
+        values: 0,
     };
     let value = parser.value(0)?;
     parser.skip_space();
@@ -106,10 +107,15 @@ pub fn strip_inline_comment(line: &str) -> &str {
 
 /// Nesting deeper than this is refused.
 const MAX_DEPTH: usize = 8;
+/// Bounds on one value, so the work an entry asks for stays small.
+const MAX_VALUES: usize = 64;
+const MAX_ARRAY_ITEMS: usize = 16;
 
 struct Parser<'a> {
     text: &'a [u8],
     at: usize,
+    /// Values read so far, nested ones included.
+    values: usize,
 }
 
 impl Parser<'_> {
@@ -140,6 +146,10 @@ impl Parser<'_> {
     fn value(&mut self, depth: usize) -> Result<Value, String> {
         if depth > MAX_DEPTH {
             return Err("values nest too deeply".to_owned());
+        }
+        self.values += 1;
+        if self.values > MAX_VALUES {
+            return Err(format!("more than {MAX_VALUES} values"));
         }
         self.skip_space();
         match self.peek() {
@@ -247,11 +257,14 @@ impl Parser<'_> {
             None => digits.parse::<i64>(),
         }
         .map_err(|_| format!("invalid integer {word:?}"))?;
-        Ok(Value::Integer(if negative {
-            -magnitude
+        let value = if negative {
+            magnitude.checked_neg()
         } else {
-            magnitude
-        }))
+            Some(magnitude)
+        };
+        value
+            .map(Value::Integer)
+            .ok_or_else(|| format!("invalid integer {word:?}"))
     }
 
     fn array(&mut self, depth: usize) -> Result<Value, String> {
@@ -262,6 +275,9 @@ impl Parser<'_> {
             if self.peek() == Some(b']') {
                 self.at += 1;
                 return Ok(Value::Array(items));
+            }
+            if items.len() == MAX_ARRAY_ITEMS {
+                return Err(format!("array has more than {MAX_ARRAY_ITEMS} items"));
             }
             items.push(self.value(depth + 1)?);
             self.skip_space();
@@ -710,12 +726,8 @@ impl Locate {
             Self::Recipe(recipe) => recipe.collect_dependencies(&mut out),
             Self::Pattern => {}
         }
-        let mut seen = Vec::new();
-        out.retain(|name| {
-            let first = !seen.contains(name);
-            seen.push(*name);
-            first
-        });
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|name| seen.insert(*name));
         out
     }
 }
