@@ -70,20 +70,35 @@ pub fn is_skipped(name: &[u16]) -> bool {
     matches_any(names(), name)
 }
 
-/// Whether the last path component of `name` equals one of `names`, ignoring
-/// ASCII case.
+/// Whether the last path component of `name` names one of `names`, ignoring
+/// ASCII case. The loader also accepts a name with trailing dots or spaces
+/// and one without an extension, so those spellings match too.
 fn matches_any(names: &[Vec<u16>], name: &[u16]) -> bool {
+    const DLL: [u16; 4] = [b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16];
     let name = name.strip_suffix(&[0]).unwrap_or(name);
     let file = name
-        .rsplit(|&unit| unit == u16::from(b'\\') || unit == u16::from(b'/'))
+        .rsplit(|&unit| [b'\\', b'/', b':'].map(u16::from).contains(&unit))
         .next()
         .unwrap_or(name);
-    names.iter().any(|listed| {
+    let end = file
+        .iter()
+        .rposition(|&unit| unit != u16::from(b' ') && unit != u16::from(b'.'))
+        .map_or(0, |last| last + 1);
+    let file = &file[..end];
+    let bare = !file.contains(&u16::from(b'.'));
+    let equal = |listed: &[u16], file: &[u16]| {
         listed.len() == file.len()
             && listed
                 .iter()
                 .zip(file)
                 .all(|(&a, &b)| fold_ascii(a) == fold_ascii(b))
+    };
+    names.iter().any(|listed| {
+        equal(listed, file)
+            || (bare
+                && listed.len().checked_sub(DLL.len()).is_some_and(|stem| {
+                    equal(&listed[stem..], &DLL) && equal(&listed[..stem], file)
+                }))
     })
 }
 
@@ -121,6 +136,21 @@ mod tests {
         ));
         assert!(matches_any(&names, &utf16("ColdLoader.DLL")));
         assert!(matches_any(&names, &utf16("game/bin/FOO.dll\0")));
+    }
+
+    #[test]
+    fn matches_the_other_spellings_the_loader_accepts() {
+        let names = parse("coldloader.dll");
+        for spelling in [
+            "coldloader",
+            "COLDLOADER.DLL.",
+            "coldloader.dll ",
+            "C:coldloader.dll",
+        ] {
+            assert!(matches_any(&names, &utf16(spelling)), "{spelling}");
+        }
+        assert!(!matches_any(&names, &utf16("coldloader.exe")));
+        assert!(!matches_any(&names, &utf16("loader")));
     }
 
     #[test]

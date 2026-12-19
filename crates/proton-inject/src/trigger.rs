@@ -20,18 +20,13 @@ pub fn trigger_already_loaded(maps: &[MapEntry]) -> bool {
 }
 
 /// Convert a Linux absolute path to a Wine NT path in UTF-16LE.
-/// Result: `\??\unix` + path, NUL-terminated.
-pub fn linux_path_to_wine_nt(path: &str) -> Vec<u16> {
-    let prefix = "\\??\\unix";
-    let mut out: Vec<u16> = Vec::with_capacity(prefix.len() + path.len() + 1);
-    for b in prefix.bytes() {
-        out.push(b as u16);
-    }
-    for b in path.bytes() {
-        out.push(b as u16);
-    }
+/// Result: `\\??\\unix` + path, NUL-terminated; `None` when it is longer than
+/// a `UNICODE_STRING` can describe.
+pub fn linux_path_to_wine_nt(path: &str) -> Option<Vec<u16>> {
+    let mut out: Vec<u16> = "\\??\\unix".encode_utf16().collect();
+    out.extend(path.encode_utf16());
     out.push(0);
-    out
+    (out.len() * 2 <= usize::from(u16::MAX)).then_some(out)
 }
 
 fn ascii_eq_ci(a: &str, b: &str) -> bool {
@@ -49,9 +44,23 @@ mod tests {
 
     #[test]
     fn linux_to_wine_path() {
-        let result = linux_path_to_wine_nt("/home/user/mod.dll");
+        let result = linux_path_to_wine_nt("/home/user/mod.dll").unwrap();
         let expected: Vec<u16> = "\\??\\unix/home/user/mod.dll\0".encode_utf16().collect();
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn linux_to_wine_path_keeps_non_ascii_names() {
+        let result = linux_path_to_wine_nt("/home/user/\u{6e38}\u{620f}/mod.dll").unwrap();
+        let expected: Vec<u16> = "\\??\\unix/home/user/\u{6e38}\u{620f}/mod.dll\0"
+            .encode_utf16()
+            .collect();
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn linux_to_wine_path_refuses_overlong_paths() {
+        assert!(linux_path_to_wine_nt(&"a".repeat(40_000)).is_none());
     }
 
     #[test]

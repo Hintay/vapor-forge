@@ -168,7 +168,11 @@ fn load_helper_now(scope: &mut UnixScope) {
 
     log(&format!("loading DLL: {}", dll_path));
 
-    let wine_path = trigger::linux_path_to_wine_nt(&dll_path);
+    let Some(wine_path) = trigger::linux_path_to_wine_nt(&dll_path) else {
+        log("library path is too long");
+        HELPER_LOADING.store(false, Ordering::Release);
+        return;
+    };
     let tramp = TRAMPOLINE.load(Ordering::Acquire);
     if tramp == 0 {
         log("trampoline not available");
@@ -320,14 +324,18 @@ pub(crate) fn log(msg: &str) {
 }
 
 fn log_bytes(msg: &[u8]) {
-    static PATH: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+    // Without a home directory there is no private place for the log.
+    static PATH: std::sync::OnceLock<Option<std::ffi::CString>> = std::sync::OnceLock::new();
     let path = PATH.get_or_init(|| {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let home = std::env::var("HOME").ok()?;
         std::ffi::CString::new(format!(
             "{home}/.config/vapor-forge/vapor-forge-proton-inject.log"
         ))
-        .unwrap_or_else(|_| std::ffi::CString::new("/tmp/vapor-forge-proton-inject.log").unwrap())
+        .ok()
     });
+    let Some(path) = path else {
+        return;
+    };
 
     const MAX_LOG_SIZE: libc::off_t = 512 * 1024;
 
@@ -336,8 +344,12 @@ fn log_bytes(msg: &[u8]) {
     unsafe {
         let fd = libc::open(
             path.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
-            0o644,
+            libc::O_WRONLY
+                | libc::O_CREAT
+                | libc::O_APPEND
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC,
+            0o600,
         );
         if fd < 0 {
             return;
